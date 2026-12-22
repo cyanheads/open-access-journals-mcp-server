@@ -33,8 +33,8 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 ## Core Rules
 
 - **Logic throws, framework catches.** Tool/resource handlers are pure — throw on failure, no `try/catch`. Plain `Error` is fine; the framework catches, classifies, and formats. Use error factories (`notFound()`, `validationError()`, etc.) when the error code matters.
-- **Use `ctx.log`** for request-scoped logging. No `console` calls.
-- **Use `ctx.state`** for tenant-scoped storage. Never access persistence directly.
+- **Use `ctx.log`** for request-scoped logging. No `console` calls. The client reads `ctx.log` too, so an upstream's own error text goes to the process `logger` with the request id.
+- **Use `ctx.state`** for tenant-scoped storage. Never access persistence directly. The data held in memory (files, venue samples) is public and shared by all callers.
 - **Need input the caller didn't supply?** `return ctx.requestInput(...)` and read `ctx.inputs` when the handler is re-entered. Never `await` for user input mid-handler.
 - **Secrets in env vars only** — never hardcoded.
 - **Cut noise.** Add only what earns its place: no speculative generality, no guards for states the framework already prevents (Zod-validated params, classified errors), no abstraction until a third caller proves it, no option nothing sets.
@@ -44,77 +44,90 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## Patterns
 
+[`docs/design.md`](docs/design.md) holds the reasoning behind the tools, services, and limits.
+
 ### Tool
+
+Abbreviated from `src/mcp-server/tools/definitions/list-reference.tool.ts`:
 
 ```ts
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import { callDeadline } from '@/services/http/deadline.js';
+import { getClock, getFileStore } from '@/services/init-services.js';
+import { REFERENCE_TOPICS, readTopic } from '@/services/reference/topics.js';
+import { countLimit } from './_counts.js';
+import { blankAsUnset } from './_schemas.js';
 
-export const searchItems = tool('search_items', {
-  description: 'Search inventory items by query.',
-  annotations: { readOnlyHint: true },
+const limit = countLimit({ cap: 1_000, default: 50 });
+
+export const listReferenceTool = tool('oajournals_list_reference', {
+  title: 'List journal reference values',
+  description: 'List the values the other oajournals tools accept or return: …',
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+
   input: z.object({
-    query: z.string().describe('Search terms'),
-    limit: z.number().int().min(1).max(100).default(10).describe('Max results (1–100)'),
+    topic: blankAsUnset(z.enum(REFERENCE_TOPICS)).describe('What to list. …'),
+    limit: limit.schema.describe('Most entries to return.'),
+    // … contains, cursor
   }),
+
   output: z.object({
-    items: z.array(z.object({
-      id: z.string().describe('Item ID'),
-      name: z.string().describe('Item name'),
-    })).describe('Matching items'),
+    entries: z.array(z.object({ value: z.string().describe('…') /* … */ }).describe('One value.')).describe('…'),
+    // … notes, next_cursor
   }),
-  auth: ['inventory:read'],
+
+  enrichment: {
+    total: z.number().describe('Entries that match, on all pages.'),
+    notice: z.string().optional().describe('What is particular to this answer.'),
+    // … counts_as_of
+  },
+
+  errors: [/* files_unavailable, invalid_cursor */],
 
   async handler(input, ctx) {
-    const items = await findItems(input.query, input.limit);
-    ctx.log.info('Search completed', { query: input.query, count: items.length });
-    return { items };
+    const page = limit.apply(input.limit, { input: 'limit', tool: 'oajournals_list_reference' }, ctx);
+    const deadline = callDeadline(ctx, getClock());
+    const read = await readTopic(input.topic, getFileStore(), ctx.signal, deadline.remainingMs());
+    if (!read.loaded) throw ctx.fail('files_unavailable', `The ${read.file} is still loading.`);
+    // … cursor, `contains`, ctx.enrich
+    return { entries: read.list.entries.slice(0, page.count), notes: [...read.list.notes] };
   },
 
-  // format() populates content[] — the markdown twin of structuredContent.
-  // Different clients read different surfaces (Claude Code → structuredContent,
-  // Claude Desktop → content[]); both must carry the same data.
-  // Enforced at lint time: every field in `output` must appear in the rendered text.
-  format: (result) => [{
-    type: 'text',
-    text: result.items.map(i => `**${i.id}**: ${i.name}`).join('\n'),
-  }],
+  // format() populates content[] — the markdown twin of structuredContent. Different clients
+  // read different surfaces (Claude Code → structuredContent, Claude Desktop → content[]), so
+  // both carry the same data, enforced at lint time: every field in `output` must appear in the
+  // rendered text. Text from outside the server goes through `recorded()` from `_text.ts`.
+  format: (result) => [{ type: 'text', text: /* … */ '' }],
 });
 ```
 
-### Resource
+This server registers no resources or prompts. Its root `skills/` tree is served through the Skills extension by `createApp({ skills: 'skills' })`.
 
-```ts
-import { resource, z } from '@cyanheads/mcp-ts-core';
-import { notFound } from '@cyanheads/mcp-ts-core/errors';
+### Upstream access
 
-export const itemData = resource('inventory://{itemId}', {
-  description: 'Fetch an inventory item by ID.',
-  params: z.object({ itemId: z.string().describe('Item identifier') }),
-  auth: ['inventory:read'],
-  async handler(params, ctx) {
-    const item = await ctx.state.get(`item/${params.itemId}`);
-    if (!item) throw notFound(`Item ${params.itemId} not found`, { itemId: params.itemId });
-    return item;
-  },
-});
-```
+- **One pacer for the search API.** Every `doaj.org/api` request goes through `IndexService` (`src/services/index-api/index-service.ts`), which holds the process's only pacer: starts 500 ms apart, at most 4 in flight, and a cooldown after a 429. One tool call has at most 2 requests running or waiting in it (`Turns`), so a large call leaves room for others. Don't call `fetch` on the API from anywhere else.
+- **One deadline per call.** `callDeadline(ctx, getClock())` is 45 s from `ctx.timestamp`. File waits, queueing, retries, and body reads all spend from it.
+- **Files stay in memory.** `FileStore` (`src/services/files/file-store.ts`) loads the journal CSV and the sheets on first use. A read after 24 h (CSV) or 6 h (live sheets) checks for a newer copy, and the archived log is read once. A failed or rejected refresh keeps the last good copy, and a first journal CSV needs 10,000 rows. These requests don't go through the pacer.
+- **Every body has a size limit.** `readBody()` (`src/services/http/body.ts`) stops an API answer at 16 MB and a file at 130 MB. Don't read an upstream body with `.text()` or `.json()`.
+- **Caller-sized work is bounded.** Count what an input can expand to before looping over it, avoid patterns that backtrack, and yield to other calls in a long loop (`checkJournals` does after every 20 answers).
+- **Faked in tests:** only `fetch` and the clock, through `initServices({ fetch, now })`. `leastJournals: 1` admits a small journal CSV.
+- **A miss must be a real miss.** ISSN lookups carry control ISSNs, so a renamed upstream field fails the call instead of reading as "not listed". A source that wasn't read yields `undetermined`, never `not_listed`.
 
-### Prompt
+### Shared tool helpers
 
-```ts
-import { prompt, z } from '@cyanheads/mcp-ts-core';
+The `_*.ts` files beside the tools hold what several of them share. Use them instead of writing another.
 
-export const reviewCode = prompt('review_code', {
-  description: 'Review code for issues and best practices.',
-  args: z.object({
-    code: z.string().describe('Code to review'),
-    language: z.string().optional().describe('Programming language'),
-  }),
-  generate: (args) => [
-    { role: 'user', content: { type: 'text', text: `Review this ${args.language ?? ''} code:\n${args.code}` } },
-  ],
-});
-```
+| File | Holds |
+|:-----|:------|
+| `_schemas.ts` | Lenient inputs (`blankAsUnset`, `numberInput`, `booleanInput`, `listInput`, `namesInput`) and the policy filters |
+| `_counts.ts` | `countLimit()` for `limit` and `sample`: the cap, the notice, the clamp counter |
+| `_cursor.ts` | Cursor encoding, bound to a hash of the inputs |
+| `_live-search.ts` | What the live-search tools share: subjects, default sort, order wording, cursor steps |
+| `_journal-row.ts`, `_article-row.ts` | Output schemas and Markdown for the row types |
+| `_applied-filters.ts` | The `filters_applied` field |
+| `_text.ts` | `format()` helpers for third-party text, links, and absent values. They escape Markdown and write characters that show nothing as numeric references |
+
+A value DOAJ doesn't record stays absent in `structuredContent` and reads "not recorded" in `content[]`, never `false` or `0`.
 
 ### Server config
 
@@ -124,58 +137,55 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
-  apiKey: z.string().describe('External API key'),
-  maxResults: z.coerce.number().default(100),
-  verboseLogging: z.stringbool().default(false).describe('Enable verbose logging'),
+  clampLimits: z
+    .stringbool()
+    .default(true)
+    .describe('Apply a count above its cap as the cap, with a notice. …'),
 });
 
-let _config: z.infer<typeof ServerConfigSchema> | undefined;
-export function getServerConfig() {
-  _config ??= parseEnvConfig(ServerConfigSchema, {
-    apiKey: 'MY_API_KEY',
-    maxResults: 'MY_MAX_RESULTS',
-    verboseLogging: 'MY_VERBOSE_LOGGING',
-  });
-  return _config;
+let parsed: ServerConfig | undefined;
+export function getServerConfig(): ServerConfig {
+  parsed ??= parseEnvConfig(ServerConfigSchema, { clampLimits: 'OAJOURNALS_CLAMP_LIMITS' });
+  return parsed;
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`MY_API_KEY`) not the path (`apiKey`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()`; a call at import, such as a module-scope `disabledTool()` gate, exits on the raw stack instead.
+`parseEnvConfig` maps Zod schema paths → env var names, so errors name the variable (`OAJOURNALS_CLAMP_LIMITS`), not the path (`clampLimits`). `setup()` reads the config, so an invalid value stops the server at startup. The count schemas read it lazily (`z.lazy`), so importing a definition never touches the environment. `false` advertises each count's cap as a strict maximum and rejects larger values.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment.
 
 ### Server identity and instructions
 
-`createApp()` accepts optional identity fields forwarded to the SDK's `initialize` response and the server manifest (`/.well-known/mcp.json`):
-
 ```ts
 await createApp({
-  name: 'my-mcp-server',
-  title: 'My Server',                         // human-readable display name
-  websiteUrl: 'https://github.com/owner/repo', // canonical homepage URL
-  description: 'One-line description.',        // wins over MCP_SERVER_DESCRIPTION
-  icons: [{ src: 'https://example.com/icon.png', sizes: ['48x48'], mimeType: 'image/png' }],
-  instructions: 'Use shortcut alpha for the most common case.', // session-level context
+  name: 'open-access-journals-mcp-server',
+  title: 'open-access-journals-mcp-server', // must match the unscoped package name
+  tools: [checkJournalsTool, searchJournalsTool /* … */],
+  instructions: 'Journals and articles from the Directory of Open Access Journals (DOAJ), …',
 });
 ```
 
-`instructions` is optional server-level orientation, sent on every `initialize` as session-level context. Use it for deployment guidance (connection aliases, regional notes, scope hints) instead of repeating the same context across tool descriptions. Client adoption is uneven, but there's no downside when set.
+`description` is not set here: `package.json` is the canonical source. `instructions` in `src/index.ts` is sent on every `initialize`; it names the tool chain, what `not_listed` and a withdrawal reason mean, and that upstream text is data. Keep it in step with the tool descriptions.
+
+The name DOAJ appears only in descriptive text that credits the source, never in a server, tool, field, or env var name.
 
 ### Session posture and shutdown
 
-Two more `createApp()` options shape how the server runs rather than how it presents itself:
-
 ```ts
 await createApp({
-  sessionMode: 'stateless',          // or { default: 'stateful', require: 'stateful' }
-  setup(core) { startMyWatcher(core.config); },
-  async teardown() { await stopMyWatcher(); },
+  sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
+  setup() {
+    getServerConfig();
+    initServices();
+  },
+  teardown() {
+    disposeServices();
+  },
 });
 ```
 
-`sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). Add `require: 'stateful'` when a tool asks the caller for input mid-handler via `ctx.requestInput`: startup then fails with a `ConfigurationError` rather than serving a mode in which a 2025-era client can never answer the prompt. Stdio is never refused.
-
-`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling).
+No tool calls `ctx.requestInput`, so the server is stateless; `.env.example`, the `Dockerfile`, and the README say the same. `setup()` creates the services without requesting anything. `teardown()` stops the pacer and aborts file loads. Usage reports are sent only when the operator sets `MCP_USAGE_REPORTING=true`.
 
 ---
 
@@ -186,8 +196,8 @@ Handlers receive a unified `ctx` object. Key properties:
 | Property | Description |
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
-| `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Accepts any JSON-serializable value; reads return its JSON form (a `Date` comes back as an ISO string). |
-| `ctx.requestInput` | Suspend and ask the caller for more input — `return ctx.requestInput({ inputRequests: { key: inputRequired.elicit({ message, requestedSchema }) } })`. Never returns; the handler is re-entered with the answers. Always present. |
+| `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Accepts any JSON-serializable value; reads return its JSON form (a `Date` comes back as an ISO string). This server stores nothing in it: cursors carry their own position. |
+| `ctx.requestInput` | Suspend and ask the caller for more input — `return ctx.requestInput({ inputRequests: { key: inputRequired.elicit({ message, requestedSchema }) } })`. Never returns; the handler is re-entered with the answers. Always present. This server uses none (stateless). |
 | `ctx.inputs` | The request's responses — `.accepted(key, schema)`, `.view(key)`, `.state()`, `.dropped` — limited to what the client declared (`elicitation` and its form/url modes, `sampling`, `roots`). Client-supplied: a consent gate trusts only a `ctx.state` record it stored when it asked, bound to the operation, caller, and target (see the `api-context` skill). |
 | `ctx.clientCapabilities` | What the client declared for this request, `undefined` when no view exists. Decides whether to ask for optional context (e.g. roots); never a reason to skip a consent prompt. |
 | `ctx.enrich` | Success-path agent context (empty-result notices, query echo, pagination totals) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.echo()` / `.truncated()`. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). |
@@ -204,39 +214,36 @@ Handlers throw — the framework catches, classifies, and formats.
 
 **Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
-```ts
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+From `src/mcp-server/tools/definitions/list-changes.tool.ts`, abbreviated:
 
+```ts
 errors: [
-  { reason: 'no_match', code: JsonRpcErrorCode.NotFound,
-    when: 'No item matched the query',
-    recovery: 'Broaden the query or check the spelling and try again.' },
+  {
+    reason: 'conflicting_filters',
+    code: JsonRpcErrorCode.ValidationError,
+    when: 'A date was given with false_claim, or reason_contains without withdrawn.',
+    retryable: false,
+    recovery: 'Use since and until only with withdrawn or added, and reason_contains only with withdrawn.',
+  },
 ],
 async handler(input, ctx) {
-  const item = await db.find(input.id);
-  if (!item) throw ctx.fail('no_match', `No item ${input.id}`);
-  return item;
+  if (input.change !== 'withdrawn' && input.reason_contains !== undefined) {
+    throw ctx.fail('conflicting_filters', 'Only withdrawals have a reason to filter by.');
+  }
+  // …
 }
 ```
 
 **Declare contracts inline on each tool.** The contract is part of the tool's public surface — one file should give the full picture. Don't extract a shared `errors[]` constant; per-tool repetition is the intended cost of locality.
 
-**Fallback (no contract entry fits):** throw via factories or plain `Error`.
+**Services throw with a factory and a `reason`.** The tool declares that reason with `thrownBy: 'service'`, and the framework fills in its recovery hint:
 
 ```ts
-// Error factories — explicit code
-import { notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-throw notFound('Item not found', { itemId });
-throw serviceUnavailable('API unavailable', { url }, { cause: err });
-
-// Plain Error — framework auto-classifies from message patterns
-throw new Error('Item not found');           // → NotFound
-throw new Error('Invalid query format');     // → ValidationError
-
-// McpError — when no factory exists for the code
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
+// src/mcp-server/tools/definitions/_cursor.ts
+throw validationError(message, { reason: 'invalid_cursor' }, options);
 ```
+
+The live-search failures (`rate_limited`, `upstream_unavailable`, `upstream_rejected`, `query_too_long`) come from `index-service.ts`. A miss is a result, not an error.
 
 See framework CLAUDE.md and the `api-errors` skill for the full auto-classification table, all available factories, and the contract reference.
 
@@ -246,20 +253,37 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ```text
 src/
-  index.ts                              # createApp() entry point
+  index.ts                              # createApp() entry point — seven tools, instructions, stateless sessions
   config/
-    server-config.ts                    # Server-specific env vars (Zod schema)
+    server-config.ts                    # OAJOURNALS_CLAMP_LIMITS (Zod schema)
   services/
-    [domain]/
-      [domain]-service.ts               # Domain service (init/accessor pattern)
-      types.ts                          # Domain types
+    init-services.ts                    # Creates and disposes the services; accessors for the tools
+    index-api/                          # DOAJ search API
+      index-service.ts                  # Pacer, retry, failures, result pages, samples, identifier batches
+      query-text.ts                     # Caller words → quoted Lucene terms
+      paging.ts                         # Sorts, cursor positions, URLs
+      batches.ts                        # ISSN and DOI batches, control ISSNs
+      records.ts                        # Zod schemas for upstream records
+      mappers.ts                        # Records → output rows
+    files/                              # Journal CSV and public sheets
+      file-store.ts                     # Load, refresh, keep in memory
+      journal-snapshot.ts               # Journal CSV parser
+      change-log.ts                     # Added and withdrawn logs
+      false-claims.ts                   # False-claims list
+      csv-bytes.ts                      # CSV reader over bytes
+      title-index.ts                    # Lookups by key and title words
+      snapshot-types.ts                 # Row and subject types
+    journals/                           # check, check-decision, filters, summary, venues, vocabulary, identifiers
+    reference/
+      topics.ts                         # What oajournals_list_reference returns
+    http/                               # Per-call deadline, request turns, body size limit, TTL cache, User-Agent
   mcp-server/
     tools/definitions/
-      [tool-name].tool.ts               # Tool definitions
-    resources/definitions/
-      [resource-name].resource.ts       # Resource definitions
-    prompts/definitions/
-      [prompt-name].prompt.ts           # Prompt definitions
+      *.tool.ts                         # The seven tool definitions
+      _*.ts                             # Shared helpers (see above)
+skills/open-access-journals-guide/      # Published skill for agents that call the tools
+tests/                                  # Mirrors src/, plus fixtures/, helpers/, fuzz/, smoke/
+docs/design.md                          # Design and the reasons for it
 ```
 
 ---
@@ -268,10 +292,10 @@ src/
 
 | What | Convention | Example |
 |:-----|:-----------|:--------|
-| Files | kebab-case with suffix | `search-docs.tool.ts` |
-| Tool/resource/prompt names | snake_case | `search_docs` |
-| Directories | kebab-case | `src/services/doc-search/` |
-| Descriptions | Single string or template literal, no `+` concatenation | `'Search items by query and filter.'` |
+| Files | kebab-case with suffix | `check-journals.tool.ts` |
+| Tool names | snake_case, `oajournals_` prefix | `oajournals_find_venues` |
+| Directories | kebab-case | `src/services/index-api/` |
+| Descriptions | Single string or template literal, no `+` concatenation | `'Most journals to return.'` |
 
 ---
 
@@ -354,11 +378,14 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
+| `bun run test:coverage` | Run tests with coverage |
+| `bun run start` | Run the built server, transport from the environment |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
 | `bun run changelog:check` | Verify `CHANGELOG.md` is in sync (used by devcheck) |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
+| `bun run release:github` | Create the GitHub Release from an annotated tag and attach the `.mcpb` bundle |
 | `bun run publish-mcp` | Log in to the MCP Registry with the GitHub PAT from the macOS Keychain item `mcp-publisher-github-pat` and publish `server.json` |
 
 **CI is one file.** `.github/workflows/codeql.yml` (scaffolded) is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
@@ -416,7 +443,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
-import { getMyService } from '@/services/my-domain/my-service.js';
+import { getIndexService } from '@/services/init-services.js';
 ```
 
 ---
@@ -429,11 +456,13 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
 - [ ] `format()` renders all data the LLM needs — different clients forward different surfaces (Claude Code → `structuredContent`, Claude Desktop → `content[]`); both must carry the same data
-- [ ] If wrapping external API: raw/domain/output schemas reviewed against real upstream sparsity/nullability before finalizing required vs optional fields
-- [ ] If wrapping external API: normalization and `format()` preserve uncertainty; do not fabricate facts from missing upstream data
-- [ ] If wrapping external API: tests include at least one sparse payload case with omitted upstream fields
+- [ ] DOAJ data: raw/domain/output schemas reviewed against real upstream sparsity/nullability before finalizing required vs optional fields
+- [ ] DOAJ data: normalization and `format()` preserve uncertainty; do not fabricate facts from missing upstream data
+- [ ] DOAJ data: tests include at least one sparse payload case with omitted upstream fields
+- [ ] Every API request goes through `IndexService`, so it is paced and bounded by the call's deadline
+- [ ] Third-party text in `format()` goes through the `_text.ts` helpers
 - [ ] Registered in `createApp()` arrays (directly or via barrel exports)
-- [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
+- [ ] Tool tests run through `runToolContract` and check both `structuredContent` and `content[]`
 - [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset

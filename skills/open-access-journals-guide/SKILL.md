@@ -39,6 +39,7 @@ The Directory of Open Access Journals (DOAJ) lists fully open-access, peer-revie
 
 **Before repeating a false-claims entry**
 
+- Compare `issns` in the entry with the journal's own when `matched_by` is `title`. When `guidance` says the list has the title under another ISSN, the entry may be about a different journal.
 - With status `listed`, the entry is a past claim. With any other status the list gives no date, so say the journal is on DOAJ's false-claims list, not that it is making the claim today.
 
 **Before describing a venue or comparing venues**
@@ -73,7 +74,7 @@ For a reference list or a CV: collect every ISSN and title, send them all to `oa
 
 **Profiling a country.** Call `oajournals_summarize_journals` once for each grouping of interest. Group by currency before quoting a median fee: a median in one currency covers only the journals that quote it. For recent growth, use `oajournals_search_journals` with `country` and `added_since`, which finds the journals still listed. The summary comes from a file that can be a month old, so its totals can differ from a live search.
 
-**A reproducible literature search.** An author's country is not a field. Run one search with the place names in `query`, joined with `OR`, and one with them in `affiliation`, sort both by `id`, page both to the end, and merge by DOI. Report `index_query` and `searched_at` with the counts.
+**A reproducible literature search.** An author's country is not a field. Run one search with the place names in `query`, joined with `OR`, and one with them in `affiliation`, sort both by `id`, page both to the end, and merge by `record_url`: many articles have no `doi`, so a merge by DOI drops or collapses them. Then look for repeats by DOI among those that have one, and by title. Report `index_query` and `searched_at` with the counts.
 
 **An author's open-access articles.** Search articles by ORCID iD, not by name alone, since one person appears under several forms and several people share a form. Then check the journals' ISSNs with full detail for license and self-archiving terms. If a journal offers several licenses, the article's own license has to be read at the source.
 

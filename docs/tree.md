@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 15:37:49
+Generated on: 2026-12-22 17:45:58
 
 ```text
 open-access-journals-mcp-server/
@@ -168,8 +168,10 @@ open-access-journals-mcp-server/
 │   │   │   ├── snapshot-types.ts
 │   │   │   └── title-index.ts
 │   │   ├── http/
+│   │   │   ├── body.ts
 │   │   │   ├── deadline.ts
 │   │   │   ├── ttl-cache.ts
+│   │   │   ├── turns.ts
 │   │   │   └── user-agent.ts
 │   │   ├── index-api/
 │   │   │   ├── batches.ts
@@ -215,10 +217,12 @@ open-access-journals-mcp-server/
 │   │   │   ├── journal-search-discontinued.json
 │   │   │   ├── journal-search-one-issn.json
 │   │   │   └── journal-search-replaces.json
-│   │   └── search/
-│   │       ├── live-tool-suite.ts
-│   │       ├── records.ts
-│   │       └── tool-calls.ts
+│   │   ├── search/
+│   │   │   ├── live-tool-suite.ts
+│   │   │   ├── records.ts
+│   │   │   └── tool-calls.ts
+│   │   ├── index-controls.ts
+│   │   └── texts.ts
 │   ├── fuzz/
 │   │   └── query-text.fuzz.test.ts
 │   ├── helpers/
@@ -226,8 +230,10 @@ open-access-journals-mcp-server/
 │   │   ├── fake-clock.ts
 │   │   ├── fixtures.ts
 │   │   ├── lucene.ts
+│   │   ├── markdown.ts
 │   │   ├── simulated-index.test.ts
 │   │   ├── simulated-index.ts
+│   │   ├── tool-call.ts
 │   │   └── upstream.ts
 │   ├── mcp-server/
 │   │   └── tools/
@@ -300,6 +306,7 @@ open-access-journals-mcp-server/
 ├── mcp.json
 ├── package.json
 ├── plugin.json
+├── README.md
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
