@@ -32,7 +32,7 @@
   "interface": {
     "displayName": "open-access-journals-mcp-server",
     "shortDescription": "Vet open-access journals, find venues by fees and policy, track withdrawals, search DOAJ articles.",
-    "longDescription": "Check a list of ISSNs or titles against the Directory of Open Access Journals and see which journals are listed, withdrawn and why, never listed, or falsely claiming to be listed. Find journals that publish on a topic and fit limits on author fees, license, peer review, language, and speed, count and compare journals across those policies, follow additions and withdrawals, and search open-access articles by topic, author, ORCID iD, institution, or DOI. Keyless and read-only.",
+    "longDescription": "Check a list of ISSNs or titles against the Directory of Open Access Journals and see which journals are listed, withdrawn and why, not listed, or falsely claiming to be listed. Find journals that publish on a topic and fit limits on author fees, license, peer review, language, and speed, count and compare journals across those policies, follow additions and withdrawals, and search open-access articles by topic, author, ORCID iD, institution, or DOI. Keyless and read-only.",
     "developerName": "cyanheads",
     "category": "research",
     "capabilities": [
