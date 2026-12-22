@@ -16,7 +16,8 @@ import {
   type ReferenceTopic,
   readTopic,
 } from '@/services/reference/topics.js';
-import { useFakeClock } from '../../helpers/fake-clock.js';
+import { CALL_BUDGET_MS, patient } from '../../helpers/call-context.js';
+import { HOUR_MS, useFakeClock } from '../../helpers/fake-clock.js';
 import {
   csv,
   csvFileAnswer,
@@ -26,17 +27,13 @@ import {
   htmlAnswer,
   type JournalCells,
   journalCsv,
+  reasonsSheet,
   sample,
   sheetAnswer,
   type Upstream,
 } from '../files/support.js';
 
 const clock = useFakeClock();
-
-const HOUR_MS = 3_600_000;
-const WAIT_MS = 45_000;
-/** A caller that never gives up. */
-const patient = new AbortController().signal;
 
 const WITHDRAWN_SHEETS: Endpoint[] = ['removed-2016', 'withdrawn-archived', 'withdrawn-current'];
 
@@ -45,11 +42,11 @@ let files: FileStore;
 
 beforeEach(() => {
   upstream = fakeUpstream();
-  files = createFileStore({ fetch: upstream.fetch, now: clock.now });
+  files = createFileStore({ fetch: upstream.fetch, leastJournals: 1, now: clock.now });
 });
 afterEach(() => files.dispose());
 
-const read = (topic: ReferenceTopic, waitMs = WAIT_MS) =>
+const read = (topic: ReferenceTopic, waitMs = CALL_BUDGET_MS) =>
   clock.settle(readTopic(topic, files, patient, waitMs));
 
 /** Reads a topic that has to load. */
@@ -66,15 +63,6 @@ const counted = ({ entries }: ReferenceList) =>
 const serveJournals = (rows: readonly JournalCells[]) => {
   upstream.answers['csv-file'] = csvFileAnswer(journalCsv(rows));
 };
-
-/** A sheet of withdrawals, each dated `date` unless a row says otherwise. */
-const withdrawals = (reasons: readonly string[], date = '1-December-2026') =>
-  sheetAnswer(
-    csv([
-      ['Journal Title', 'ISSN', 'Date Removed (dd/mm/yyyy)', 'Reason'],
-      ...reasons.map((reason, i) => [`Journal ${i + 1}`, '', date, reason]),
-    ]),
-  );
 
 describe('the files a topic asks for', () => {
   const JOURNAL_FILE: Endpoint[] = ['csv-file', 'csv-link'];
@@ -295,7 +283,7 @@ describe('withdrawal reasons', () => {
   });
 
   it('show the most frequent spelling, and count the entries without a reason in a note', async () => {
-    upstream.answers['withdrawn-current'] = withdrawals([
+    upstream.answers['withdrawn-current'] = reasonsSheet([
       'Ceased Publishing;',
       ' ceased publishing ',
       'Zeta',
@@ -305,7 +293,7 @@ describe('withdrawal reasons', () => {
       'Alpha; beta',
       '  ',
     ]);
-    upstream.answers['withdrawn-archived'] = withdrawals(['Zeta'], '1-June-2020');
+    upstream.answers['withdrawn-archived'] = reasonsSheet(['Zeta'], '1-June-2020');
     const loaded = await list('withdrawal_reasons');
     expect(counted(loaded)).toEqual([
       ['the publisher failed to submit a valid reapplication within the given time frame', 6],
@@ -472,7 +460,7 @@ describe('a caller that aborts', () => {
         upstream.answers[endpoint] = heldAnswer(upstream.answers[endpoint]).respond;
       }
       const caller = new AbortController();
-      const waiting = readTopic(topic, files, caller.signal, WAIT_MS);
+      const waiting = readTopic(topic, files, caller.signal, CALL_BUDGET_MS);
       const outcome = expect(waiting).rejects.toThrow('gone');
       await clock.advance(0);
       caller.abort(new Error('gone'));
@@ -489,7 +477,7 @@ describe('entries that contain words', () => {
     { value: 'Education (General)' },
   ];
   const values = (contains: string) =>
-    entriesContaining(ENTRIES, contains).map(({ value }) => value);
+    entriesContaining('subjects', ENTRIES, contains).map(({ value }) => value);
 
   it.each<[contains: string, found: string[]]>([
     ['nurs', ['Nursing']],
@@ -505,5 +493,31 @@ describe('entries that contain words', () => {
     ['—', []],
   ])('%j finds %j', (contains, found) => {
     expect(values(contains)).toEqual(found);
+  });
+
+  it.each<[topic: ReferenceTopic, contains: string, value: string]>([
+    ['countries', 'turkey', 'Türkiye'],
+    ['countries', 'USA', 'United States'],
+    ['countries', 'South Korea', 'Korea, Republic of'],
+    ['countries', 'Ivory Coast', "Côte d'Ivoire"],
+    ['countries', 'Holland', 'Netherlands'],
+    ['languages', 'farsi', 'Persian'],
+    ['languages', 'ger', 'German'],
+    ['licenses', 'cc-by-nc 4.0', 'CC BY-NC'],
+    ['review_types', 'double-blind', 'Double anonymous peer review'],
+  ])('in %s, %j finds %j, as the filter reads it', async (topic, contains, value) => {
+    const { entries } = await list(topic);
+    expect(entriesContaining(topic, entries, contains).map((entry) => entry.value)).toContain(
+      value,
+    );
+  });
+
+  it('keep their order and come once each', async () => {
+    const { entries } = await list('countries');
+    const found = entriesContaining('countries', entries, 'IN').map(({ value }) => value);
+    expect(found).toContain('India');
+    expect(found).toEqual(
+      entries.map(({ value }) => value).filter((value) => found.includes(value)),
+    );
   });
 });

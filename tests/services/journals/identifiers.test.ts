@@ -9,6 +9,7 @@ import {
   normalizeDoi,
   normalizeIssn,
   normalizeOrcid,
+  readDoi,
 } from '@/services/journals/identifiers.js';
 
 describe('normalizeIssn', () => {
@@ -26,6 +27,15 @@ describe('normalizeIssn', () => {
     ['e-ISSN: 1932-6203', '1932-6203'],
     ['pISSN 1932-6203', '1932-6203'],
     ['ISSN-L 1932-6203', '1932-6203'],
+    ['1932-6203 (online)', '1932-6203'],
+    ['1932-6203 (Print)', '1932-6203'],
+    ['1932-6203 [electronic]', '1932-6203'],
+    ['1932-6203 (eISSN)', '1932-6203'],
+    ['ISSN: 1932-6203 online', '1932-6203'],
+    ['ISSN (Online): 1932-6203', '1932-6203'],
+    ['Online ISSN 1932-6203', '1932-6203'],
+    ['https://portal.issn.org/resource/ISSN/1932-6203', '1932-6203'],
+    ['https://portal.issn.org/resource/issn/1932-6203#', '1932-6203'],
     ['2749-988X', '2749-988X'],
     ['2749-988x', '2749-988X'],
     ['2749988x', '2749-988X'],
@@ -43,6 +53,8 @@ describe('normalizeIssn', () => {
     ['seven digits', '1932-620'],
     ['nine digits', '1932-62033'],
     ['two ISSNs', '1932-6203, 2045-2322'],
+    ['words after it', '1932-6203 PLoS ONE'],
+    ['an address elsewhere', 'https://example.org/1932-6203'],
     ['a title', 'PLoS ONE'],
     ['a blank', ''],
   ])('turns down %s', (_, text) => {
@@ -90,6 +102,52 @@ describe('normalizeDoi', () => {
     ['a blank', ''],
   ])('turns down %s', (_, text) => {
     expect(normalizeDoi(text)).toBeUndefined();
+  });
+});
+
+describe('readDoi', () => {
+  it.each<[text: string, forms: string[] | undefined]>([
+    ['10.1000/182', ['10.1000/182']],
+    ['10.1000/182.', ['10.1000/182', '10.1000/182.']],
+    ['10.1000/Alpha,', ['10.1000/alpha', '10.1000/alpha,']],
+    ['10.1000/182;', ['10.1000/182', '10.1000/182;']],
+    ['10.1000/182).', ['10.1000/182', '10.1000/182).']],
+    ['10.1000/182"', ['10.1000/182', '10.1000/182"']],
+    ['(10.1000/182)', ['10.1000/182']],
+    ['[doi:10.1000/182].', ['10.1000/182']],
+    ['<https://doi.org/10.1000/182>', ['10.1000/182']],
+    ['doi.org/10.1000/182/', ['10.1000/182', '10.1000/182/']],
+    ['https://doi.org/10.1000/182?utm_source=x', ['10.1000/182', '10.1000/182?utm_source=x']],
+    ['https://doi.org/10.1000/182#abstract', ['10.1000/182', '10.1000/182#abstract']],
+    // A question mark is part of a bare DOI, and an encoded one of any.
+    ['10.1000/a?b', ['10.1000/a?b']],
+    ['https://doi.org/10.1000/a%3Fb', ['10.1000/a?b']],
+    // Brackets that close what the DOI itself opens belong to it.
+    ['10.1016/S0140-6736(05)', ['10.1016/s0140-6736(05)']],
+    ['10.1016/S0140-6736(05)).', ['10.1016/s0140-6736(05)', '10.1016/s0140-6736(05)).']],
+    [
+      '10.1002/(sici)1096-8644(199601)99:1<1::aid-ajpa1>3.0.co;2-1',
+      ['10.1002/(sici)1096-8644(199601)99:1<1::aid-ajpa1>3.0.co;2-1'],
+    ],
+    // Nothing would be left of it.
+    ['10.1000/.', ['10.1000/.']],
+    ['Reef Fish Counts', undefined],
+    ['(11.1000/182)', undefined],
+    ['', undefined],
+  ])('reads %j', (text, forms) => {
+    expect(readDoi(text)).toEqual(forms);
+  });
+
+  // As many and as long as one call takes. Work that grows with the square of the length runs into the timeout.
+  it.each([
+    ['closing brackets', `10.5555/a${')'.repeat(2_030)}`, '10.5555/a'],
+    [
+      'slashes in a link',
+      `https://doi.org/10.5555/a${'/'.repeat(2_000)}b`,
+      `10.5555/a${'/'.repeat(2_000)}b`,
+    ],
+  ])('reads a thousand DOIs with a long run of %s', (_, text, likeliest) => {
+    for (let count = 0; count < 1_000; count++) expect(readDoi(text)?.[0]).toBe(likeliest);
   });
 });
 

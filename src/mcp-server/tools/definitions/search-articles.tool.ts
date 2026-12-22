@@ -9,7 +9,6 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import type { IndexCall } from '@/services/index-api/index-service.js';
 import { type ArticleInclude, toArticleRow } from '@/services/index-api/mappers.js';
-import { planSearch } from '@/services/index-api/paging.js';
 import {
   composeQuery,
   parseQueryText,
@@ -18,7 +17,7 @@ import {
 } from '@/services/index-api/query-text.js';
 import { getClock, getIndexService } from '@/services/init-services.js';
 import { resolveArticleFilters } from '@/services/journals/filters.js';
-import { normalizeDoi, normalizeOrcid } from '@/services/journals/identifiers.js';
+import { normalizeOrcid, readDoi } from '@/services/journals/identifiers.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { articleRowLines, articleRowSchema } from './_article-row.js';
 import { countLimit } from './_counts.js';
@@ -26,6 +25,7 @@ import { inputHash } from './_cursor.js';
 import {
   chooseSort,
   nextCursor,
+  planInSort,
   SHARED_ORDERS,
   startFrom,
   subjectsFor,
@@ -83,12 +83,12 @@ const yearInput = () =>
 export const searchArticlesTool = tool(NAME, {
   title: 'Search articles or look up DOIs',
   description:
-    "Search articles in the Directory of Open Access Journals (DOAJ) by topic, title, author, ORCID iD, author affiliation, journal ISSN, subject, publisher country, and year, or look up a list of DOIs, with links to the free full text. Depositing articles is optional for journals, so a missing DOI does not mean the article is paywalled or its journal unlisted; check the journal's ISSN with oajournals_check_journals. Words are not stemmed: join variants with OR. Each result states the exact query and time it ran, for a reproducible search.",
+    "Search articles in the Directory of Open Access Journals (DOAJ) by topic, title, author, ORCID iD, author affiliation, journal ISSN, subject, publisher country, and year, or look up a list of DOIs, with links to the free full text. Depositing articles is optional for journals, so a missing DOI does not mean the article is paywalled or its journal unlisted; check the journal's ISSN with oajournals_check_journals. Words are not stemmed: join variants with OR. A search states the exact query and time it ran, so it can be reported and repeated.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
     query: blankAsUnset(z.string().max(500).optional()).describe(
-      'Words to find in titles, abstracts, and keywords. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "sea level" flood OR flooding NOT tsunami.',
+      'Words to find in titles, abstracts, and keywords. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "sea level" flood OR flooding NOT tsunami. About 30 words fit, fewer beside long filters or in a non-Latin script.',
     ),
     title: blankAsUnset(z.string().max(500).optional()).describe(
       'Words to find in the article title alone, written as in query.',
@@ -100,7 +100,7 @@ export const searchArticlesTool = tool(NAME, {
       "An author's ORCID iD, bare or as an orcid.org URL. Few articles record one.",
     ),
     affiliation: namesInput(200).describe(
-      'Author affiliations, any of which may match: an institution, city, or country. Each is a phrase, words in order, any case. Quotes, OR, and NOT have no meaning here.',
+      'Author affiliations, any of which may match: an institution, city, or country. Each is a phrase, words in order, any case. Accents count here, unlike in the other inputs, so give both spellings: ["Université de Montréal", "Universite de Montreal"]. Quotes, OR, and NOT have no meaning.',
     ),
     issns: namesInput(MAX_LIST_CHARS).describe(
       'ISSNs of the journals to search, any of which may match, such as 1932-6203. One ISSN per journal is enough.',
@@ -252,7 +252,7 @@ export const searchArticlesTool = tool(NAME, {
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Call oajournals_list_reference with topic subjects, countries, or languages and part of the name in contains, then pass a returned value.',
+        'Call oajournals_list_reference with topic subjects or countries and part of the name in contains, then pass a returned value.',
     },
     {
       reason: 'invalid_cursor',
@@ -313,10 +313,7 @@ export const searchArticlesTool = tool(NAME, {
     };
     const query = readText('query');
     const title = readText('title');
-    const { notice: sortNotice, sort } = chooseSort(input.sort, {
-      fallback: 'newest',
-      hasQuery: query !== undefined,
-    });
+    const chosen = chooseSort(input.sort, { fallback: 'newest', hasQuery: query !== undefined });
 
     const filters = resolveArticleFilters(input, await subjectsFor(subject, call));
     const clauses = [
@@ -325,10 +322,14 @@ export const searchArticlesTool = tool(NAME, {
         : []),
       ...filters.clauses,
     ];
-    const plan = planSearch(
+    const {
+      notice: lengthNotice,
+      plan,
+      sort,
+    } = planInSort(
       'articles',
       { clauses, text: query && textCondition(query, 'articles', 'query') },
-      sort,
+      chosen.sort,
     );
     const hash = inputHash(NAME, input);
     const found = await getIndexService().search(
@@ -359,7 +360,7 @@ export const searchArticlesTool = tool(NAME, {
       page.notice,
       ...new Set([...(query?.notices ?? []), ...(title?.notices ?? [])]),
       ...filters.notices,
-      sortNotice,
+      chosen.notice ?? lengthNotice,
       isEmpty &&
         (query ?? title) !== undefined &&
         'No article matches every word. Drop a word, or join variants with OR.',
@@ -368,7 +369,7 @@ export const searchArticlesTool = tool(NAME, {
         'Names are stored as deposited, often with initials. Try the family name alone, or orcid.',
       isEmpty &&
         affiliation !== undefined &&
-        'Affiliations are stored as deposited, and about one article in seven has none. Try a shorter name, or put the place in query.',
+        'Affiliations are stored as deposited, accents included, and about one article in seven has none. Try a shorter name, the spelling with or without accents, or put the place in query.',
       isEmpty &&
         issns !== undefined &&
         'These journals may have no article records. Call oajournals_check_journals with the ISSNs and detail full, which counts them.',
@@ -421,29 +422,43 @@ async function lookUp(
   include: readonly ArticleInclude[] | undefined,
   call: IndexCall,
 ) {
-  /** Each distinct DOI, with the spelling it was first given in. */
-  const spellings = new Map<string, string>();
+  /** By the likeliest DOI of each text: every DOI it can stand for, and the first spelling given. */
+  const asked = new Map<string, { forms: Set<string>; text: string }>();
   const invalid = new Set<string>();
   for (const text of given) {
-    const doi = normalizeDoi(text);
-    if (doi === undefined) invalid.add(text);
-    else if (!spellings.has(doi)) spellings.set(doi, text);
+    const forms = readDoi(text);
+    if (!forms) {
+      invalid.add(text);
+      continue;
+    }
+    const known = asked.get(forms[0]);
+    if (known) for (const form of forms) known.forms.add(form);
+    else asked.set(forms[0], { forms: new Set(forms), text });
   }
-  const distinct = [...spellings];
-  const batch = distinct.slice(0, LOOKUP_CAP).map(([doi]) => doi);
-  const { failure, found, unread } = await getIndexService().findArticlesByDoi(batch, call);
-
-  const skipped = new Set([...unread, ...distinct.slice(LOOKUP_CAP).map(([doi]) => doi)]);
-  const unmatched: string[] = [];
-  const deferred: string[] = [];
-  for (const [doi, text] of distinct) {
-    if (skipped.has(doi)) deferred.push(text);
-    else if (!found.has(doi)) unmatched.push(text);
-  }
-  // A record can hold several DOIs, so each row names the one it was asked for by.
-  const articles = batch.flatMap((doi) =>
-    (found.get(doi) ?? []).map((record) => ({ ...toArticleRow(record, { include }), doi })),
+  const distinct = [...asked.values()];
+  const batch = distinct.slice(0, LOOKUP_CAP);
+  const { failure, found, unread } = await getIndexService().findArticlesByDoi(
+    batch.flatMap(({ forms }) => [...forms]),
+    call,
   );
+
+  const unmatched: string[] = [];
+  const deferred = distinct.slice(LOOKUP_CAP).map(({ text }) => text);
+  const failed = new Set(unread);
+  const unanswered: string[] = [];
+  // A record can hold several DOIs, so each row names the one it was asked for by.
+  const articles = batch.flatMap(({ forms, text }) => {
+    const doi = [...forms].find((form) => found.has(form));
+    if (doi !== undefined) {
+      return (found.get(doi) ?? []).map((record) => ({
+        ...toArticleRow(record, { include }),
+        doi,
+      }));
+    }
+    ([...forms].some((form) => failed.has(form)) ? unanswered : unmatched).push(text);
+    return [];
+  });
+  deferred.unshift(...unanswered);
 
   return {
     articles,

@@ -6,6 +6,7 @@
  * @module services/journals/check
  */
 
+import { setImmediate } from 'node:timers/promises';
 import {
   type ChangeEntry,
   type ChangeKind,
@@ -13,13 +14,14 @@ import {
   LOG_SHEETS,
 } from '@/services/files/change-log.js';
 import { FALSE_CLAIMS_SHEET, type FalseClaimsList } from '@/services/files/false-claims.js';
-import type { FileStore, SourceRead } from '@/services/files/file-store.js';
+import { type FileStore, JOURNAL_CSV_URL, type SourceRead } from '@/services/files/file-store.js';
 import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
 import { findTitlesContaining, TitleIndex } from '@/services/files/title-index.js';
 import type { IndexCall, IndexService, KeyLookup } from '@/services/index-api/index-service.js';
 import {
   type JournalPolicy,
   type JournalRow,
+  recordIssns,
   toJournalPolicy,
   toJournalRow,
 } from '@/services/index-api/mappers.js';
@@ -34,7 +36,6 @@ import {
   needsPredecessors,
   newestFirst,
   type RecordedRows,
-  recordIssns,
   titleCandidate,
   type Verdict,
 } from '@/services/journals/check-decision.js';
@@ -64,9 +65,10 @@ export type DeferReason = (typeof DEFER_REASONS)[number];
 
 /** Titles suggested when no journal has exactly the one given. */
 const SIMILAR_TITLES = 5;
+/** Entries answered before other calls get a turn. */
+const ANSWERS_PER_TURN = 20;
 
 const JOURNAL_SEARCH_URL = 'https://doaj.org/search/journals';
-const JOURNAL_FILE_URL = 'https://doaj.org/csv';
 
 /** One journal to check, as the caller wrote it. */
 export interface CheckEntry {
@@ -95,6 +97,7 @@ export interface CheckedWithdrawal {
 }
 
 export interface CheckedFalseClaim {
+  issns: string[];
   list_updated?: string;
   matched_by: 'issn' | 'title';
   source_name: string;
@@ -155,6 +158,7 @@ interface Question {
 
 /** A question with what the files hold about it. */
 interface Case extends Question {
+  addedUnderTitles: readonly ChangeEntry[];
   forIssns: RecordedRows;
   forTitle: RecordedRows;
   recordedTitles: ReadonlySet<string>;
@@ -217,7 +221,9 @@ export async function checkJournals(
   const asked = pending.flatMap(({ predecessors }) => predecessors);
   const successors = await index.findSuccessors(asked, call);
   const unreadPredecessors = new Set(successors.unread);
-  for (const { evidence, id, predecessors } of pending) {
+  for (const [position, { evidence, id, predecessors }] of pending.entries()) {
+    // A title nobody lists is compared with every title on record, so a long list takes seconds.
+    if (position % ANSWERS_PER_TURN === 0) await setImmediate();
     const complete: Evidence = {
       ...evidence,
       successors: distinctJournals(recordsHolding(predecessors, successors)),
@@ -302,7 +308,7 @@ async function readHistory(files: FileStore, { ctx, deadline }: IndexCall): Prom
       { name: 'withdrawal_log', ...stateOf(withdrawn), ...currentSheet('withdrawn') },
       { name: 'added_log', ...stateOf(added), ...currentSheet('added') },
       { name: 'false_claims_list', ...stateOf(claims), url: FALSE_CLAIMS_SHEET.url },
-      { name: 'journal_snapshot', ...stateOf(snapshot), url: JOURNAL_FILE_URL },
+      { name: 'journal_snapshot', ...stateOf(snapshot), url: JOURNAL_CSV_URL },
     ],
     unread: [
       ...(withdrawn.loaded ? [] : (['withdrawal_log'] as const)),
@@ -373,6 +379,7 @@ function openCase(question: Question, history: History): Case {
   const underTitles = recorded(history, 'titles', titlesOf({ ...question, recordedTitles }));
   return {
     ...question,
+    addedUnderTitles: underTitles.added,
     forIssns,
     forTitle: recorded(history, 'titles', givenTitle === undefined ? [] : [givenTitle]),
     recordedTitles,
@@ -420,6 +427,7 @@ function gather(
     ...rowsUnder(live.titles, titlesOf(opened)),
   ]).filter((record) => !listedIds.has(record.id));
   const connected = new Set([...issns, ...[...listed, ...sameTitle].flatMap(recordIssns)]);
+  const isApart = (entry: ChangeEntry) => !entry.issns.some((issn) => connected.has(issn));
   const answering = issns.length > 0 ? listed : sameTitle;
   return {
     forIssns,
@@ -431,9 +439,8 @@ function gather(
     recordedTitles,
     sameTitle: distinctJournals(sameTitle),
     ...(snapshot && { snapshotDate: snapshot.date }),
-    titleWithdrawals: opened.withdrawnUnderTitles.filter(
-      (entry) => !entry.issns.some((issn) => connected.has(issn)),
-    ),
+    titleAdditions: opened.addedUnderTitles.filter(isApart),
+    titleWithdrawals: opened.withdrawnUnderTitles.filter(isApart),
     unread,
   };
 }
@@ -473,9 +480,10 @@ function answer(evidence: Evidence, history: History, detail: CheckDetail): Answ
   const verdict = decide(evidence);
   const { givenTitle } = evidence;
   const { addedOn, journal, matchedBy, titleMatches, unmatchedIssns } = verdict;
-  const falseClaim = findFalseClaim(history.claims, evidence, verdict);
+  const { falseClaim, otherClaimIssns } = findFalseClaim(history.claims, evidence, verdict);
   const guidance = guidanceFor(verdict, {
     falseClaimBy: falseClaim?.matched_by,
+    otherClaimIssns,
     titleGiven: givenTitle !== undefined,
   });
   const similar =
@@ -509,30 +517,46 @@ function answer(evidence: Evidence, history: History, detail: CheckDetail): Answ
 
 /**
  * By ISSN when both sides have one. A title alone connects them only when the
- * list or the caller gives no ISSN, because different journals share titles.
+ * list gives no ISSN or the journal's own are not known, because different
+ * journals share titles. A claim by such a namesake is no claim by this journal,
+ * but a caller who found the journal by its title may have meant the other one.
  */
 function findFalseClaim(
   claims: FalseClaimsList | undefined,
   evidence: Evidence,
-  { journal, status }: Verdict,
-): CheckedFalseClaim | undefined {
-  const { issns } = evidence;
-  // A successor's own ISSNs say nothing about the journal that was asked about.
-  const held = status === 'listed' && journal ? recordIssns(journal) : [];
-  const [byIssn] = rowsUnder(claims?.issns, [...issns, ...held]);
-  const claim =
-    byIssn ??
-    rowsUnder(claims?.titles, titlesOf(evidence)).find(
-      (row) => issns.length === 0 || row.issns.length === 0,
-    );
-  if (!claims || !claim) return;
+  verdict: Verdict,
+): { falseClaim?: CheckedFalseClaim; otherClaimIssns?: readonly string[] } {
+  if (!claims) return {};
+  const held = identifiedIssns(evidence, verdict);
+  const underTitle = rowsUnder(claims.titles, titlesOf(evidence));
+  const [byIssn] = rowsUnder(claims.issns, held);
+  const claim = byIssn ?? underTitle.find(({ issns }) => held.length === 0 || issns.length === 0);
+  if (!claim) {
+    const isSettled = evidence.issns.length > 0 && verdict.matchedBy !== undefined;
+    return isSettled
+      ? {}
+      : { otherClaimIssns: [...new Set(underTitle.flatMap(({ issns }) => issns))] };
+  }
   return {
-    ...(claim.title && { title: claim.title }),
-    matched_by: byIssn ? 'issn' : 'title',
-    ...(claims.updatedOn && { list_updated: claims.updatedOn }),
-    source_name: claims.sheet.name,
-    source_url: claims.sheet.url,
+    falseClaim: {
+      ...(claim.title && { title: claim.title }),
+      issns: [...claim.issns],
+      matched_by: byIssn ? 'issn' : 'title',
+      ...(claims.updatedOn && { list_updated: claims.updatedOn }),
+      source_name: claims.sheet.name,
+      source_url: claims.sheet.url,
+    },
   };
+}
+
+/** The ISSNs known to be the journal's. A successor's own say nothing about the one asked about. */
+function identifiedIssns(
+  { forTitle, issns }: Evidence,
+  { journal, matchedBy, status }: Verdict,
+): readonly string[] {
+  if (status === 'listed' && journal) return [...issns, ...recordIssns(journal)];
+  if (issns.length > 0 || matchedBy === undefined) return issns;
+  return issnsOf(forTitle);
 }
 
 function findSimilarTitles(givenTitle: string, history: History) {

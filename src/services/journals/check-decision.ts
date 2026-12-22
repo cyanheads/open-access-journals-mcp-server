@@ -7,8 +7,8 @@
 
 import type { ChangeEntry } from '@/services/files/change-log.js';
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
+import { recordIssns } from '@/services/index-api/mappers.js';
 import type { JournalRecord } from '@/services/index-api/records.js';
-import { normalizeIssn } from '@/services/journals/identifiers.js';
 import { titleKey } from '@/services/journals/title-key.js';
 import type { JournalStatus } from '@/services/reference/topics.js';
 
@@ -52,6 +52,8 @@ export interface Evidence {
   snapshotDate?: string;
   /** Listed journals that record one of the entry's ISSNs as a predecessor's. */
   successors: readonly JournalRecord[];
+  /** Additions under a title of the entry and only ISSNs that nothing else connects with it. */
+  titleAdditions: readonly ChangeEntry[];
   /**
    * Withdrawals under one of the entry's titles that share no ISSN with the
    * entry, `listed`, or `sameTitle`. Newest first.
@@ -100,6 +102,8 @@ export interface Candidate {
 }
 
 export interface Verdict {
+  /** Set when only a title connects `addedOn` with the ISSNs given. */
+  addedBy?: 'title';
   /** Newest day the journal given is known to have been added, unless `journal` or `candidates` has it. */
   addedOn?: string;
   candidates: readonly Candidate[];
@@ -162,12 +166,17 @@ function decideByIssn(evidence: Evidence): Decision {
     };
   }
 
-  const known = { ...addedOn(forIssns), unchecked: unread, withdrawals: forIssns.withdrawn };
+  const [newest] = forIssns.withdrawn;
+  const known = {
+    ...(newest && addedUnderTitle(evidence, newest)),
+    ...addedOn(forIssns),
+    unchecked: unread,
+    withdrawals: forIssns.withdrawn,
+  };
   if (successors.length > 0) {
     return { finding: 'issn_continued', ...known, ...journalOrCandidates(successors) };
   }
   const lastListed = lastKnownListed(forIssns, evidence.snapshotDate);
-  const [newest] = forIssns.withdrawn;
   if (newest && !isSuperseded(newest, lastListed)) {
     return {
       finding: 'issn_withdrawn',
@@ -294,6 +303,27 @@ function addedOn({ added, snapshot }: RecordedRows): Pick<Verdict, 'addedOn'> {
   return day ? { addedOn: day } : {};
 }
 
+/**
+ * The day a withdrawn journal was added, when that is logged only under its
+ * title and another ISSN, as happens for several hundred. Several journals with
+ * the title would leave open which of them was added.
+ */
+function addedUnderTitle(
+  { forIssns, recordedTitles, titleAdditions }: Evidence,
+  withdrawal: ChangeEntry,
+): Pick<Verdict, 'addedBy' | 'addedOn'> {
+  if (addedOn(forIssns).addedOn !== undefined) return {};
+  const earlier = titleAdditions.filter(
+    ({ date, title }) =>
+      date !== undefined &&
+      date <= withdrawal.orderDate &&
+      recordedTitles.has(titleKey(title ?? '')),
+  );
+  return groupByJournal(earlier).length === 1
+    ? { addedBy: 'title', ...addedOn({ added: earlier, snapshot: [], withdrawn: [] }) }
+    : {};
+}
+
 function newestDay(days: readonly string[]): string | undefined {
   return days.reduce<string | undefined>(
     (newest, day) => (newest === undefined || day > newest ? day : newest),
@@ -306,11 +336,6 @@ export function newestFirst(entries: Iterable<ChangeEntry>): ChangeEntry[] {
   return [...new Set(entries)].sort((a, b) =>
     a.orderDate === b.orderDate ? 0 : a.orderDate < b.orderDate ? 1 : -1,
   );
-}
-
-/** Both ISSNs of a listed journal, as `NNNN-NNNC`. */
-export function recordIssns({ bibjson: { eissn, pissn } }: JournalRecord): string[] {
-  return [pissn, eissn].flatMap((issn) => (issn ? (normalizeIssn(issn) ?? issn) : []));
 }
 
 function goesBy({ bibjson }: JournalRecord, key: string): boolean {
@@ -429,9 +454,19 @@ export function sourceNames(sources: readonly HistorySource[]): string {
 /** How to read a result and what to do next. Empty for a listed journal with nothing to add. */
 export function guidanceFor(
   verdict: Verdict,
-  { falseClaimBy, titleGiven }: { falseClaimBy?: MatchedBy | undefined; titleGiven: boolean },
+  {
+    falseClaimBy,
+    otherClaimIssns = [],
+    titleGiven,
+  }: {
+    falseClaimBy?: MatchedBy | undefined;
+    /** ISSNs of a false claim under the same title that is not this journal's. */
+    otherClaimIssns?: readonly string[] | undefined;
+    titleGiven: boolean;
+  },
 ): string {
-  const { candidates, finding, journal, status, titleMatches, unchecked, withdrawals } = verdict;
+  const { addedBy, candidates, finding, journal, status, titleMatches, unchecked, withdrawals } =
+    verdict;
   const isListed = status === 'listed';
   const held = journal ? recordIssns(journal) : [];
   const withdrawnUnderHeldIssn = withdrawals.some((entry) =>
@@ -466,6 +501,7 @@ export function guidanceFor(
       finding === 'withdrawn_under_title',
       'The withdrawal is logged under the same title and another ISSN, shown in withdrawals.',
     ],
+    [addedBy === 'title', 'The date in added_on is logged under the same title and another ISSN.'],
     [
       status === 'withdrawn' && candidates.length > 0,
       'A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.',
@@ -521,6 +557,10 @@ export function guidanceFor(
     [
       falseClaimBy === 'title',
       'The false-claims entry matches by title only, so confirm that it is the same journal.',
+    ],
+    [
+      otherClaimIssns.length > 0,
+      `DOAJ's false-claims list has this title under another ISSN: ${conjunction.format(otherClaimIssns)}. That may be a different journal, so compare ISSNs before connecting the two.`,
     ],
   ];
   return lines.flatMap(([applies, text]) => (applies ? text : [])).join(' ');

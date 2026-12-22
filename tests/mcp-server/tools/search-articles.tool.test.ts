@@ -26,14 +26,10 @@ import {
   SPARSE_ARTICLE_ROW,
   withDoi,
 } from '../../fixtures/search/records.js';
-import {
-  fieldsOf,
-  movedTo,
-  type ToolInput,
-  useSearchTools,
-} from '../../fixtures/search/tool-calls.js';
+import { fieldsOf, type ToolInput, useSearchTools } from '../../fixtures/search/tool-calls.js';
 import type { RawRecord, SearchAnswer } from '../../helpers/fixtures.js';
 import { recordId, sparseRecord } from '../../helpers/simulated-index.js';
+import { movedTo } from '../../helpers/tool-call.js';
 
 const tools = useSearchTools();
 const search = (input: ToolInput) => tools.ask(searchArticlesTool, input);
@@ -86,6 +82,8 @@ describe('what every live search promises', () => {
     other: { input: { query: 'reef' }, tool: searchJournalsTool },
     textInput: 'query',
     tool: searchArticlesTool,
+    unknownValueRecovery:
+      'Call oajournals_list_reference with topic subjects or countries and part of the name in contains, then pass a returned value.',
   });
 });
 
@@ -412,6 +410,35 @@ describe('order', () => {
     expect((await search({ title: 'reef' })).data.order_applied).toBe(NEWEST);
   });
 
+  it.each([undefined, 'best_match'])(
+    'gives up title matches first, by sort %s, for a query only that makes too long',
+    async (sort) => {
+      const words = Array.from({ length: 28 }, (_, at) => `lagoon${at}`);
+      const query = words.join(' ');
+      const filed = Array.from({ length: 7 }, (_, index) =>
+        sparseRecord(
+          index,
+          index % 2 ? { title: query } : { abstract: query, title: 'Coast' },
+          onDay(1 + index),
+        ),
+      );
+      serve(filed);
+      const input = { limit: 3, query, ...(sort && { sort }) };
+      const pages = await tools.readAll(searchArticlesTool, input);
+      // Newest first, title matches among the rest.
+      expect(pages.flatMap(titlesOf)).toEqual(
+        filed.toReversed().map(({ bibjson }) => bibjson.title),
+      );
+      for (const { data } of pages) {
+        expect(data).toMatchObject({
+          notice: 'The query is too long for sort best_match, so added_newest was applied.',
+          order_applied: 'Most recently added to DOAJ first.',
+          total: 7,
+        });
+      }
+    },
+  );
+
   it('has nothing past the last match, once the matches left were removed', async () => {
     const index = serve(REEFS);
     const { data: first } = await search({ limit: 5, query: 'reef' });
@@ -492,7 +519,7 @@ describe('notices', () => {
   const NAME =
     'Names are stored as deposited, often with initials. Try the family name alone, or orcid.';
   const PLACE =
-    'Affiliations are stored as deposited, and about one article in seven has none. Try a shorter name, or put the place in query.';
+    'Affiliations are stored as deposited, accents included, and about one article in seven has none. Try a shorter name, the spelling with or without accents, or put the place in query.';
   const ISSNS =
     'These journals may have no article records. Call oajournals_check_journals with the ISSNs and detail full, which counts them.';
   const IDS = 'Only about one article in eight records any ORCID iD. Try the name in author.';
@@ -609,6 +636,42 @@ describe('looking up DOIs', () => {
       order_applied: 'In the order the DOIs were given.',
       searched_at: '2026-12-22T12:00:00.000Z',
       total: 3,
+    });
+  });
+
+  it('reads a DOI through the punctuation and link parts copied with it', async () => {
+    serve([withDoi('a', '10.5555/alpha'), withDoi('b', '10.5555/beta.')]);
+    for (const text of [
+      '10.5555/alpha.',
+      '(10.5555/Alpha)',
+      'doi.org/10.5555/alpha/',
+      'https://doi.org/10.5555/alpha?utm_source=x',
+    ]) {
+      expect((await lookUp([text])).data).toMatchObject({
+        ...NONE,
+        articles: [{ doi: '10.5555/alpha', title: 'a' }],
+      });
+    }
+    // One that ends in a full stop is found as it stands.
+    expect((await lookUp(['10.5555/beta.'])).data).toMatchObject({
+      ...NONE,
+      articles: [{ doi: '10.5555/beta.', title: 'b' }],
+    });
+  });
+
+  it('counts two spellings of one DOI once, and names a miss as it was first written', async () => {
+    serve([withDoi('a', '10.5555/alpha')]);
+    const { data } = await lookUp([
+      '10.5555/alpha,',
+      '10.5555/alpha',
+      '10.5555/gone.',
+      '10.5555/gone',
+    ]);
+    expect(data).toMatchObject({
+      ...NONE,
+      articles: [{ doi: '10.5555/alpha' }],
+      total: 1,
+      unmatched_dois: ['10.5555/gone.'],
     });
   });
 

@@ -276,14 +276,23 @@ const LANGUAGES: readonly (readonly [code: string, name: string])[] = [
   ['ZU', 'Zulu'],
 ];
 
-/** Spellings that neither the table nor `Intl.DisplayNames` holds in every runtime. */
+/**
+ * Spellings that neither the table nor `Intl.DisplayNames` holds in every
+ * runtime, and the parts of the United Kingdom, which no journal is filed under.
+ */
 const COUNTRY_ALIASES: readonly (readonly [spelling: string, code: string])[] = [
   ['UK', 'GB'],
   ['Great Britain', 'GB'],
+  ['Britain', 'GB'],
+  ['England', 'GB'],
+  ['Scotland', 'GB'],
+  ['Wales', 'GB'],
+  ['Northern Ireland', 'GB'],
   ['USA', 'US'],
   ['United States of America', 'US'],
   ['Turkey', 'TR'],
   ['Czech Republic', 'CZ'],
+  ['Holland', 'NL'],
   ['Ivory Coast', 'CI'],
   ['Palestine', 'PS'],
   ['DR Congo', 'CD'],
@@ -376,7 +385,8 @@ const MAX_TERM_PIECES = 8;
  * Looks each value up whole, then split at commas with the longest join first,
  * so a term that contains commas can stand in a comma-separated list. `missed`
  * holds each piece that matched nothing. Throws `ValidationError` past
- * {@link MAX_LIST_VALUES} values.
+ * {@link MAX_LIST_VALUES} values, and past the most pieces that many can have,
+ * so that a value repeated without end isn't looked up without end.
  */
 export function resolveList<T>(
   values: readonly string[],
@@ -384,6 +394,11 @@ export function resolveList<T>(
 ): { missed: string[]; resolved: T[] } {
   const resolved = new Set<T>();
   const missed = new Set<string>();
+  const tooLong = (first: string) =>
+    validationError(
+      `A list takes at most ${MAX_LIST_VALUES} values, and the one starting with "${first}" holds more. Split it over several calls.`,
+    );
+  let piecesLeft = MAX_LIST_VALUES * MAX_TERM_PIECES;
   for (const value of values) {
     const pieces = value
       .split(',')
@@ -391,6 +406,9 @@ export function resolveList<T>(
       .filter(Boolean);
     // Commas alone name nothing. Left out, they would turn the filter into an empty group.
     if (pieces.length === 0) missed.add(value);
+    const first = pieces[0] ?? value;
+    piecesLeft -= Math.max(1, pieces.length);
+    if (piecesLeft < 0) throw tooLong(first);
     let start = 0;
     while (start < pieces.length) {
       let end = Math.min(pieces.length, start + MAX_TERM_PIECES);
@@ -406,11 +424,7 @@ export function resolveList<T>(
         resolved.add(match);
         start = end;
       }
-      if (resolved.size + missed.size > MAX_LIST_VALUES) {
-        throw validationError(
-          `A list takes at most ${MAX_LIST_VALUES} values, and the one starting with "${pieces[0]}" holds more. Split it over several calls.`,
-        );
-      }
+      if (resolved.size + missed.size > MAX_LIST_VALUES) throw tooLong(first);
     }
   }
   return { missed: [...missed], resolved: [...resolved] };

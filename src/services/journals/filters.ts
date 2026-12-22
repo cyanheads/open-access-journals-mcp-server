@@ -78,6 +78,12 @@ export interface ArticleFilters {
 
 export interface PolicyFilters extends ArticleFilters {
   /**
+   * The filters that an article record can answer from its copy of the journal's
+   * data, as conditions on articles. The copy can lag the journal, so articles
+   * chosen by them still need their journal checked against `clauses`.
+   */
+  articleClauses: readonly QueryClause[];
+  /**
    * Whether a live row's own prices meet `max_apc`. Absent without `max_apc`,
    * when the clauses alone are exact. The index holds prices and currencies as
    * separate lists, so it also returns journals that meet the number in another
@@ -94,6 +100,8 @@ export interface PolicyFilters extends ArticleFilters {
 /** One filter in both of its meanings. */
 interface FilterTest {
   applied: AppliedFilters;
+  /** The condition on an article's copy of the journal's data, where that has the field. */
+  articleClause?: string;
   clause: string;
   matches(row: SnapshotRow): boolean;
 }
@@ -120,6 +128,8 @@ type PolicyFilterName = keyof PolicyFilterValues;
 /** The later bound of an open-ended date range; the index refuses `*`. */
 const LAST_DATE = '2100-01-01';
 
+const ARTICLE_COUNTRY = 'bibjson.journal.country.exact';
+
 const FEE_TESTS: Record<Fees, Pick<FilterTest, 'clause' | 'matches'>> = {
   none: {
     clause: 'bibjson.apc.has_apc:false AND bibjson.other_charges.has_other_charges:false',
@@ -144,11 +154,17 @@ const POLICY_FILTERS: {
     clause: `(bibjson.apc.has_apc:false OR (bibjson.apc.max.currency.exact:${phrase(currency)} AND bibjson.apc.max.price:[0 TO ${wholeBound(amount)}]))`,
     matches: (row) => apcFits(row.hasApc, row.prices, amount, currency),
   }),
-  subject: ({ clause, matches, terms }) => ({ applied: { subject: terms }, clause, matches }),
+  subject: ({ clause, matches, terms }) => ({
+    applied: { subject: terms },
+    articleClause: clause,
+    clause,
+    matches,
+  }),
   country: (countries) => {
     const codes = new Set(countries.map(({ code }) => code));
     return {
       applied: { country: countries.map(({ name }) => name) },
+      articleClause: anyOf(ARTICLE_COUNTRY, codes),
       clause: anyOf('bibjson.publisher.country.exact', codes),
       matches: (row) => row.country !== undefined && codes.has(countryCode(row.country) ?? ''),
     };
@@ -157,6 +173,7 @@ const POLICY_FILTERS: {
     const codes = new Set(languages.map(({ code }) => code));
     return {
       applied: { language: languages.map(({ name }) => name) },
+      articleClause: anyOf('bibjson.journal.language.exact', codes),
       clause: anyOf('bibjson.language.exact', codes),
       matches: (row) => row.languages.some((name) => codes.has(languageCode(name) ?? '')),
     };
@@ -198,10 +215,12 @@ const POLICY_FILTERS: {
     matches: (row) => row.hasWaiver === waiver,
   }),
   publisher: (names) => {
+    const terms = searchable('publisher', names);
     const phrases = names.map((name) => ` ${foldPhrase(name)} `);
     return {
       applied: { publisher: [...names] },
-      clause: anyOf('bibjson.publisher.name', searchable('publisher', names)),
+      articleClause: anyOf('bibjson.journal.publisher', terms),
+      clause: anyOf('bibjson.publisher.name', terms),
       matches: (row) => {
         const publisher = ` ${foldPhrase(row.publisher ?? '')} `;
         return phrases.some((phrase) => publisher.includes(phrase));
@@ -237,6 +256,7 @@ export function resolvePolicyFilters(
     subject,
   };
 
+  const articleClauses: QueryClause[] = [];
   const clauses: QueryClause[] = [];
   const tests: FilterTest[] = [];
   const add = <Name extends PolicyFilterName>(name: Name) => {
@@ -245,6 +265,7 @@ export function resolvePolicyFilters(
     const test = POLICY_FILTERS[name](value);
     tests.push(test);
     clauses.push({ clause: test.clause, input: name });
+    if (test.articleClause) articleClauses.push({ clause: test.articleClause, input: name });
   };
   for (const name of Object.keys(POLICY_FILTERS) as PolicyFilterName[]) add(name);
 
@@ -258,6 +279,7 @@ export function resolvePolicyFilters(
 
   return {
     applied: Object.assign({}, ...tests.map((test) => test.applied)),
+    articleClauses,
     clauses,
     ...(amount !== undefined && {
       liveRowFits: ({ fees }: LiveFeeRow) => apcFits(fees.apc, fees.apc_prices, amount, currency),
@@ -319,7 +341,7 @@ export function resolveArticleFilters(
   if (country) {
     applied.country = country.map(({ name }) => name);
     const codes = country.map(({ code }) => code);
-    clauses.push({ clause: anyOf('bibjson.journal.country.exact', codes), input: 'country' });
+    clauses.push({ clause: anyOf(ARTICLE_COUNTRY, codes), input: 'country' });
   }
   let { year_from: from, year_to: to } = input;
   if (from !== undefined || to !== undefined) {

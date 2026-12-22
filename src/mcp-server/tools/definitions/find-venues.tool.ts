@@ -9,24 +9,22 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
-import {
-  getClock,
-  getFileStore,
-  getIndexService,
-  getVenueSamples,
-} from '@/services/init-services.js';
+import { getClock, getIndexService, getVenueSamples } from '@/services/init-services.js';
 import { resolvePolicyFilters } from '@/services/journals/filters.js';
 import { findVenues } from '@/services/journals/venues.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
 import { journalRowLines, journalRowSchema } from './_journal-row.js';
+import { subjectsFor } from './_live-search.js';
 import { blankAsUnset, policyFilterShape } from './_schemas.js';
 import { addressLink, labeled, nextPage, recorded } from './_text.js';
 
 const NAME = 'oajournals_find_venues';
 
 const limit = countLimit({ cap: 650, default: 10 });
+const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
+
 /** The upstream shows no more than the newest 1,000 matches. */
 const SAMPLE_CAP = 1_000;
 const sample = countLimit({ cap: SAMPLE_CAP, default: 200 });
@@ -59,7 +57,7 @@ const venueSchema = journalRowSchema
 export const findVenuesTool = tool(NAME, {
   title: 'Find journals that publish on a topic',
   description:
-    "Find journals that already publish on a specific research topic and fit the author's limits on fees, license, language, speed, and other policies. Reads the newest matching articles in the Directory of Open Access Journals (DOAJ), groups them by journal, and keeps the journals that pass the filters, most matching articles first, with example articles. Counts cover only the sampled articles, and about one listed journal in six has no article records and cannot appear. Conference proceedings series can show no author fees even though papers come through paid conferences.",
+    "Find journals that already publish on a specific research topic and fit the author's limits on fees, license, language, speed, and other policies. Reads the newest matching articles in the Directory of Open Access Journals (DOAJ), groups them by journal, and keeps the journals still publishing that pass the filters, most matching articles first, with example articles. Counts cover only the sampled articles, and about one listed journal in six has no article records and cannot appear. Conference proceedings series can show no author fees even though papers come through paid conferences.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -68,14 +66,14 @@ export const findVenuesTool = tool(NAME, {
       .string()
       .max(500)
       .describe(
-        'Words the articles must hold in their title, abstract, or keywords, all of them, such as coral reef restoration. Put a phrase in quotes, join alternatives with OR, and exclude a word with NOT. There is no stemming, so join a plural with OR too.',
+        'Words the articles must hold in their title, abstract, or keywords, all of them, such as coral reef restoration. Put a phrase in quotes, join alternatives with OR, and exclude a word with NOT. There is no stemming, so join a plural with OR too. About 30 words fit, fewer beside long filters or in a non-Latin script.',
       ),
     ...policyFilterShape,
     published_since: blankAsUnset(z.iso.date().optional()).describe(
       'Earliest publication date of the articles to read, as YYYY-MM-DD. Articles are dated by month, so that whole month counts, and one with only a year counts as January.',
     ),
     sample: sample.schema.describe(
-      'Most articles to read, newest first. A larger sample finds more journals and takes longer.',
+      'Most articles to read, newest first. Only articles whose journal meets country, language, publisher, and subject are read. The other filters drop journals afterward, so with those a larger sample finds more. It takes longer.',
     ),
     limit: limit.schema.describe('Most journals to return.'),
     cursor: blankAsUnset(z.string().optional()).describe(
@@ -97,9 +95,15 @@ export const findVenuesTool = tool(NAME, {
     total: z
       .number()
       .describe('Journals in the sample that fit the filters and still publish, on all pages.'),
-    matching_total: z.number().describe('Articles in DOAJ that match the topic, sampled or not.'),
+    matching_total: z
+      .number()
+      .describe(
+        'Articles in DOAJ that match the topic, sampled or not. With country, language, publisher, or subject set, only those whose journal meets them.',
+      ),
     sampled: z.number().describe('Articles read, the newest of those that match.'),
-    journals_seen: z.number().describe('Journals in the sample, before the filters.'),
+    journals_seen: z
+      .number()
+      .describe('Journals in the sample, before the filters are checked on each.'),
     order_applied: z.string().describe('Order of the journals.'),
     filters_applied: appliedFiltersSchema,
     query_read_as: z
@@ -208,10 +212,10 @@ export const findVenuesTool = tool(NAME, {
       : 0;
 
     const deadline = callDeadline(ctx, getClock());
-    // Only a subject needs the journal file, whose first load takes seconds.
-    const file =
-      input.subject && (await getFileStore().journals(ctx.signal, deadline.remainingMs()));
-    const filters = resolvePolicyFilters(input, file?.loaded ? file.data.subjects : undefined);
+    const filters = resolvePolicyFilters(
+      input,
+      await subjectsFor(input.subject, { ctx, deadline }),
+    );
     const since = input.published_since && `${input.published_since.slice(0, 7)}-01`;
 
     const { cached, cutShort, journalsSeen, matchingTotal, sampled, venues } = await findVenues(
@@ -219,9 +223,12 @@ export const findVenuesTool = tool(NAME, {
         filters,
         sample: reading.count,
         topic: {
-          clauses: since
-            ? [{ clause: `index.date:[${since} TO 2100-01-01]`, input: 'published_since' }]
-            : [],
+          clauses: [
+            ...filters.articleClauses,
+            ...(since
+              ? [{ clause: `index.date:[${since} TO 2100-01-01]`, input: 'published_since' }]
+              : []),
+          ],
           text: textCondition(topic, 'articles', 'topic'),
         },
       },
@@ -241,6 +248,7 @@ export const findVenuesTool = tool(NAME, {
       counting_rule: `Counts cover only the articles sampled, ${sampled} of ${matchingTotal} that match, newest first. About one listed journal in six has no article records and cannot appear here.`,
     });
     const filterNames = filters.clauses.map((clause) => clause.input).join(', ');
+    const narrowing = filters.articleClauses.map((clause) => clause.input);
     const hasUnread = sampled < matchingTotal;
     const canReadMore = reading.count < SAMPLE_CAP;
     const notices = [
@@ -251,6 +259,9 @@ export const findVenuesTool = tool(NAME, {
       matchingTotal === 0 &&
         'No article matches every word. Drop a word, or join alternatives and plurals with OR.',
       matchingTotal === 0 && since && 'An earlier published_since can help too.',
+      matchingTotal === 0 &&
+        narrowing.length > 0 &&
+        `Only articles whose journal meets ${LIST.format(narrowing)} were counted, so relaxing ${narrowing.length > 1 ? 'one' : 'it'} can help too.`,
       sampled > 0 &&
         journalsSeen === 0 &&
         'None of the articles sampled records a journal ISSN, so no venue can be named.',

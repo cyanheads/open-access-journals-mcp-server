@@ -4,7 +4,6 @@
  * @module tests/mcp-server/tools/helpers/text.test
  */
 
-import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
   addressLink,
@@ -14,26 +13,8 @@ import {
   recorded,
   recordedList,
 } from '@/mcp-server/tools/definitions/_text.js';
+import { decodeEntities, textOfHtml, toHtml } from '../../../helpers/markdown.js';
 
-/** What a CommonMark parser makes of each document. Bun has one built in, and the tests run on Node. */
-function toHtml(documents: readonly string[]): string[] {
-  const script =
-    'console.log(JSON.stringify((await Bun.stdin.json()).map((text) => Bun.markdown.html(text))))';
-  const input = JSON.stringify(documents);
-  return JSON.parse(execFileSync('bun', ['-e', script], { encoding: 'utf8', input })) as string[];
-}
-
-const ENTITIES: Readonly<Record<string, string>> = {
-  '&amp;': '&',
-  '&gt;': '>',
-  '&lt;': '<',
-  '&quot;': '"',
-};
-const decoded = (html: string) =>
-  html.replace(/&(?:amp|gt|lt|quot);/g, (name) => ENTITIES[name] ?? name);
-
-/** The text a reader sees. */
-const textOf = (html: string) => decoded(html.replaceAll('<br />\n', '\n').replace(/<[^>]*>/g, ''));
 /** Opening tags in order, line breaks aside. */
 const tagsOf = (html: string) =>
   [...html.matchAll(/<([a-z][a-z0-9]*)/g)].map(([, tag]) => tag).filter((tag) => tag !== 'br');
@@ -116,9 +97,48 @@ describe.each(Object.keys(PLACES))('a value %s', (place) => {
     testCase.place === place ? [{ ...testCase, html: HTML[i] as string }] : [],
   );
   it.each(cases)('reads back unchanged with $name', ({ html, tags, text }) => {
-    expect(textOf(html)).toBe(text);
+    expect(textOfHtml(html)).toBe(text);
     // Nothing in the value became markup, and nothing around it broke.
     expect(tagsOf(html)).toEqual(tags);
+  });
+});
+
+describe('a character no reader can see', () => {
+  const HIDDEN = {
+    'a right-to-left override': '\u{202e}',
+    'a zero-width space': '\u{200b}',
+    'a soft hyphen': '\u{ad}',
+    'a tag letter': '\u{e0061}',
+    'a byte order mark': '\u{feff}',
+  };
+  const MARKDOWN = Object.values(HIDDEN).map((hidden) =>
+    [
+      `- **${recorded(`${hidden}Soil${hidden}`)}** · next`,
+      recordedList([`Soil${hidden}`, hidden]),
+      blockquote(`Soil ${hidden}\n${hidden}`),
+      addressLink(`https://example.org/${hidden}soil`),
+    ].join('\n\n'),
+  );
+  const PARSED = toHtml(MARKDOWN);
+
+  it.each(Object.entries(HIDDEN).map(([name, hidden], i) => ({ hidden, i, name })))(
+    'is written out for $name, and reads back as itself',
+    ({ hidden, i }) => {
+      expect(MARKDOWN[i]).not.toContain(hidden);
+      expect(MARKDOWN[i]).toContain(`&#${hidden.codePointAt(0)};`);
+      const text = textOfHtml(PARSED[i] as string);
+      expect(text).toContain(`${hidden}Soil${hidden} · next`);
+      expect(text).toContain(`Soil${hidden} | ${hidden}`);
+      expect(text).toContain(`Soil ${hidden}\n${hidden}`);
+      expect(text).toContain(`https://example.org/${hidden}soil`);
+    },
+  );
+
+  it('is kept where a script or an emoji needs it', () => {
+    const persian = 'می\u{200c}خواهم';
+    const emoji = '👩\u{200d}🔬 ❤\u{fe0f}';
+    expect(recorded(persian)).toBe(persian);
+    expect(recorded(emoji)).toBe(emoji);
   });
 });
 
@@ -175,13 +195,13 @@ describe('a link', () => {
 
   it.each(Object.entries(LINKS))('holds and shows an address with %s', (_, [url, href]) => {
     const [, target, text] = /<a href="([^"]*)">(.*)<\/a>, next/.exec(htmlOf(url)) ?? [];
-    expect(decoded(target ?? '')).toBe(href);
-    expect(decoded(text ?? '')).toBe(url);
+    expect(decodeEntities(target ?? '')).toBe(href);
+    expect(decodeEntities(text ?? '')).toBe(url);
     expect(tagsOf(htmlOf(url))).toEqual(['ul', 'li', 'a']);
   });
 
   it.each(Object.entries(TEXTS))('is plain text for an address with %s', (_, url) => {
-    expect(textOf(htmlOf(url))).toBe(`\n${url} (${url}), next\n\n`.replaceAll('\r', '\n'));
+    expect(textOfHtml(htmlOf(url))).toBe(`\n${url} (${url}), next\n\n`.replaceAll('\r', '\n'));
     expect(tagsOf(htmlOf(url))).toEqual(['ul', 'li']);
   });
 });

@@ -20,6 +20,7 @@ import {
   type Verdict,
 } from '@/services/journals/check-decision.js';
 import { sparseRecord } from '../../helpers/simulated-index.js';
+import { snapshotRow } from '../files/support.js';
 
 const GIVEN = '0000-0019';
 const ALSO_GIVEN = '0000-0027';
@@ -54,19 +55,8 @@ function undated({ date: _, ...entry }: ChangeEntry): ChangeEntry {
 }
 
 function inFile(issns: readonly string[], fields: Partial<SnapshotRow> = {}): SnapshotRow {
-  return {
-    addedAt: '2015-01-01T00:00:00Z',
-    issns,
-    languages: [],
-    licenses: [],
-    preserved: false,
-    prices: [],
-    recordId: 'record',
-    reviewProcess: [],
-    subjectPaths: [],
-    title: 'Alpha',
-    ...fields,
-  };
+  const addedAt = '2015-01-01T00:00:00Z';
+  return snapshotRow({ addedAt, issns, recordId: 'record', title: 'Alpha', ...fields });
 }
 
 function listedJournal(title: string, pissn: string, eissn?: string): JournalRecord {
@@ -111,6 +101,7 @@ function evidence({
     sameTitle: [],
     snapshotDate: FILE_DATE,
     successors: [],
+    titleAdditions: [],
     titleWithdrawals: [],
     unread: [],
     ...rest,
@@ -459,6 +450,44 @@ describe('each row of the decision table', () => {
   });
 });
 
+describe('an addition logged only under the title and another ISSN', () => {
+  const own = withdrawn('2020-06-01', [GIVEN]);
+  const under = (...titleAdditions: ChangeEntry[]) =>
+    decide(withIssn({ titleAdditions, withdrawn: [own] }));
+
+  it('dates a journal withdrawn under the ISSN given', () => {
+    expect(under(added('2016-01-01', [OTHER]))).toMatchObject({
+      addedBy: 'title',
+      addedOn: '2016-01-01',
+      status: 'withdrawn',
+    });
+  });
+
+  it.each<[string, ChangeEntry[]]>([
+    ['comes after the withdrawal', [added('2020-06-02', [OTHER])]],
+    ['is under a title nothing records for the ISSN', [added('2016-01-01', [OTHER], 'Beta')]],
+    ['has no readable date', [undated(added('2016-01-01', [OTHER]))]],
+    ['is of two journals', [added('2016-01-01', [OTHER]), added('2017-01-01', [ANOTHER])]],
+  ])('gives no date when it %s', (_when, additions) => {
+    const verdict = under(...additions);
+    expect(verdict.status).toBe('withdrawn');
+    expect(verdict).not.toHaveProperty('addedOn');
+    expect(verdict).not.toHaveProperty('addedBy');
+  });
+
+  it('counts for nothing beside one under the ISSN itself', () => {
+    const verdict = decide(
+      withIssn({
+        added: [added('2015-01-01', [GIVEN])],
+        titleAdditions: [added('2016-01-01', [OTHER])],
+        withdrawn: [own],
+      }),
+    );
+    expect(verdict.addedOn).toBe('2015-01-01');
+    expect(verdict).not.toHaveProperty('addedBy');
+  });
+});
+
 /**
  * Rows 1 and 2, 2 and 3, and 11 and 12 can't both hold, because one needs what
  * the other rules out. The last test stands at the border of the latter two.
@@ -709,6 +738,7 @@ describe('any evidence at all', () => {
       sameTitle: mostlyNone(journals),
       successors: mostlyNone(journals),
       titleAdded: mostlyNone(entries(added)),
+      titleAdditions: mostlyNone(entries(added)),
       titleInFile: mostlyNone(fileRows),
       titleWithdrawals: mostlyNone(entries(withdrawn)),
       titleWithdrawn: mostlyNone(entries(withdrawn)),
@@ -762,6 +792,7 @@ const ADVICE = {
     'Read the reason before drawing a conclusion: some concern publishing practice, others a closed journal, a dead website, or a missed reapplication deadline.',
   withdrawnUnderTitle:
     'The withdrawal is logged under the same title and another ISSN, shown in withdrawals.',
+  addedUnderTitle: 'The date in added_on is logged under the same title and another ISSN.',
   withdrawnBesideListed:
     'A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.',
   removed:
@@ -788,6 +819,8 @@ const ADVICE = {
     "DOAJ's false-claims list names this journal as claiming, now or in the past, to be listed when it was not. The list gives no date for the claim.",
   falseClaimByTitle:
     'The false-claims entry matches by title only, so confirm that it is the same journal.',
+  otherClaim:
+    "DOAJ's false-claims list has this title under another ISSN: 0000-0043 and 0000-0051. That may be a different journal, so compare ISSNs before connecting the two.",
 } as const;
 
 describe('guidance', () => {
@@ -838,6 +871,11 @@ describe('guidance', () => {
       'withdrawn under another ISSN',
       withIssn({ ...wasAdded, ...elsewhere }),
       ['withdrawn', 'withdrawnUnderTitle'],
+    ],
+    [
+      'withdrawn, and added under another ISSN',
+      withIssn({ titleAdditions: [added('2016-01-01', [OTHER])], withdrawn: [own] }),
+      ['withdrawn', 'addedUnderTitle'],
     ],
     [
       'withdrawn beside a listed journal of that title',
@@ -941,6 +979,14 @@ describe('guidance', () => {
       );
     });
   }
+
+  it('names the ISSNs of a false claim by another journal with the title', () => {
+    const told = guidanceFor(decide(withTitle({ sameTitle: [alpha] })), {
+      otherClaimIssns: [ANOTHER, FURTHER],
+      titleGiven: true,
+    });
+    expect(told).toBe(`${ADVICE.byTitleOnly} ${ADVICE.otherClaim}`);
+  });
 
   it('names every source that could not be read', () => {
     const held = withIssn({ unread: [...HISTORY_SOURCES] });

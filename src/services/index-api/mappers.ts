@@ -4,7 +4,7 @@
  * @module services/index-api/mappers
  */
 
-import { normalizeDoi, normalizeOrcid } from '@/services/journals/identifiers.js';
+import { canonicalIssns, normalizeDoi, normalizeOrcid } from '@/services/journals/identifiers.js';
 import { highestPrices } from '@/services/journals/prices.js';
 import { foldPhrase } from '@/services/journals/title-key.js';
 import type { ArticleAuthor, ArticleRecord, JournalRecord } from './records.js';
@@ -248,6 +248,11 @@ export function toArticleRow(
       keywords: include.includes('keywords') ? bibjson.keywords : undefined,
     }),
   };
+}
+
+/** Both ISSNs of a journal record, print first, in the form {@link canonicalIssns} gives. */
+export function recordIssns({ bibjson: { eissn, pissn } }: JournalRecord): string[] {
+  return canonicalIssns([pissn, eissn].flatMap((issn) => issn ?? []));
 }
 
 /** Every DOI on the record, in the form a lookup asks for. Text that isn't a DOI is left out. */

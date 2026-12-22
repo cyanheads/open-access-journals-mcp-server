@@ -11,6 +11,9 @@ import {
   type IndexService,
   type IssnLookupOptions,
 } from '@/services/index-api/index-service.js';
+import { planSearch } from '@/services/index-api/paging.js';
+import { issnOf } from '../../fixtures/check/sources.js';
+import { CONTROL_SUCCESSOR, PLOS_ONE } from '../../fixtures/index-controls.js';
 import { startCall, type TestCallOptions } from '../../helpers/call-context.js';
 import { useFakeClock } from '../../helpers/fake-clock.js';
 import {
@@ -31,11 +34,8 @@ beforeEach(() => {
 });
 afterEach(() => service.dispose());
 
-const PLOS_ONE = fixtureRecord('index-api/journal-search-one-issn.json');
 const DISCONTINUED = fixtureRecord('index-api/journal-search-discontinued.json');
 const SUCCESSORS = fixtureJson<SearchAnswer>('index-api/journal-search-replaces.json').results;
-/** Holds a predecessor that every successor lookup also asks for. */
-const CONTROL_SUCCESSOR = sparseRecord('successor-control', { replaces: ['1304-9399'] });
 
 const UNAVAILABLE = {
   code: JsonRpcErrorCode.ServiceUnavailable,
@@ -409,5 +409,42 @@ describe('looking up articles by DOI', () => {
     // The first batch failed, so what is unread comes first and nothing is in both or neither.
     expect([...lookup.unread, ...dois.filter((doi) => lookup.found.has(doi))]).toEqual(dois);
     expect(index.seen[0]?.query).toContain(`"${lookup.unread.at(-1)}"`);
+  });
+});
+
+describe('a lookup among others', () => {
+  const MANY = Array.from({ length: 1_000 }, (_, i) => issnOf(i + 1));
+
+  it('has two requests in line at most, so another call gets its turn', async () => {
+    serve([PLOS_ONE]);
+    const lookup = service.findJournalsByIssn(MANY, startCall());
+    const plan = planSearch(
+      'journals',
+      { clauses: [{ clause: 'bibjson.title:"plos"', input: 'query' }] },
+      'id',
+    );
+    await clock.settle(service.search(plan, { limit: 1 }, startCall()));
+    const asked = upstream.calls.map(({ request }) => decodeURIComponent(request.url));
+    expect(asked.findIndex((url) => url.includes('bibjson.title:"plos"'))).toBeLessThanOrEqual(2);
+    expect((await clock.settle(lookup)).unread).toEqual([]);
+  });
+
+  it('takes no longer alone than the pace of its requests', async () => {
+    serve([PLOS_ONE]);
+    await clock.settle(service.findJournalsByIssn(MANY, startCall()));
+    expect(upstream.calls.length).toBeGreaterThan(3);
+    expect(clock.elapsedMs()).toBe((upstream.calls.length - 1) * 500);
+  });
+});
+
+describe('a total no lookup can have', () => {
+  it('fails after one request, and is never turned into pages', async () => {
+    const records = [PLOS_ONE];
+    upstream.route(
+      hostRoute('doaj.org', () => Response.json({ results: records, total: 11_000_000 })),
+    );
+    const failure = clock.settle(service.findArticlesByDoi(['10.5555/a'], startCall()));
+    await expect(failure).rejects.toMatchObject(UNAVAILABLE);
+    expect(upstream.calls).toHaveLength(1);
   });
 });

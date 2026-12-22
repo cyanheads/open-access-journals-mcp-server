@@ -5,7 +5,7 @@
  */
 
 /** Below the 60 s at which common clients give up on a tool call. */
-export const CALL_BUDGET_MS = 45_000;
+const CALL_BUDGET_MS = 45_000;
 
 export interface CallDeadline {
   /** Milliseconds left, never negative. */

@@ -10,10 +10,12 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
 import { findVenuesTool } from '@/mcp-server/tools/definitions/find-venues.tool.js';
 import { searchJournalsTool } from '@/mcp-server/tools/definitions/search-journals.tool.js';
+import { getVenueSamples } from '@/services/init-services.js';
 import { issnOf } from '../../fixtures/check/sources.js';
 import { describeLiveTool, expectSharedFailure } from '../../fixtures/search/live-tool-suite.js';
 import {
   charging,
+  filedUnder,
   RICH_ARTICLE,
   RICH_ARTICLE_ROW,
   RICH_JOURNAL,
@@ -28,6 +30,8 @@ import {
   type ToolInput,
   useSearchTools,
 } from '../../fixtures/search/tool-calls.js';
+import { NO_APC_KEPT } from '../../fixtures/texts.js';
+import { CALL_BUDGET_MS } from '../../helpers/call-context.js';
 import type { RawRecord } from '../../helpers/fixtures.js';
 import { recordId, type SimulatedDirectory, sparseRecord } from '../../helpers/simulated-index.js';
 import { hang } from '../../helpers/upstream.js';
@@ -57,8 +61,13 @@ const [ONE, TWO, THREE, FOUR, FIVE] = [1, 2, 3, 4, 5].map(issnOf) as [
 
 /** An article on reefs, out in a month such as `2026-05`. */
 function paper(title: string, date: string, ...issns: string[]): RawRecord {
+  return paperIn({ issns }, title, date);
+}
+
+/** The same, with what the record says of its journal. */
+function paperIn(journal: Record<string, unknown>, title: string, date: string): RawRecord {
   const [year, month] = date.split('-');
-  return sparseRecord(title, { journal: { issns }, keywords: ['reef'], month, title, year });
+  return sparseRecord(title, { journal, keywords: ['reef'], month, title, year });
 }
 
 const papers = (count: number, date: string, ...issns: string[]) =>
@@ -66,9 +75,6 @@ const papers = (count: number, date: string, ...issns: string[]) =>
 
 const journal = (title: string, eissn: string, bibjson: Record<string, unknown> = {}) =>
   sparseRecord(title, { eissn, title, ...bibjson });
-
-const NO_APC_KEPT =
-  'Journals with no APC are included. Those that charge one but quote no price in USD are left out.';
 
 describe('what every live search promises', () => {
   describeLiveTool(tools, {
@@ -276,20 +282,34 @@ describe('journals that are left out', () => {
     serve({
       articles,
       journals: [
-        journal('fits', ONE, { language: ['PT'], publisher: { country: 'BR' } }),
-        journal('elsewhere', TWO, { language: ['PT'], publisher: { country: 'PT' } }),
-        journal('in Spanish', THREE, { language: ['ES'], publisher: { country: 'BR' } }),
+        journal('fits', ONE, { publication_time_weeks: 8, waiver: { has_waiver: true } }),
+        journal('no waiver', TWO, { publication_time_weeks: 8, waiver: { has_waiver: false } }),
+        journal('slow', THREE, { publication_time_weeks: 9, waiver: { has_waiver: true } }),
         journal('unstated', FOUR),
       ],
     });
-    const answer = await find({ country: 'br', language: 'Portuguese' });
+    const answer = await find({ max_weeks: 8, waiver: true });
     expect(titlesOf(answer)).toEqual(['fits']);
     expect(answer.data).toMatchObject({
-      filters_applied: { country: ['Brazil'], language: ['Portuguese'] },
+      filters_applied: { max_weeks: 8, waiver: true },
       journals_seen: 4,
       total: 1,
     });
     expect(answer.data).not.toHaveProperty('notice');
+  });
+
+  it('fail one by the journal record, whatever the article still says', async () => {
+    const stale = { country: 'BR', language: ['PT'] };
+    serve({
+      articles: [ONE, TWO].map((issn) => paperIn({ ...stale, issns: [issn] }, issn, '2026-05')),
+      journals: [
+        journal('fits', ONE, { language: ['PT'], publisher: { country: 'BR' } }),
+        journal('now in English', TWO, { language: ['EN'], publisher: { country: 'BR' } }),
+      ],
+    });
+    const answer = await find({ country: 'br', language: 'Portuguese' });
+    expect(titlesOf(answer)).toEqual(['fits']);
+    expect(answer.data).toMatchObject({ journals_seen: 2, total: 1 });
   });
 
   it('cost more than max_apc in its own currency', async () => {
@@ -344,6 +364,40 @@ describe('the sample', () => {
     });
   });
 
+  it.each<[name: string, input: unknown, article: object, record: object]>([
+    ['country', 'Brazil', { country: 'BR' }, { publisher: { country: 'BR' } }],
+    ['language', 'pt', { language: ['EN', 'PT'] }, { language: ['EN', 'PT'] }],
+    [
+      'publisher',
+      'universidade federal',
+      { publisher: 'Universidade Federal do Mar' },
+      { publisher: { name: 'Universidade Federal do Mar' } },
+    ],
+  ])('is spent on articles whose journal meets %s', async (name, input, inArticle, inRecord) => {
+    serve({
+      articles: [
+        ...papers(6, '2026-05', TWO),
+        ...[1, 2].map((n) => paperIn({ ...inArticle, issns: [ONE] }, `old ${n}`, '2020-01')),
+      ],
+      journals: [journal('Coral Quarterly', ONE, { ...inRecord }), journal('Reef Reports', TWO)],
+    });
+    const answer = await find({ [name]: input, sample: 5 });
+    expect(countsOf(answer)).toEqual({ 'Coral Quarterly': 2 });
+    expect(answer.data).toMatchObject({ journals_seen: 1, matching_total: 2, sampled: 2 });
+  });
+
+  it('is spent on articles whose journal is filed under subject', async () => {
+    const filed = (record: RawRecord) => filedUnder(record, 'Q', 'QH1-278.5');
+    tools.serveFiles();
+    serve({
+      articles: [...papers(6, '2026-05', TWO), filed(paperIn({ issns: [ONE] }, 'old', '2020-01'))],
+      journals: [filed(journal('Coral Quarterly', ONE)), journal('Reef Reports', TWO)],
+    });
+    const answer = await find({ sample: 5, subject: 'Science' });
+    expect(countsOf(answer)).toEqual({ 'Coral Quarterly': 1 });
+    expect(answer.data).toMatchObject({ matching_total: 1, sampled: 1 });
+  });
+
   it('is every match when there are fewer than asked for', async () => {
     serve({ articles: papers(3, '2026-01', ONE), journals });
     const { data } = await find({ sample: 1_000 });
@@ -376,7 +430,7 @@ describe('the sample', () => {
     });
     // Sampling ends 30 s into the call, and the lookup has the other 15.
     expect(tools.clock.elapsedMs()).toBeGreaterThanOrEqual(30_000);
-    expect(tools.clock.elapsedMs()).toBeLessThan(45_000);
+    expect(tools.clock.elapsedMs()).toBeLessThan(CALL_BUDGET_MS);
   });
 
   it('is worth nothing when a part of the journal lookup fails', async () => {
@@ -475,7 +529,9 @@ describe('pages', () => {
     const index = serve(RECORDS);
     const { data: first } = await find({ limit: 5 });
     const { data: other } = await find({ limit: 5, topic: 'reef OR kelp' });
-    for (let word = 0; word < 48; word++) await find({ topic: `kelp${word}` });
+    // Fillers go straight into the cache, since 48 more searches would take seconds.
+    const filler = { journals: [], matchingTotal: 0, sampled: 0 };
+    for (let entry = 0; entry < 48; entry++) getVenueSamples().set(`filler ${entry}`, filler);
     // Used again, so that the other one is now the oldest of the 50.
     await find({ limit: 5 });
     await find({ topic: 'moss' });
@@ -486,6 +542,13 @@ describe('pages', () => {
     expect(articleRequests(index)).toBe(read);
     const lost = await find({ cursor: other.next_cursor, limit: 5, topic: 'reef OR kelp' });
     expect(lost.data.notice).toBe(REREAD);
+  });
+
+  it('come from a sample of their own for another country', async () => {
+    const index = serve(RECORDS);
+    await find({ sample: 50 });
+    await find({ country: 'BR', sample: 50 });
+    expect(articleRequests(index)).toBe(2);
   });
 
   it('share a sample with a caller who sets other filters', async () => {
@@ -509,13 +572,22 @@ describe('notices', () => {
   it.each<[input: ToolInput, notice: string]>([
     [{ topic: 'kelp' }, NO_ARTICLE],
     [{ published_since: '2026-06-01' }, `${NO_ARTICLE} An earlier published_since can help too.`],
+    [{ topic: 'kelp', waiver: true }, NO_ARTICLE],
     [
-      { country: 'BR', waiver: true },
-      'No journal of the 2 found on this topic passes the filters. Relax one of: country, waiver.',
+      { country: 'BR', language: 'pt', waiver: true },
+      `${NO_ARTICLE} Only articles whose journal meets country and language were counted, so relaxing one can help too.`,
     ],
     [
-      { country: 'BR', sample: 1 },
-      'No journal of the 1 found on this topic passes the filters. Relax one of: country, or raise sample.',
+      { country: 'BR', published_since: '2026-06-01' },
+      `${NO_ARTICLE} An earlier published_since can help too. Only articles whose journal meets country were counted, so relaxing it can help too.`,
+    ],
+    [
+      { fees: 'none', waiver: true },
+      'No journal of the 2 found on this topic passes the filters. Relax one of: fees, waiver.',
+    ],
+    [
+      { sample: 1, waiver: true },
+      'No journal of the 1 found on this topic passes the filters. Relax one of: waiver, or raise sample.',
     ],
     [{}, 'DOAJ lists none of the journals in the sample as still publishing.'],
     [
@@ -540,8 +612,8 @@ describe('notices', () => {
     expect((await find({ sample: 1_000 })).data.notice).toBe(
       'DOAJ lists none of the journals in the sample as still publishing. Narrow the topic: only its newest 1,000 articles can be read.',
     );
-    expect((await find({ country: 'BR', sample: 2_000 })).data.notice).toBe(
-      'Requested sample 2000; applied 1000, the most one call takes. No journal of the 1 found on this topic passes the filters. Relax one of: country, or narrow the topic.',
+    expect((await find({ sample: 2_000, waiver: true })).data.notice).toBe(
+      'Requested sample 2000; applied 1000, the most one call takes. No journal of the 1 found on this topic passes the filters. Relax one of: waiver, or narrow the topic.',
     );
   });
 

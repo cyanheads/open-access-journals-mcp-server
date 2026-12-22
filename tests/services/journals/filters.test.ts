@@ -14,27 +14,13 @@ import {
   resolveArticleFilters,
   resolvePolicyFilters,
 } from '@/services/journals/filters.js';
-import { CSV_NAME, sample, thrownBy } from '../files/support.js';
+import { CSV_NAME, sample, snapshotRow, thrownBy } from '../files/support.js';
 
 const snapshot = parseJournalCsv(sample('journals'), CSV_NAME);
 const { subjects } = snapshot;
 
-/** A CSV row that lacks everything the values given don't state. */
-function row(values: Partial<SnapshotRow> = {}): SnapshotRow {
-  return {
-    addedAt: '2020-01-02T03:04:05Z',
-    issns: ['1932-6203'],
-    languages: [],
-    licenses: [],
-    preserved: false,
-    prices: [],
-    recordId: 'r1',
-    reviewProcess: [],
-    subjectPaths: [],
-    title: 'A Journal',
-    ...values,
-  };
-}
+const row = (values: Partial<SnapshotRow> = {}) =>
+  snapshotRow({ issns: ['1932-6203'], recordId: 'r1', title: 'A Journal', ...values });
 
 const policy = (input: Partial<PolicyFilterInput>, index = subjects) =>
   resolvePolicyFilters({ apc_currency: 'USD', ...input }, index);
@@ -336,6 +322,24 @@ describe('policy filters together', () => {
     expect(filters.matches(row({ ...passing, country: 'Chile' }))).toBe(false);
     expect(filters.matches(row({ ...passing, hasApc: true }))).toBe(false);
     expect(filters.matches(row({ ...passing, weeksToPublication: 11 }))).toBe(false);
+  });
+
+  it('hold apart what an article record can answer, in its own fields', () => {
+    const filters = policy({
+      country: ['BR'],
+      fees: 'none',
+      language: ['Portuguese'],
+      max_weeks: 10,
+      publisher: ['Universidade Federal'],
+      subject: ['Nursing'],
+    });
+    expect(filters.articleClauses.toSorted((a, b) => a.input.localeCompare(b.input))).toEqual([
+      { clause: 'bibjson.journal.country.exact:("BR")', input: 'country' },
+      { clause: 'bibjson.journal.language.exact:("PT")', input: 'language' },
+      { clause: 'bibjson.journal.publisher:("Universidade Federal")', input: 'publisher' },
+      { clause: 'index.schema_codes_tree.exact:("LCC\\:RT1-120")', input: 'subject' },
+    ]);
+    expect(policy({ fees: 'none', max_weeks: 10, waiver: true }).articleClauses).toEqual([]);
   });
 
   it('report each filter as it was resolved', () => {

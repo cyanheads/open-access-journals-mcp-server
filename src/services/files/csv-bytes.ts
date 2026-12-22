@@ -16,6 +16,8 @@ export type SourceFileProblem =
   | 'http_status'
   /** The journal CSV's address led somewhere it shouldn't. */
   | 'bad_redirect'
+  /** The file went past the most the server reads. */
+  | 'too_large'
   /** The answer wasn't CSV. */
   | 'not_csv'
   /** The header row, or a column the server reads, wasn't found. */

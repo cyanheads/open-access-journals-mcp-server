@@ -4,17 +4,19 @@
  * @module tests/mcp-server/tools/list-changes.tool.test
  */
 
-import { Buffer } from 'node:buffer';
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { listChangesTool } from '@/mcp-server/tools/definitions/list-changes.tool.js';
 import { disposeServices, initServices } from '@/services/init-services.js';
-import { useFakeClock } from '../../helpers/fake-clock.js';
-import { fixtureRecord } from '../../helpers/fixtures.js';
+import { PLOS_ONE } from '../../fixtures/index-controls.js';
+import { FILES_RECOVERY, FILES_UNAVAILABLE, invalidCursor } from '../../fixtures/texts.js';
+import { CALL_BUDGET_MS } from '../../helpers/call-context.js';
+import { HOUR_MS, useFakeClock } from '../../helpers/fake-clock.js';
 import { type SimulatedIndex, simulateIndex, sparseRecord } from '../../helpers/simulated-index.js';
-import { hang, htmlPage, refuseConnection } from '../../helpers/upstream.js';
+import { answerOf, failureOf, movedTo, textOf, walkPages } from '../../helpers/tool-call.js';
+import { hang, htmlPage, isIndexRequest, refuseConnection } from '../../helpers/upstream.js';
 import {
   csv,
   type Endpoint,
@@ -23,13 +25,11 @@ import {
   htmlAnswer,
   sheetAnswer,
   type Upstream,
+  withdrawnSheet,
 } from '../../services/files/support.js';
 
 const clock = useFakeClock();
 
-const HOUR_MS = 3_600_000;
-/** What a call may take before clients give up on it. */
-const CALL_BUDGET_MS = 45_000;
 const CURRENT_LOG =
   'https://docs.google.com/spreadsheets/d/1Kv3MbgFSgtSDnEGkA2JacrSjunRu0umHeZCtcMeqO5E/edit';
 const ARCHIVED_LOG =
@@ -53,9 +53,6 @@ interface Page {
   total: number;
 }
 
-/** A journal every lookup also asks for, to show that it was understood. */
-const CONTROL = fixtureRecord('index-api/journal-search-one-issn.json');
-
 let files: Upstream;
 let index: SimulatedIndex;
 /** Answers the live index. */
@@ -63,14 +60,12 @@ let answerSearch: (request: Request) => Promise<Response> | Response;
 
 beforeEach(() => {
   files = fakeUpstream();
-  index = simulateIndex([CONTROL]);
+  index = simulateIndex([PLOS_ONE]);
   answerSearch = index.respond;
   initServices({
     fetch: async (input, init) => {
       const request = new Request(input, init);
-      return new URL(request.url).pathname.startsWith('/api/')
-        ? answerSearch(request)
-        : files.fetch(request);
+      return isIndexRequest(request) ? answerSearch(request) : files.fetch(request);
     },
     now: clock.now,
   });
@@ -83,23 +78,8 @@ afterEach(() => {
 const call = (input: Input = {}, context: { signal?: AbortSignal } = {}) =>
   clock.settle(runToolContract(listChangesTool, input, { context }));
 
-const textOf = ({ content }: Awaited<ReturnType<typeof call>>) =>
-  content.map((block) => (block.type === 'text' ? block.text : '')).join('');
-
-async function list(input: Input = {}): Promise<Page> {
-  const result = await call(input);
-  if (result.isError) throw new Error(textOf(result));
-  return result.structuredContent as unknown as Page;
-}
-
-async function failure(input: Input) {
-  const result = await call(input);
-  expect(result.isError).toBe(true);
-  const { error } = result.structuredContent as {
-    error: { code: number; data: Record<string, unknown>; message: string };
-  };
-  return { ...error, text: textOf(result) };
-}
+const list = async (input: Input = {}) => answerOf<Page>(await call(input));
+const failure = async (input: Input) => failureOf(await call(input));
 
 const titles = ({ changes }: { changes: Change[] }) => changes.map(({ title }) => title);
 
@@ -110,11 +90,10 @@ const OLDEST = ['Removed in bulk', 'Oldest'];
 
 /** Serves these as the current withdrawals, above one entry in each archived sheet. */
 function serveWithdrawals(rows: readonly Withdrawal[]): void {
-  const header = ['Journal Title', 'ISSN', 'Date Removed (dd/mm/yyyy)', 'Reason'];
-  files.answers['withdrawn-current'] = sheetAnswer(csv([header, ...rows]));
-  files.answers['withdrawn-archived'] = sheetAnswer(
-    csv([header, ['Oldest', '', '11-May-2014', 'Ceased publishing']]),
-  );
+  files.answers['withdrawn-current'] = withdrawnSheet(rows);
+  files.answers['withdrawn-archived'] = withdrawnSheet([
+    ['Oldest', '', '11-May-2014', 'Ceased publishing'],
+  ]);
   files.answers['removed-2016'] = sheetAnswer(
     csv([
       ['Journal Name', 'E-ISSN', 'P-ISSN'],
@@ -124,17 +103,12 @@ function serveWithdrawals(rows: readonly Withdrawal[]): void {
 }
 
 /** Follows the cursors to the end, with the next of `limits` on each page. */
-async function walk(input: Input, limits: readonly number[]): Promise<Page[]> {
-  const pages: Page[] = [];
-  let cursor: string | undefined;
-  do {
-    const limit = limits[pages.length % limits.length];
-    const page = await list({ ...input, limit, ...(cursor && { cursor }) });
-    pages.push(page);
-    cursor = page.next_cursor;
-  } while (cursor);
-  return pages;
-}
+const walk = (input: Input, limits: readonly number[]) =>
+  walkPages(
+    (paging) => list({ ...input, ...paging }),
+    ({ next_cursor }) => next_cursor,
+    limits,
+  );
 
 const UNDATED = (count: number) =>
   `Entries left out by the date filter because their date could not be read: ${count}.`;
@@ -678,22 +652,6 @@ describe('paging', () => {
 });
 
 describe('a cursor', () => {
-  const refused = (message: string) => ({
-    code: JsonRpcErrorCode.ValidationError,
-    data: {
-      reason: 'invalid_cursor',
-      recovery: {
-        hint: 'Repeat the call with exactly the inputs that returned the cursor, or drop cursor to start from the first page.',
-      },
-    },
-    message,
-  });
-  /** The same cursor at another place. */
-  const moved = (cursor: string | undefined, position: object) => {
-    const content = JSON.parse(Buffer.from(cursor ?? '', 'base64url').toString());
-    return Buffer.from(JSON.stringify({ ...content, p: position })).toString('base64url');
-  };
-
   it.each<[what: string, change: Input]>([
     ['another list', { change: 'added' }],
     ['a title filter', { title_contains: 'journal' }],
@@ -702,26 +660,26 @@ describe('a cursor', () => {
     const { next_cursor: cursor } = await list({ limit: 2 });
     const message = 'This cursor belongs to another tool or to different inputs.';
     const error = await failure({ cursor, ...change });
-    expect(error).toMatchObject(refused(message));
+    expect(error).toMatchObject(invalidCursor(message));
     expect(error.text).toContain(message);
     expect(error.text).toContain('drop cursor to start from the first page');
   });
 
   it.each<[what: string, change: (cursor: string | undefined) => string]>([
     ['is not one', () => 'page-2'],
-    ['has no rows left', (cursor) => moved(cursor, { r: 0 })],
-    ['holds an offset instead', (cursor) => moved(cursor, { k: 2 })],
+    ['has no rows left', (cursor) => movedTo(cursor, { r: 0 })],
+    ['holds an offset instead', (cursor) => movedTo(cursor, { k: 2 })],
   ])('that %s is turned down', async (_, change) => {
     const { next_cursor } = await list({ limit: 2 });
     expect(await failure({ cursor: change(next_cursor) })).toMatchObject(
-      refused('This is not a cursor this server returned.'),
+      invalidCursor('This is not a cursor this server returned.'),
     );
   });
 
   it('past the last match gives an empty page', async () => {
     const input = { title_contains: 'revista' } satisfies Input;
     const { next_cursor } = await list({ ...input, limit: 1 });
-    const page = await list({ ...input, cursor: moved(next_cursor, { r: 1 }) });
+    const page = await list({ ...input, cursor: movedTo(next_cursor, { r: 1 }) });
     expect(page).toMatchObject({ changes: [], total: 2 });
     expect(page).not.toHaveProperty('next_cursor');
     expect(page).not.toHaveProperty('notice');
@@ -729,13 +687,6 @@ describe('a cursor', () => {
 });
 
 describe('failures', () => {
-  const FILES_RECOVERY =
-    "A source file has not loaded yet. Repeat the call in a minute; oajournals_list_reference topic coverage shows each file's state.";
-  const missing = {
-    code: JsonRpcErrorCode.ServiceUnavailable,
-    data: { reason: 'files_unavailable', recovery: { hint: FILES_RECOVERY }, retryable: true },
-  };
-
   it.each<[change: Input['change'], endpoint: Endpoint, name: string]>([
     ['withdrawn', 'removed-2016', 'withdrawn journals'],
     ['added', 'added-archived', 'added journals'],
@@ -747,14 +698,14 @@ describe('failures', () => {
       const held = heldAnswer(htmlAnswer);
       files.answers[endpoint] = held.respond;
       const loading = await failure({ change });
-      expect(loading).toMatchObject(missing);
+      expect(loading).toMatchObject(FILES_UNAVAILABLE);
       expect(loading.message).toMatch(new RegExp(`${name}: still loading\\.$`));
       expect(loading.text).toContain(loading.message);
       expect(loading.text).toContain(FILES_RECOVERY);
 
       held.release();
       const failed = await failure({ change });
-      expect(failed).toMatchObject(missing);
+      expect(failed).toMatchObject(FILES_UNAVAILABLE);
       expect(failed.message).toMatch(
         new RegExp(
           `${name}: not loaded\\. The sheet export answered with something other than CSV\\.$`,

@@ -20,14 +20,11 @@ import {
   SPARSE_JOURNAL_ROW,
   SPARSE_JOURNAL_TEXT,
 } from '../../fixtures/search/records.js';
-import {
-  fieldsOf,
-  movedTo,
-  type ToolInput,
-  useSearchTools,
-} from '../../fixtures/search/tool-calls.js';
+import { fieldsOf, type ToolInput, useSearchTools } from '../../fixtures/search/tool-calls.js';
+import { NO_APC_KEPT } from '../../fixtures/texts.js';
 import type { RawRecord, SearchAnswer } from '../../helpers/fixtures.js';
 import { type SimulatedDirectory, sparseRecord } from '../../helpers/simulated-index.js';
+import { movedTo, readCursor } from '../../helpers/tool-call.js';
 
 const tools = useSearchTools();
 const search = (input: ToolInput) => tools.ask(searchJournalsTool, input);
@@ -40,8 +37,6 @@ const list = (count: number, one: (index: number) => RawRecord) =>
 
 const BEST_MATCH =
   'Journals with every term in the title first, then other matches; most recently added first in each group.';
-const NO_APC_KEPT =
-  'Journals with no APC are included. Those that charge one but quote no price in USD are left out.';
 const BROAD_RECORDS =
   'Journal records hold only a title, a few keywords, and broad subjects. For a specific topic call oajournals_find_venues.';
 
@@ -171,6 +166,17 @@ describe('order', () => {
     serve(REEFS);
     expect((await search({ query: 'reef' })).data.order_applied).toBe(BEST_MATCH);
     expect((await search({})).data.order_applied).toBe('Most recently added to DOAJ first.');
+  });
+
+  it('gives up title matches first for a query only that makes too long', async () => {
+    const query = Array.from({ length: 28 }, (_, at) => `lagoon${at}`).join(' ');
+    tools.serve({ journals: [sparseRecord('a', { title: query })] });
+    const { data } = await tools.ask(searchJournalsTool, { query });
+    expect(data).toMatchObject({
+      notice: 'The query is too long for sort best_match, so added_newest was applied.',
+      order_applied: 'Most recently added to DOAJ first.',
+      total: 1,
+    });
   });
 
   it('has nothing past the last match, once the matches left were removed', async () => {
@@ -502,5 +508,25 @@ describe('notices', () => {
   it('are left out when there is nothing to say', async () => {
     serve([sparseRecord(1)]);
     expect((await search({ query: 'record' })).data).not.toHaveProperty('notice');
+  });
+});
+
+describe('a forged cursor', () => {
+  it('can not put a time of any length into the query', async () => {
+    serve(list(3, (index) => sparseRecord(index)));
+    const { data } = await search({ limit: 1, sort: 'added_newest' });
+    const { p } = readCursor(data.next_cursor);
+    const sent = tools.upstream.calls.length;
+    const cursor = movedTo(data.next_cursor, {
+      ...p,
+      b: `2026-01-01T00:00:00.${'0'.repeat(5_000)}Z`,
+    });
+    const failure = await tools.askFailing(searchJournalsTool, {
+      cursor,
+      limit: 1,
+      sort: 'added_newest',
+    });
+    expect(failure.data.reason).toBe('invalid_cursor');
+    expect(tools.upstream.calls).toHaveLength(sent);
   });
 });

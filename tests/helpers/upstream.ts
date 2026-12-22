@@ -32,6 +32,12 @@ export function useUpstream(): FetchMockHarness {
   return upstream;
 }
 
+/** Whether a request is for the live index, not a file. */
+export function isIndexRequest({ url }: Request): boolean {
+  const { origin, pathname } = new URL(url);
+  return origin === 'https://doaj.org' && pathname.startsWith('/api/');
+}
+
 /** A route for every request to one host. */
 export function hostRoute(host: string, respond: FetchMockResponder) {
   return { match: (request: Request) => new URL(request.url).host === host, respond };

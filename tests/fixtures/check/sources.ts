@@ -7,8 +7,9 @@
 
 import { Buffer } from 'node:buffer';
 import type { FetchMockHarness } from '@cyanheads/mcp-ts-core/testing';
-import { fixtureRecord, type RawRecord } from '../../helpers/fixtures.js';
+import type { RawRecord } from '../../helpers/fixtures.js';
 import { type SimulatedIndex, simulateIndex, sparseRecord } from '../../helpers/simulated-index.js';
+import { isIndexRequest } from '../../helpers/upstream.js';
 import {
   type Answer,
   CSV_NAME,
@@ -23,12 +24,15 @@ import {
   sheetAnswer,
   storageUrl,
 } from '../../services/files/support.js';
+import { CONTROL_SUCCESSOR, PLOS_ONE } from '../index-controls.js';
 
-/** A listed journal every ISSN lookup also asks for. */
-export const PLOS_ONE = fixtureRecord('index-api/journal-search-one-issn.json');
-
-/** Names a predecessor every successor lookup also asks for. */
-const CONTROL_SUCCESSOR = sparseRecord('successor-control', { replaces: ['1304-9399'] });
+/** ISSNs for a test's own journals. */
+export const FIRST = '0000-0019';
+export const SECOND = '0000-0027';
+export const THIRD = '0000-0035';
+export const FOURTH = '0000-0043';
+/** On record nowhere, unless a test lists it. */
+export const UNKNOWN = '0000-0051';
 
 const ALWAYS_ASKED: readonly string[] = ['1932-6203', '2045-2322', '1304-9399', '2333-7931'];
 
@@ -78,7 +82,7 @@ export function serveSources(
   const fileHosts = ['docs.google.com', new URL(storageUrl(CSV_NAME)).host];
   upstream.route(
     {
-      match: isLiveRequest,
+      match: isIndexRequest,
       respond: (request) => live[readLookup(request).lookup](request),
     },
     {
@@ -89,7 +93,7 @@ export function serveSources(
   return {
     asked: (wanted) =>
       upstream.calls
-        .filter(({ request }) => isLiveRequest(request))
+        .filter(({ request }) => isIndexRequest(request))
         .map(({ request }) => readLookup(request))
         .filter(({ lookup }) => lookup === wanted)
         .map(({ issns }) => issns.filter((issn) => !ALWAYS_ASKED.includes(issn))),
@@ -97,11 +101,6 @@ export function serveSources(
     index,
     live,
   };
-}
-
-function isLiveRequest({ url }: Request): boolean {
-  const { origin, pathname } = new URL(url);
-  return origin === 'https://doaj.org' && pathname.startsWith('/api/');
 }
 
 /** The ISSNs a lookup asks for, the ones every lookup asks for included. */

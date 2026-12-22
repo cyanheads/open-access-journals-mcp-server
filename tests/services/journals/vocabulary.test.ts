@@ -17,6 +17,7 @@ import {
   MAX_LIST_VALUES,
   resolveCountries,
   resolveLanguages,
+  resolveList,
   resolveSubjects,
   STATIC_ENTRIES,
 } from '@/services/journals/vocabulary.js';
@@ -327,6 +328,28 @@ describe('lists', () => {
     const strangers = Array.from({ length: 51 }, (_, i) => `Nowhere ${i}`).join(',');
     expect(thrownBy(() => resolveCountries([strangers]))).toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
+    });
+  });
+});
+
+describe('a list that repeats itself', () => {
+  it('is refused before its values are looked up without end', () => {
+    let lookups = 0;
+    const lookup = (text: string) => {
+      lookups++;
+      return text === 'a' ? 'A' : undefined;
+    };
+    const error = thrownBy(() => resolveList([Array(10_000).fill('q').join(',')], lookup));
+    expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError });
+    expect(error).toHaveProperty('message', expect.stringContaining('at most 50 values'));
+    expect(lookups).toBeLessThanOrEqual(3_200);
+  });
+
+  it('is read when it holds no more pieces than 50 of the longest terms', () => {
+    const lookup = (text: string) => (text === 'a' ? 'A' : undefined);
+    expect(resolveList([Array(400).fill('a').join(',')], lookup)).toEqual({
+      missed: [],
+      resolved: ['A'],
     });
   });
 });

@@ -14,10 +14,18 @@ import {
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { createPacer, type Pacer, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  createPacer,
+  logger,
+  type Pacer,
+  requestContextService,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
+import { BodyTooLargeError, readBody } from '@/services/http/body.js';
 import type { CallDeadline } from '@/services/http/deadline.js';
+import { Turns } from '@/services/http/turns.js';
 import { userAgent } from '@/services/http/user-agent.js';
-import { normalizeIssn } from '@/services/journals/identifiers.js';
+import { canonicalIssns } from '@/services/journals/identifiers.js';
 import {
   CONTROL_ISSNS,
   CONTROL_PREDECESSOR_ISSNS,
@@ -26,7 +34,7 @@ import {
   lookupQuery,
   packKeys,
 } from './batches.js';
-import { recordDois } from './mappers.js';
+import { recordDois, recordIssns } from './mappers.js';
 import {
   advance,
   continuedQuery,
@@ -59,6 +67,13 @@ const ATTEMPT_MS = 15_000;
 const RETRIES = 2;
 /** Time a side read must leave, so that it never costs the call its answer. */
 const SIDE_READ_RESERVE_MS = 3_000;
+/**
+ * Requests of one tool call that are out or in line at a time. The line is shared
+ * by all callers, and a check of 1,000 journals would otherwise fill it.
+ */
+const REQUESTS_PER_CALL = 2;
+/** A page of 50 records takes about 200 kB. */
+const MAX_ANSWER_BYTES = 16_000_000;
 /** Upstream pages one search page reads when its rows are also checked here. */
 const CHECKED_PAGES = 8;
 
@@ -225,6 +240,8 @@ export function createIndexService(options: IndexServiceOptions): IndexService {
 class LiveIndexService implements IndexService {
   readonly #fetch: Fetch;
   readonly #now: () => number;
+  /** Keyed by the context of a tool call, so a call that ends takes its turns with it. */
+  readonly #turns = new WeakMap<Context, Turns>();
   readonly #pacer: Pacer = createPacer({
     name: 'journal-index',
     minStartGapMs: 500,
@@ -389,7 +406,7 @@ class LiveIndexService implements IndexService {
         clauses,
         field: 'index.issn.exact',
         keyInput: 'issns',
-        keysOf: journalIssns,
+        keysOf: recordIssns,
         sideRead,
         target: 'journals',
       },
@@ -493,6 +510,14 @@ class LiveIndexService implements IndexService {
       this.#ask({ page, pageSize: PAGE_SIZE, query, sideRead, sort: LOOKUP_SORT, target }, call);
     const first = await request(1);
     if (!first.ok) return first;
+    // A batch asks for some hundred keys at most, and rows past the window can't be read.
+    if (first.value.total > WINDOW_ROWS) {
+      return {
+        error: unavailable('DOAJ answered a lookup with more records than it can have.'),
+        ok: false,
+        outOfTime: false,
+      };
+    }
     const records = [...first.value.results];
     const pageCount = Math.ceil(first.value.total / PAGE_SIZE);
     for (const answer of await Promise.all(pagesAfterFirst(pageCount).map(request))) {
@@ -517,13 +542,26 @@ class LiveIndexService implements IndexService {
    * tools' terms here and nowhere else. Rejects only with an abort's own
    * reason, or with an error that is a bug.
    */
-  async #ask<T extends SearchTarget>(
+  #ask<T extends SearchTarget>(
+    request: IndexRequest<T>,
+    call: IndexCall,
+  ): Promise<Answer<Rows<RecordOf[T]>>> {
+    let turns = this.#turns.get(call.ctx);
+    if (!turns) {
+      turns = new Turns(REQUESTS_PER_CALL);
+      this.#turns.set(call.ctx, turns);
+    }
+    return turns.take(() => this.#askNow(request, call));
+  }
+
+  async #askNow<T extends SearchTarget>(
     { query, sideRead = false, sort, target, ...request }: IndexRequest<T>,
     { ctx, deadline }: IndexCall,
   ): Promise<Answer<Rows<RecordOf[T]>>> {
     const signal = request.signal ?? ctx.signal;
     signal.throwIfAborted();
     const url = searchUrl(target, query, sort, request);
+    if (url.length > MAX_URL_CHARS) throw queryTooLong(undefined);
     const reserveMs = sideRead ? SIDE_READ_RESERVE_MS : 0;
     const deadlineMs = deadline.remainingMs();
     if (deadlineMs <= reserveMs) {
@@ -560,7 +598,13 @@ class LiveIndexService implements IndexService {
     } catch (error) {
       signal.throwIfAborted();
       if (failure instanceof AttemptError && failure.reason === 'defect') {
-        ctx.log.error(failure.message, failure, { query, sort, target });
+        // Not `ctx.log`, which the client reads too: the message quotes DOAJ's own answer.
+        const context = requestContextService.createRequestContext({
+          additionalContext: { query, sort, target },
+          operation: 'journal-index search',
+          parentContext: { requestId: ctx.requestId },
+        });
+        logger.error(failure.message, failure, context);
       }
       return {
         error: this.#stated(failure ?? error),
@@ -598,9 +642,17 @@ class LiveIndexService implements IndexService {
             // The pacer reads this code and `retryAfter` to hold back every other request.
             throw rateLimited('DOAJ answered 429.', this.#retryAfter(response.headers));
           }
-          return { body: await response.text(), status: response.status };
+          const body = await readBody(response, MAX_ANSWER_BYTES);
+          return { body: new TextDecoder().decode(body), status: response.status };
         } catch (error) {
           if (error instanceof McpError) throw error;
+          if (error instanceof BodyTooLargeError) {
+            throw new AttemptError(
+              'upstream_unavailable',
+              'DOAJ answered with more data than a page of records holds.',
+              { cause: error, retry: false },
+            );
+          }
           throw new AttemptError(
             'upstream_unavailable',
             isNamed(error, 'TimeoutError')
@@ -768,12 +820,4 @@ function queryTooLong(input: string | undefined): McpError {
     `The query is longer than DOAJ accepts.${input ? ` Its longest part comes from ${input}.` : ''}`,
     { reason: 'query_too_long', ...(input && { input }) } satisfies FailureData,
   );
-}
-
-function journalIssns({ bibjson: { eissn, pissn } }: JournalRecord): string[] {
-  return canonicalIssns([pissn, eissn].flatMap((issn) => issn ?? []));
-}
-
-function canonicalIssns(issns: readonly string[]): string[] {
-  return issns.map((issn) => normalizeIssn(issn) ?? issn);
 }

@@ -8,7 +8,6 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import { toJournalRow } from '@/services/index-api/mappers.js';
-import { planSearch } from '@/services/index-api/paging.js';
 import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
 import { getClock, getIndexService } from '@/services/init-services.js';
 import { resolvePolicyFilters } from '@/services/journals/filters.js';
@@ -20,6 +19,7 @@ import { journalRowLines, journalRowSchema } from './_journal-row.js';
 import {
   chooseSort,
   nextCursor,
+  planInSort,
   SHARED_ORDERS,
   startFrom,
   subjectsFor,
@@ -52,7 +52,7 @@ export const searchJournalsTool = tool(NAME, {
 
   input: z.object({
     query: blankAsUnset(z.string().max(500).optional()).describe(
-      'Words to find in journal titles, keywords, and broad subjects. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "public health" OR epidemiology NOT veterinary.',
+      'Words to find in journal titles, keywords, and broad subjects. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "public health" OR epidemiology NOT veterinary. About 30 words fit, fewer beside long filters or in a non-Latin script.',
     ),
     ...policyFilterShape,
     sort: blankAsUnset(z.enum(SORTS).optional()).describe(
@@ -196,20 +196,24 @@ export const searchJournalsTool = tool(NAME, {
     if (query !== undefined && !parsed) {
       throw ctx.fail('invalid_query', `query "${query}" leaves no word to search for.`);
     }
-    const { notice: sortNotice, sort } = chooseSort(input.sort, {
+    const chosen = chooseSort(input.sort, {
       fallback: 'added_newest',
       hasQuery: parsed !== undefined,
     });
 
     const call = { ctx, deadline: callDeadline(ctx, getClock()) };
     const filters = resolvePolicyFilters(input, await subjectsFor(input.subject, call));
-    const plan = planSearch(
+    const {
+      notice: lengthNotice,
+      plan,
+      sort,
+    } = planInSort(
       'journals',
       {
         clauses: filters.clauses,
         text: parsed && textCondition(parsed, 'journals', 'query'),
       },
-      sort,
+      chosen.sort,
     );
     const hash = inputHash(NAME, input);
     const { liveRowFits } = filters;
@@ -242,7 +246,7 @@ export const searchJournalsTool = tool(NAME, {
       page.notice,
       ...(parsed?.notices ?? []),
       ...filters.notices,
-      sortNotice,
+      chosen.notice ?? lengthNotice,
       // One word alone gets it too, because no filter is left to blame.
       isEmpty &&
         (words > 1 || (words === 1 && filterNames.length === 0)) &&

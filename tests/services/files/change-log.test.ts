@@ -17,7 +17,7 @@ import {
   parseSheetDate,
 } from '@/services/files/change-log.js';
 import { SourceFileError } from '@/services/files/csv-bytes.js';
-import { csv, type Sample, sample, TODAY, thrownBy } from './support.js';
+import { csv, type Sample, sample, TODAY, thrownBy, WITHDRAWN_HEADER } from './support.js';
 
 const [ADDED, ADDED_ARCHIVE] = LOG_SHEETS.added as [LogSheet, LogSheet];
 const [WITHDRAWN, WITHDRAWN_ARCHIVE, REMOVED_2016] = LOG_SHEETS.withdrawn as [
@@ -26,11 +26,9 @@ const [WITHDRAWN, WITHDRAWN_ARCHIVE, REMOVED_2016] = LOG_SHEETS.withdrawn as [
   LogSheet,
 ];
 
-const HEADER = ['Journal Title', 'ISSN', 'Date Removed (dd/mm/yyyy)', 'Reason'];
-
 /** Entries of a withdrawn sheet holding these rows under its header. */
 function withdrawn(...rows: string[][]): ChangeEntry[] {
-  return parseLogSheet(csv([HEADER, ...rows]), WITHDRAWN, TODAY);
+  return parseLogSheet(csv([WITHDRAWN_HEADER, ...rows]), WITHDRAWN, TODAY);
 }
 
 function realEntries(name: Sample, source: LogSheet): ChangeEntry[] {
@@ -310,12 +308,18 @@ describe('a log sheet that is turned down', () => {
     ],
     [
       'has no date that can be read',
-      csv([HEADER, ['A', '1234-5679', 'Q1, 2014', 'Other']]),
+      csv([WITHDRAWN_HEADER, ['A', '1234-5679', 'Q1, 2014', 'Other']]),
       WITHDRAWN,
       'malformed',
       /No row of the sheet has a date/,
     ],
-    ['has a header and no rows', csv([HEADER]), WITHDRAWN, 'malformed', /No row of the sheet/],
+    [
+      'has a header and no rows',
+      csv([WITHDRAWN_HEADER]),
+      WITHDRAWN,
+      'malformed',
+      /No row of the sheet/,
+    ],
     [
       'stops inside a quoted cell',
       Buffer.from('Journal Title,ISSN,Date Removed,Reason\r\n"A, B'),

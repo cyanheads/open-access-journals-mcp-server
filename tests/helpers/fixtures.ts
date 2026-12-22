@@ -31,6 +31,15 @@ export interface RawRecord {
   [field: string]: unknown;
 }
 
+/** A refusal the upstream was seen to send. */
+export function capturedError(name: 'not_found' | 'past_the_window' | 'refused_query'): Response {
+  const { body, status } =
+    fixtureJson<Record<typeof name, { body: unknown; status: number }>>('index-api/errors.json')[
+      name
+    ];
+  return Response.json(body, { status });
+}
+
 /** The first record of a captured answer. */
 export function fixtureRecord(path: string, index = 0): RawRecord {
   const record = fixtureJson<SearchAnswer>(path).results[index];

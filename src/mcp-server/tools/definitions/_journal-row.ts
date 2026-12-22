@@ -6,9 +6,8 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import type { JournalPolicy, JournalRow } from '@/services/index-api/mappers.js';
-import { addressLink, NOT_RECORDED, nestedField, recorded, recordedList } from './_text.js';
+import { addressLink, link, NOT_RECORDED, nestedField, recorded, recordedList } from './_text.js';
 
 /** `T` without the `undefined` Zod infers beside `?`. */
 type Plain<T> = T extends readonly (infer Item)[]
@@ -314,7 +313,7 @@ export function journalPolicyLines(policy: JournalPolicyOutput): string[] {
   const missing = pages.filter(([page]) => urls[page] === undefined).map(([, name]) => name);
   const links = pages.flatMap(([page, name]) => {
     const url = urls[page];
-    return url === undefined ? [] : [markdownLink(name, url)];
+    return url === undefined ? [] : [link(name, url)];
   });
   return [
     nestedField('Keywords', recordedList(policy.keywords)),

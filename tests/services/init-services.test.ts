@@ -13,11 +13,11 @@ import {
   getVenueSamples,
   initServices,
 } from '@/services/init-services.js';
-import { startCall } from '../helpers/call-context.js';
-import { useFakeClock } from '../helpers/fake-clock.js';
+import { CALL_BUDGET_MS, patient, startCall } from '../helpers/call-context.js';
+import { HOUR_MS, useFakeClock } from '../helpers/fake-clock.js';
 import { fixtureRecord } from '../helpers/fixtures.js';
 import { simulateIndex } from '../helpers/simulated-index.js';
-import { hostRoute, useUpstream } from '../helpers/upstream.js';
+import { hostRoute, isIndexRequest, useUpstream } from '../helpers/upstream.js';
 import { type Endpoint, fakeUpstream, heldAnswer } from './files/support.js';
 
 const clock = useFakeClock();
@@ -26,9 +26,6 @@ const upstream = useUpstream();
 
 const ACCESSORS = { getClock, getFileStore, getIndexService, getVenueSamples };
 
-const WAIT_MS = 45_000;
-/** A caller that never gives up. */
-const patient = new AbortController().signal;
 const SAMPLE = { journals: [], matchingTotal: 0, sampled: 0 };
 
 const unhandled: unknown[] = [];
@@ -66,7 +63,7 @@ describe.each(Object.entries(ACCESSORS))('%s', (_, accessor) => {
 describe('creating the services', () => {
   it('requests nothing', async () => {
     initServices();
-    await clock.advance(24 * 3_600_000);
+    await clock.advance(24 * HOUR_MS);
     expect(upstream.calls).toEqual([]);
   });
 
@@ -77,13 +74,16 @@ describe('creating the services', () => {
     initServices({
       fetch: (input, init) => {
         const request = new Request(input, init);
-        const isSearch = new URL(request.url).pathname.startsWith('/api/');
-        return isSearch ? Promise.resolve(index.respond(request)) : files.fetch(request);
+        return isIndexRequest(request)
+          ? Promise.resolve(index.respond(request))
+          : files.fetch(request);
       },
       now,
     });
     expect(getClock()).toBe(now);
-    expect(await getFileStore().falseClaims(patient, WAIT_MS)).toMatchObject({ loaded: true });
+    expect(await getFileStore().falseClaims(patient, CALL_BUDGET_MS)).toMatchObject({
+      loaded: true,
+    });
     expect(getFileStore().status().false_claims_list.checkedAt).toBe('2026-12-24T00:00:00.000Z');
     const { found } = await getIndexService().findJournalsByIssn(['1932-6203'], startCall());
     expect([...found.keys()]).toEqual(['1932-6203']);
@@ -98,7 +98,9 @@ describe('creating the services', () => {
     initServices();
     await clock.advance(90_000);
     expect(getClock()()).toBe(Date.parse('2026-12-22T12:01:30Z'));
-    expect(await getFileStore().falseClaims(patient, WAIT_MS)).toMatchObject({ loaded: true });
+    expect(await getFileStore().falseClaims(patient, CALL_BUDGET_MS)).toMatchObject({
+      loaded: true,
+    });
     expect(files.requested()).toEqual(['false-claims']);
   });
 
@@ -138,7 +140,7 @@ describe('disposal', () => {
       files.answers[endpoint] = answer.respond;
       return answer;
     });
-    initServices({ fetch: files.fetch, now: clock.now });
+    initServices({ fetch: files.fetch, leastJournals: 1, now: clock.now });
     return { aborts: () => held.map(({ aborts }) => aborts()), files };
   }
 
@@ -148,7 +150,10 @@ describe('disposal', () => {
   ])('ends loads that are running, on %s, without an unhandled rejection', async (_, end) => {
     const { aborts, files } = initWithHeldFiles();
     const store = getFileStore();
-    const reads = [store.journals(patient, WAIT_MS), store.falseClaims(patient, WAIT_MS)];
+    const reads = [
+      store.journals(patient, CALL_BUDGET_MS),
+      store.falseClaims(patient, CALL_BUDGET_MS),
+    ];
     // Moves no time, and lets both requests start.
     await clock.advance(0);
     expect(files.requested()).toEqual(['csv-link', 'false-claims']);
@@ -162,7 +167,7 @@ describe('disposal', () => {
   it('ends a load nobody waits for any more', async () => {
     const { aborts } = initWithHeldFiles();
     const caller = new AbortController();
-    const read = getFileStore().journals(caller.signal, WAIT_MS);
+    const read = getFileStore().journals(caller.signal, CALL_BUDGET_MS);
     const outcome = expect(read).rejects.toThrow('gone');
     await clock.advance(0);
     caller.abort(new Error('gone'));

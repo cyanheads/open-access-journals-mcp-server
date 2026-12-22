@@ -4,7 +4,6 @@
  * @module tests/mcp-server/tools/summarize-journals.tool.test
  */
 
-import { Buffer } from 'node:buffer';
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
@@ -14,7 +13,22 @@ import { summarizeJournalsTool } from '@/mcp-server/tools/definitions/summarize-
 import { disposeServices, initServices } from '@/services/init-services.js';
 import { DIMENSIONS, type Dimension } from '@/services/journals/summary.js';
 import type { ReferenceEntry } from '@/services/reference/topics.js';
-import { useFakeClock } from '../../helpers/fake-clock.js';
+import {
+  FILES_RECOVERY,
+  FILES_UNAVAILABLE,
+  invalidCursor,
+  NO_APC_KEPT,
+  UNKNOWN_VALUE_RECOVERY,
+} from '../../fixtures/texts.js';
+import { HOUR_MS, useFakeClock } from '../../helpers/fake-clock.js';
+import {
+  answerOf,
+  failureOf,
+  movedTo,
+  readCursor,
+  textOf,
+  walkPages,
+} from '../../helpers/tool-call.js';
 import {
   csvFileAnswer,
   fakeUpstream,
@@ -29,7 +43,6 @@ import {
 
 const clock = useFakeClock();
 
-const HOUR_MS = 3_600_000;
 const COUNTED_ONCE = 'Each journal is counted once.';
 const NO_PRICE_NO_GROUP = 'Journals that quote no APC are in no group.';
 const countedInEach = (names: string) =>
@@ -51,7 +64,7 @@ let upstream: Upstream;
 
 beforeEach(() => {
   upstream = fakeUpstream();
-  initServices({ fetch: upstream.fetch, now: clock.now });
+  initServices({ fetch: upstream.fetch, leastJournals: 1, now: clock.now });
 });
 afterEach(() => {
   disposeServices();
@@ -61,23 +74,8 @@ afterEach(() => {
 const call = (input: Input, context: { signal?: AbortSignal } = {}) =>
   clock.settle(runToolContract(summarizeJournalsTool, input, { context }));
 
-const textOf = ({ content }: Awaited<ReturnType<typeof call>>) =>
-  content.map((block) => (block.type === 'text' ? block.text : '')).join('');
-
-async function summarize(input: Input): Promise<Page> {
-  const result = await call(input);
-  if (result.isError) throw new Error(textOf(result));
-  return result.structuredContent as unknown as Page;
-}
-
-async function failure(input: Input) {
-  const result = await call(input);
-  expect(result.isError).toBe(true);
-  const { error } = result.structuredContent as {
-    error: { code: number; data: Record<string, unknown>; message: string };
-  };
-  return { ...error, text: textOf(result) };
-}
+const summarize = async (input: Input) => answerOf<Page>(await call(input));
+const failure = async (input: Input) => failureOf(await call(input));
 
 const serve = (rows: readonly JournalCells[]) => {
   upstream.answers['csv-file'] = csvFileAnswer(journalCsv(rows));
@@ -88,17 +86,12 @@ const sizes = ({ groups }: Output) =>
   groups.map(({ journals, values }) => [...Object.values(values), journals]);
 
 /** Follows the cursors to the end, with the next of `limits` on each page. */
-async function walk(input: Input, limits: readonly number[]): Promise<Page[]> {
-  const pages: Page[] = [];
-  let cursor: string | undefined;
-  do {
-    const limit = limits[pages.length % limits.length];
-    const page = await summarize({ ...input, limit, ...(cursor && { cursor }) });
-    pages.push(page);
-    cursor = page.next_cursor;
-  } while (cursor);
-  return pages;
-}
+const walk = (input: Input, limits: readonly number[]) =>
+  walkPages(
+    (paging) => summarize({ ...input, ...paging }),
+    ({ next_cursor }) => next_cursor,
+    limits,
+  );
 
 const COUNTRY = 'Country of publisher';
 const WEEKS = 'Average number of weeks between article submission and publication';
@@ -526,9 +519,7 @@ describe('filters', () => {
       ['apc', 2],
       ['other_fees_only', 1],
     ]);
-    expect(page.notice).toBe(
-      'Journals with no APC are included. Those that charge one but quote no price in USD are left out.',
-    );
+    expect(page.notice).toBe(NO_APC_KEPT);
   });
 
   it('choose journals, not groups', async () => {
@@ -751,10 +742,7 @@ describe('paging', () => {
 
   it('is empty past the end', async () => {
     const { next_cursor = '' } = await summarize({ group_by: ['fees'], limit: 1 });
-    const content = JSON.parse(Buffer.from(next_cursor, 'base64url').toString());
-    const past = Buffer.from(JSON.stringify({ ...content, p: { ...content.p, k: 3 } })).toString(
-      'base64url',
-    );
+    const past = movedTo(next_cursor, { ...readCursor(next_cursor).p, k: 3 });
     const page = await summarize({ cursor: past, group_by: ['fees'] });
     expect(page).toMatchObject({ groups: [], overall: { journals: 18 }, total: 3 });
     expect(page).not.toHaveProperty('next_cursor');
@@ -785,17 +773,6 @@ describe('paging', () => {
 });
 
 describe('a cursor', () => {
-  const refused = (message: string) => ({
-    code: JsonRpcErrorCode.ValidationError,
-    data: {
-      reason: 'invalid_cursor',
-      recovery: {
-        hint: 'Repeat the call with exactly the inputs that returned the cursor, or drop cursor to start from the first page.',
-      },
-    },
-    message,
-  });
-
   it('ends when the journal file is replaced', async () => {
     const { next_cursor: cursor } = await summarize({ group_by: ['country'], limit: 5 });
     upstream.answers['csv-link'] = redirectAnswer(
@@ -804,7 +781,7 @@ describe('a cursor', () => {
     await clock.advance(24 * HOUR_MS);
     const message = 'The journal file has been replaced since this cursor was returned.';
     const error = await failure({ cursor, group_by: ['country'] });
-    expect(error).toMatchObject(refused(message));
+    expect(error).toMatchObject(invalidCursor(message));
     expect(error.text).toContain(message);
     expect(error.text).toContain('drop cursor to start from the first page');
   });
@@ -823,33 +800,29 @@ describe('a cursor', () => {
   ])('is turned down with %s', async (_, change) => {
     const { next_cursor: cursor } = await summarize({ group_by: ['country'], limit: 5 });
     expect(await failure({ cursor, group_by: ['country'], ...change })).toMatchObject(
-      refused('This cursor belongs to another tool or to different inputs.'),
+      invalidCursor('This cursor belongs to another tool or to different inputs.'),
     );
   });
 
   it('is turned down when it is not one, before the file is asked for', async () => {
     expect(await failure({ cursor: 'page-2', group_by: ['country'] })).toMatchObject(
-      refused('This is not a cursor this server returned.'),
+      invalidCursor('This is not a cursor this server returned.'),
     );
     expect(upstream.requested()).toEqual([]);
   });
 });
 
 describe('failures', () => {
-  const RECOVERY =
-    "A source file has not loaded yet. Repeat the call in a minute; oajournals_list_reference topic coverage shows each file's state.";
-  const missing = {
-    code: JsonRpcErrorCode.ServiceUnavailable,
-    data: { reason: 'files_unavailable', recovery: { hint: RECOVERY }, retryable: true },
-  };
-
   it('say when the journal file is still loading, and the next call has it', async () => {
     const held = heldAnswer(upstream.answers['csv-file']);
     upstream.answers['csv-file'] = held.respond;
     const error = await failure({ group_by: ['country'] });
-    expect(error).toMatchObject({ ...missing, message: 'The journal file is still loading.' });
+    expect(error).toMatchObject({
+      ...FILES_UNAVAILABLE,
+      message: 'The journal file is still loading.',
+    });
     expect(error.text).toContain('The journal file is still loading.');
-    expect(error.text).toContain(RECOVERY);
+    expect(error.text).toContain(FILES_RECOVERY);
     held.release();
     expect((await summarize({ group_by: ['country'] })).overall.journals).toBe(18);
   });
@@ -857,7 +830,7 @@ describe('failures', () => {
   it('say why the journal file could not be loaded', async () => {
     upstream.answers['csv-file'] = htmlAnswer;
     expect(await failure({ group_by: ['country'] })).toMatchObject({
-      ...missing,
+      ...FILES_UNAVAILABLE,
       message:
         'The journal file has not loaded. The answer is not the journal CSV: none of its columns are there.',
     });
@@ -874,9 +847,7 @@ describe('failures', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: {
         reason: 'unknown_filter_value',
-        recovery: {
-          hint: 'Call oajournals_list_reference with topic subjects, countries, or languages and part of the name in contains, then pass a returned value.',
-        },
+        recovery: { hint: UNKNOWN_VALUE_RECOVERY },
       },
     });
     for (const text of [error.message, error.text]) {

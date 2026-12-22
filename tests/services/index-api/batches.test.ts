@@ -11,8 +11,7 @@ import {
   lookupQuery,
   packKeys,
 } from '@/services/index-api/batches.js';
-
-const URL_LIMIT = 4_097;
+import { URL_LIMIT } from '../../helpers/simulated-index.js';
 
 const issns: KeyQuery = {
   always: CONTROL_ISSNS,

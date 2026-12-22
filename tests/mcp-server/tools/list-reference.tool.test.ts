@@ -4,7 +4,6 @@
  * @module tests/mcp-server/tools/list-reference.tool.test
  */
 
-import { Buffer } from 'node:buffer';
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
@@ -12,26 +11,30 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { listReferenceTool } from '@/mcp-server/tools/definitions/list-reference.tool.js';
 import { disposeServices, initServices } from '@/services/init-services.js';
 import { REFERENCE_TOPICS, type ReferenceTopic } from '@/services/reference/topics.js';
-import { useFakeClock } from '../../helpers/fake-clock.js';
+import { CURSOR_RECOVERY, FILES_RECOVERY, invalidCursor } from '../../fixtures/texts.js';
+import { HOUR_MS, useFakeClock } from '../../helpers/fake-clock.js';
+import { readBack } from '../../helpers/markdown.js';
 import {
-  csv,
+  answerOf,
+  failureOf,
+  movedTo,
+  readCursor,
+  textOf,
+  walkPages,
+} from '../../helpers/tool-call.js';
+import {
   type Endpoint,
   fakeUpstream,
   heldAnswer,
   htmlAnswer,
+  reasonsSheet,
   redirectAnswer,
-  sheetAnswer,
   storageUrl,
   type Upstream,
 } from '../../services/files/support.js';
 
 const clock = useFakeClock();
 
-const HOUR_MS = 3_600_000;
-const FILES_RECOVERY =
-  "A source file has not loaded yet. Repeat the call in a minute; oajournals_list_reference topic coverage shows each file's state.";
-const CURSOR_RECOVERY =
-  'Repeat the call with exactly the inputs that returned the cursor, or drop cursor to start from the first page.';
 const COUNTS_MISSING =
   'Journal counts are missing, because the journal file has not loaded. Call again in a minute.';
 
@@ -46,7 +49,7 @@ let upstream: Upstream;
 
 beforeEach(() => {
   upstream = fakeUpstream();
-  initServices({ fetch: upstream.fetch, now: clock.now });
+  initServices({ fetch: upstream.fetch, leastJournals: 1, now: clock.now });
 });
 afterEach(() => {
   disposeServices();
@@ -57,30 +60,15 @@ afterEach(() => {
 const call = (input: Input, context: { signal?: AbortSignal } = {}) =>
   clock.settle(runToolContract(listReferenceTool, input, { context }));
 
-const textOf = ({ content }: Awaited<ReturnType<typeof call>>) =>
-  content.map((block) => (block.type === 'text' ? block.text : '')).join('');
-
-/** Markdown with its escapes undone. */
-const plain = (markdown: string) =>
-  markdown
-    .replace(/\\([^\w\s])/g, '$1')
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(code));
-
-async function list(input: Input): Promise<{ page: Page; text: string }> {
+/** A page, with its text as it was written and with the Markdown escapes undone. */
+async function list(input: Input) {
   const result = await call(input);
-  const text = textOf(result);
-  if (result.isError) throw new Error(text);
-  return { page: result.structuredContent as unknown as Page, text: plain(text) };
+  const page = answerOf<Page>(result);
+  const markdown = textOf(result);
+  return { markdown, page, text: readBack(markdown) };
 }
 
-async function failure(input: Input) {
-  const result = await call(input);
-  expect(result.isError).toBe(true);
-  const { error } = result.structuredContent as {
-    error: { code: number; data: Record<string, unknown>; message: string };
-  };
-  return { ...error, text: textOf(result) };
-}
+const failure = async (input: Input) => failureOf(await call(input));
 
 /** Holds back every file, and returns what lets them all through. */
 function holdFiles(): () => void {
@@ -94,35 +82,17 @@ function holdFiles(): () => void {
   };
 }
 
-/** A withdrawal sheet with one entry for each reason, the newest on top. */
-const withdrawals = (reasons: readonly string[]) =>
-  sheetAnswer(
-    csv([
-      ['Journal Title', 'ISSN', 'Date Removed (dd/mm/yyyy)', 'Reason'],
-      ...reasons.map((reason) => ['A journal', '', '1-December-2026', reason]),
-    ]),
-  );
-
-/** The same cursor with another position. */
-function moved(cursor: string | undefined, position: Record<string, unknown>): string {
-  const content = JSON.parse(Buffer.from(cursor ?? '', 'base64url').toString());
-  return Buffer.from(JSON.stringify({ ...content, p: { ...content.p, ...position } })).toString(
-    'base64url',
-  );
-}
+/** The same cursor at another offset. */
+const atOffset = (cursor: string | undefined, k: number) =>
+  movedTo(cursor, { ...readCursor(cursor).p, k });
 
 /** Follows the cursors to the end, with the next of `limits` on each page. */
-async function walk(input: Input, limits: readonly number[]): Promise<Page[]> {
-  const pages: Page[] = [];
-  let cursor: string | undefined;
-  do {
-    const limit = limits[pages.length % limits.length];
-    const { page } = await list({ ...input, limit, ...(cursor && { cursor }) });
-    pages.push(page);
-    cursor = page.next_cursor;
-  } while (cursor);
-  return pages;
-}
+const walk = (input: Input, limits: readonly number[]) =>
+  walkPages(
+    async (paging) => (await list({ ...input, ...paging })).page,
+    ({ next_cursor }) => next_cursor,
+    limits,
+  );
 
 describe('every topic', () => {
   it.each<[topic: ReferenceTopic, total: number, countsAsOf: string]>([
@@ -186,7 +156,7 @@ describe('every topic', () => {
 
   it('keep Markdown in a reason as text', async () => {
     const reason = '**Closed** | [see](https://example.org) <b>now</b>';
-    upstream.answers['withdrawn-current'] = withdrawals([reason]);
+    upstream.answers['withdrawn-current'] = reasonsSheet([reason]);
     const result = await call({ contains: 'closed', topic: 'withdrawal_reasons' });
     expect(result.structuredContent).toMatchObject({ entries: [{ journals: 1, value: reason }] });
     expect(textOf(result).split('\n')[0]).toBe(
@@ -359,15 +329,15 @@ describe('paging', () => {
   });
 
   it('gives 50 entries when no limit is set, and the cursor on both surfaces', async () => {
-    const { page, text } = await list({ topic: 'languages' });
+    const { markdown, page } = await list({ topic: 'languages' });
     expect(page.entries).toHaveLength(50);
-    expect(text).toContain(`**Next page:** cursor \`${page.next_cursor}\``);
+    expect(markdown).toContain(`**Next page:** cursor \`${page.next_cursor}\``);
   });
 
   it('is empty past the end', async () => {
     const { page } = await list({ limit: 5, topic: 'subjects' });
     const { page: past } = await list({
-      cursor: moved(page.next_cursor, { k: 20 }),
+      cursor: atOffset(page.next_cursor, 20),
       topic: 'subjects',
     });
     expect(past).toMatchObject({ entries: [], total: 20 });
@@ -378,12 +348,6 @@ describe('paging', () => {
 describe('a cursor', () => {
   const CHANGED = 'The list has changed since this cursor was returned.';
 
-  const refused = (message: string) => ({
-    code: JsonRpcErrorCode.ValidationError,
-    data: { reason: 'invalid_cursor', recovery: { hint: CURSOR_RECOVERY } },
-    message,
-  });
-
   it('ends when another edition of the journal file is out', async () => {
     const { page } = await list({ limit: 5, topic: 'subjects' });
     const name = 'doaj_journalcsv_20261221_2320_utf8.csv';
@@ -391,19 +355,19 @@ describe('a cursor', () => {
     await clock.advance(24 * HOUR_MS);
     const cursor = page.next_cursor;
     const error = await failure({ cursor, topic: 'subjects' });
-    expect(error).toMatchObject(refused(CHANGED));
+    expect(error).toMatchObject(invalidCursor(CHANGED));
     expect(error.text).toContain(CHANGED);
     expect(error.text).toContain(CURSOR_RECOVERY);
   });
 
   it('ends when the log gains an entry, even of the same day', async () => {
     const reasons = ['Ceased publishing', 'Website URL no longer works', 'Inactive'];
-    upstream.answers['withdrawn-current'] = withdrawals(reasons);
+    upstream.answers['withdrawn-current'] = reasonsSheet(reasons);
     const { page } = await list({ limit: 1, topic: 'withdrawal_reasons' });
-    upstream.answers['withdrawn-current'] = withdrawals(['Inactive', ...reasons]);
+    upstream.answers['withdrawn-current'] = reasonsSheet(['Inactive', ...reasons]);
     await clock.advance(6 * HOUR_MS);
     const input = { cursor: page.next_cursor, topic: 'withdrawal_reasons' } as const;
-    expect(await failure(input)).toMatchObject(refused(CHANGED));
+    expect(await failure(input)).toMatchObject(invalidCursor(CHANGED));
   });
 
   it('ends when the counts of a fixed list arrive', async () => {
@@ -411,7 +375,7 @@ describe('a cursor', () => {
     const { page } = await list({ limit: 1, topic: 'licenses' });
     release();
     const input = { cursor: page.next_cursor, topic: 'licenses' } as const;
-    expect(await failure(input)).toMatchObject(refused(CHANGED));
+    expect(await failure(input)).toMatchObject(invalidCursor(CHANGED));
   });
 
   it('lasts while the files stay as they are', async () => {
@@ -434,7 +398,7 @@ describe('a cursor', () => {
     ],
     [
       'with an offset below 1',
-      (cursor) => ({ cursor: moved(cursor, { k: 0 }), topic: 'subjects' }),
+      (cursor) => ({ cursor: atOffset(cursor, 0), topic: 'subjects' }),
       'This is not a cursor this server returned.',
     ],
     [
@@ -444,14 +408,14 @@ describe('a cursor', () => {
     ],
   ])('%s is turned down', async (_, change, message) => {
     const { page } = await list({ limit: 5, topic: 'subjects' });
-    expect(await failure(change(page.next_cursor))).toMatchObject(refused(message));
+    expect(await failure(change(page.next_cursor))).toMatchObject(invalidCursor(message));
   });
 });
 
 describe('the limit', () => {
   it('stops at 1,000 entries, says so, and leaves the rest to the next page', async () => {
     const reasons = Array.from({ length: 1_001 }, (_, i) => `Reason ${10_000 + i}`);
-    upstream.answers['withdrawn-current'] = withdrawals(reasons);
+    upstream.answers['withdrawn-current'] = reasonsSheet(reasons);
     // The two archived sheets add reasons of their own.
     const input = { contains: 'reason 1', topic: 'withdrawal_reasons' } as const;
     const { page, text } = await list({ ...input, limit: 1_200 });

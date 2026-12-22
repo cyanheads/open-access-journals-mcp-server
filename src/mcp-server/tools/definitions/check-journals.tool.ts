@@ -7,7 +7,6 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { callDeadline } from '@/services/http/deadline.js';
 import { getClock, getFileStore, getIndexService } from '@/services/init-services.js';
 import {
@@ -18,7 +17,7 @@ import {
 } from '@/services/journals/check.js';
 import { HISTORY_SOURCES, sourceNames } from '@/services/journals/check-decision.js';
 import { isIssnShaped } from '@/services/journals/identifiers.js';
-import { JOURNAL_STATUSES } from '@/services/reference/topics.js';
+import { JOURNAL_STATUSES, type JournalStatus } from '@/services/reference/topics.js';
 import {
   journalPolicyLines,
   journalPolicySchema,
@@ -26,7 +25,7 @@ import {
   journalRowSchema,
 } from './_journal-row.js';
 import { blankAsUnset, listInput } from './_schemas.js';
-import { addressLink, labeled, recorded, recordedList } from './_text.js';
+import { addressLink, labeled, link, recorded, recordedList } from './_text.js';
 
 const NAME = 'oajournals_check_journals';
 
@@ -162,7 +161,12 @@ const withdrawalSchema = z
 
 const falseClaimSchema = z.object({
   title: z.string().optional().describe('Name on the list. Absent when the list leaves it blank.'),
-  matched_by: z.enum(['issn', 'title']).describe('What connects the entry to this journal.'),
+  issns: z.array(z.string()).describe('ISSNs in the entry. Empty for about one entry in five.'),
+  matched_by: z
+    .enum(['issn', 'title'])
+    .describe(
+      "What connects the entry to this journal. title only when the entry has no ISSN, or the journal's own are not known.",
+    ),
   list_updated: z
     .string()
     .optional()
@@ -260,7 +264,7 @@ type EntryEcho = z.infer<typeof inputEchoSchema>;
 const countsSchema = z.object(
   Object.fromEntries(
     JOURNAL_STATUSES.map((status) => [status, z.number().describe(`Results that are ${status}.`)]),
-  ) as Record<(typeof JOURNAL_STATUSES)[number], z.ZodNumber>,
+  ) as Record<JournalStatus, z.ZodNumber>,
 );
 
 export const checkJournalsTool = tool(NAME, {
@@ -273,7 +277,7 @@ export const checkJournalsTool = tool(NAME, {
     journals: z
       .preprocess(asEntries, z.array(entrySchema).min(1).max(MAX_ENTRIES))
       .describe(
-        `Journals to check, one entry for each. One call processes ${ENTRIES_PROCESSED.summary}, or ${ENTRIES_PROCESSED.full} with detail full, and returns the rest in deferred.`,
+        `Journals to check, one entry for each, at most ${MAX_ENTRIES}. With detail full, one call processes ${ENTRIES_PROCESSED.full} and returns the rest in deferred.`,
       ),
     detail: blankAsUnset(z.enum(['summary', 'full']).default('summary')).describe(
       "summary: the journal's main facts, fees, and license. full: also its policies and their pages, keywords, archiving, and article counts.",
@@ -372,7 +376,7 @@ export const checkJournalsTool = tool(NAME, {
     );
 
     const counts = Object.fromEntries(JOURNAL_STATUSES.map((status) => [status, 0])) as Record<
-      (typeof JOURNAL_STATUSES)[number],
+      JournalStatus,
       number
     >;
     for (const { status } of results) counts[status]++;
@@ -463,9 +467,10 @@ function resultLines(result: CheckResultOutput): string[] {
             'On the false-claims list',
             [
               `as ${recorded(claim.title)}`,
+              `ISSN ${recordedList(claim.issns)}`,
               `matched by: ${claim.matched_by}`,
               `list updated: ${recorded(claim.list_updated)}`,
-              markdownLink(claim.source_name, claim.source_url),
+              link(claim.source_name, claim.source_url),
             ].join(' · '),
           )}`,
         ]
@@ -488,7 +493,7 @@ function withdrawalText(entry: z.infer<typeof withdrawalSchema>): string {
     `reason: ${recorded(entry.reason)}`,
     `title: ${recorded(entry.title)}`,
     `ISSN ${recordedList(entry.issns)}`,
-    markdownLink(entry.source_name, entry.source_url),
+    link(entry.source_name, entry.source_url),
   ].join(' · ');
 }
 

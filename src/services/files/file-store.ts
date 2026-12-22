@@ -22,10 +22,12 @@ import {
   parseFalseClaims,
 } from '@/services/files/false-claims.js';
 import { type JournalSnapshot, parseJournalCsv } from '@/services/files/journal-snapshot.js';
+import { BodyTooLargeError, readBody } from '@/services/http/body.js';
 import { waitFor } from '@/services/http/deadline.js';
 import { userAgent } from '@/services/http/user-agent.js';
 
-const JOURNAL_CSV_URL = 'https://doaj.org/csv';
+/** The public address of the journal CSV, which redirects to the file of the day. */
+export const JOURNAL_CSV_URL = 'https://doaj.org/csv';
 const JOURNAL_CSV_HOST = '.amazonaws.com';
 
 const HOUR_MS = 3_600_000;
@@ -40,6 +42,10 @@ const RETRY_WITH_COPY_MS = 5 * 60_000;
 
 /** A refresh with fewer rows than this share of the held copy is taken for a truncated file. */
 const LEAST_ROWS_KEPT = 0.8;
+/** DOAJ lists over 23,000 journals. A first copy has none before it to be measured against. */
+const LEAST_JOURNALS = 10_000;
+/** Five times the journal CSV, the largest of the files. */
+const MAX_FILE_BYTES = 130_000_000;
 
 export type SourceName = 'journal_snapshot' | 'added_log' | 'withdrawal_log' | 'false_claims_list';
 
@@ -98,6 +104,8 @@ export interface FileStore {
 
 export interface FileStoreOptions {
   fetch: typeof globalThis.fetch;
+  /** Fewest journals the journal CSV may hold. */
+  leastJournals?: number | undefined;
   now: () => number;
 }
 
@@ -108,6 +116,8 @@ interface Copy<T> {
 }
 
 interface SourceFileOptions<T> {
+  /** Fewest rows a file may have, whatever copy is held. */
+  leastRows?: number;
   /** Fetches and parses the file. Returns `held` itself when the source hasn't changed. */
   load(signal: AbortSignal, held: Copy<T> | undefined): Promise<Copy<T>>;
   /** Names the file in logs. */
@@ -179,7 +189,7 @@ class SourceFile<T> {
 
   /** Never rejects: a failure becomes this file's state. */
   async #refresh(controller: AbortController): Promise<void> {
-    const { load, now, recheckMs } = this.#options;
+    const { leastRows: floor = 1, load, now, recheckMs } = this.#options;
     try {
       const outcome = await waitFor(
         load(controller.signal, this.#held),
@@ -194,11 +204,14 @@ class SourceFile<T> {
         );
       }
       const copy = outcome.value;
-      const leastRows = Math.max(1, (this.#held?.rows ?? 0) * LEAST_ROWS_KEPT);
+      const leastRows = Math.max(floor, (this.#held?.rows ?? 0) * LEAST_ROWS_KEPT);
       if (copy.rows < leastRows) {
+        const shortfall = this.#held
+          ? `too few to replace ${this.#held.rows}`
+          : `and a whole one has at least ${floor}`;
         throw new SourceFileError(
           'too_few_rows',
-          `The file holds ${copy.rows} rows, too few to replace ${this.#held?.rows ?? 'a first copy'}.`,
+          `The file holds ${copy.rows} rows, ${shortfall}.`,
         );
       }
       this.#held = copy;
@@ -304,8 +317,13 @@ class LogSource {
 }
 
 /** The files behind every tool. Nothing is requested until the first read. */
-export function createFileStore({ fetch, now }: FileStoreOptions): FileStore {
+export function createFileStore({
+  fetch,
+  leastJournals = LEAST_JOURNALS,
+  now,
+}: FileStoreOptions): FileStore {
   const journals = new SourceFile<JournalSnapshot>({
+    leastRows: leastJournals,
     load: (signal, held) => loadJournals(fetch, signal, held),
     name: 'journal CSV',
     now,
@@ -385,7 +403,7 @@ async function loadJournals(
 
   const response = await request(fetch, target.href, signal, 'error');
   await requireOk(response);
-  const snapshot = parseJournalCsv(await readBody(response), fileName);
+  const snapshot = parseJournalCsv(await readFile(response), fileName);
   return { asOf: snapshot.date, data: snapshot, rows: snapshot.rows.length };
 }
 
@@ -427,7 +445,7 @@ async function fetchSheet(
       'The sheet export answered with something other than CSV.',
     );
   }
-  return readBody(response);
+  return readFile(response);
 }
 
 async function request(
@@ -449,10 +467,15 @@ async function requireOk(response: Response): Promise<void> {
   throw new SourceFileError('http_status', `The source answered with status ${response.status}.`);
 }
 
-async function readBody(response: Response): Promise<Uint8Array> {
+async function readFile(response: Response): Promise<Uint8Array> {
   try {
-    return new Uint8Array(await response.arrayBuffer());
+    return await readBody(response, MAX_FILE_BYTES);
   } catch (cause) {
+    if (cause instanceof BodyTooLargeError) {
+      throw new SourceFileError('too_large', 'The file is far larger than it should be.', {
+        cause,
+      });
+    }
     throw new SourceFileError('network', 'The connection closed before the file was complete.', {
       cause,
     });

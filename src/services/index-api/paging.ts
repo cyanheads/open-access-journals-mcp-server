@@ -91,9 +91,13 @@ const rowCount = z
   .nonnegative()
   .max(WINDOW_ROWS - 1);
 
+/** As long as a creation time gets, with nanoseconds. */
+const MAX_INSTANT_CHARS = 30;
+
 const POSITION_SCHEMAS = {
   added: z.strictObject({
-    b: z.iso.datetime(),
+    // The format alone would take a fraction of any length into the query.
+    b: z.iso.datetime().max(MAX_INSTANT_CHARS),
     k: rowCount,
     s: z.number().int().nonnegative(),
   }),

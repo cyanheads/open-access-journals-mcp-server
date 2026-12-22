@@ -7,6 +7,12 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { type CallDeadline, callDeadline } from '@/services/http/deadline.js';
 
+/** What a tool call may take, and so what it has left to wait at its start. */
+export const CALL_BUDGET_MS = 45_000;
+
+/** The signal of a caller that never gives up. */
+export const patient: AbortSignal = new AbortController().signal;
+
 export interface TestCall {
   ctx: Context;
   deadline: CallDeadline;

@@ -12,30 +12,32 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { checkJournalsTool } from '@/mcp-server/tools/definitions/check-journals.tool.js';
 import { disposeServices, initServices } from '@/services/init-services.js';
 import {
+  FIRST,
+  FOURTH,
   issnOf,
   listedJournal,
   type OwnRows,
   readLookup,
   refused,
+  SECOND,
   serveSources,
+  THIRD,
+  UNKNOWN,
 } from '../../fixtures/check/sources.js';
+import { RATE_LIMIT_RECOVERY, UPSTREAM_RECOVERY } from '../../fixtures/texts.js';
 import { useFakeClock } from '../../helpers/fake-clock.js';
-import { fixtureJson, type RawRecord } from '../../helpers/fixtures.js';
+import { capturedError, type RawRecord } from '../../helpers/fixtures.js';
+import { readBack, statesNumber } from '../../helpers/markdown.js';
+import { textOf } from '../../helpers/tool-call.js';
 import { hang, useUpstream } from '../../helpers/upstream.js';
 import { type Endpoint, htmlAnswer } from '../../services/files/support.js';
 
-const FIRST = '0000-0019';
-const SECOND = '0000-0027';
-const THIRD = '0000-0035';
-const FOURTH = '0000-0043';
-/** On record nowhere. */
-const UNKNOWN = '0000-0051';
 /** Its check digit is wrong. */
 const MISTYPED = '0000-0018';
 
 const clock = useFakeClock();
 const upstream = useUpstream();
-beforeEach(() => initServices({ now: clock.now }));
+beforeEach(() => initServices({ leastJournals: 1, now: clock.now }));
 afterEach(() => disposeServices());
 
 const serve = (rows?: OwnRows) => serveSources(upstream, rows);
@@ -58,8 +60,11 @@ async function call(input: Record<string, unknown>, signal?: AbortSignal) {
   const result = await clock.settle(
     runToolContract(checkJournalsTool, sent, signal ? { context: { signal } } : {}),
   );
-  const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
-  return { isError: result.isError === true, structured: result.structuredContent, text };
+  return {
+    isError: result.isError === true,
+    structured: result.structuredContent,
+    text: textOf(result, '\n'),
+  };
 }
 
 /** The report of a call that succeeds, once both of its surfaces are seen to agree. */
@@ -87,16 +92,6 @@ async function failure(input: Record<string, unknown>, signal?: AbortSignal): Pr
   if (error.data?.reason) expect(text).toContain(error.data.reason);
   if (error.data?.recovery) expect(readBack(text)).toContain(error.data.recovery.hint);
   return error;
-}
-
-/** Markdown without its escapes, which is what the values were before they were written. */
-function readBack(markdown: string): string {
-  const entities: Record<string, string> = { amp: '&', gt: '>', lt: '<' };
-  return markdown.replace(
-    /\\([!-/:-@[-`{-~\n])|&(?:#(\d+)|(amp|gt|lt));/g,
-    (_match, escaped?: string, code?: string, name?: string) =>
-      escaped ?? (code ? String.fromCodePoint(Number(code)) : (entities[name ?? ''] ?? '')),
-  );
 }
 
 /** Every value in an object, under its path. `[]` stands for any place in a list. */
@@ -128,9 +123,7 @@ function missingFromText(report: Report, text: string): string[] {
     const wanted = typeof value === 'boolean' ? flag?.(value ? 'yes' : 'no') : String(value);
     const found =
       wanted !== undefined &&
-      (typeof value === 'number'
-        ? new RegExp(`(?<![\\d.-])${wanted.replace('.', '\\.')}(?![\\d-])`).test(section)
-        : section.includes(wanted));
+      (typeof value === 'number' ? statesNumber(section, value) : section.includes(wanted));
     if (!found) missing.push(`${path}: ${value}`);
   };
 
@@ -695,25 +688,22 @@ describe('a live lookup that fails', () => {
     );
   });
 
-  const { refused_query: refusedQuery } =
-    fixtureJson<Record<string, { body: unknown; status: number }>>('index-api/errors.json');
-
   it.each<readonly [string, () => Response, Partial<Failure>, string]>([
     [
       'rate_limited',
       () => new Response('', { headers: { 'retry-after': '90' }, status: 429 }),
       { code: JsonRpcErrorCode.RateLimited, message: expect.stringMatching(/\b90 seconds\b/) },
-      'Wait the number of seconds this error states, then repeat the same call.',
+      RATE_LIMIT_RECOVERY,
     ],
     [
       'upstream_unavailable',
       () => new Response('', { status: 503 }),
       { code: JsonRpcErrorCode.ServiceUnavailable },
-      'DOAJ did not answer, or its answer could not be used. Repeat the same call in a minute.',
+      UPSTREAM_RECOVERY,
     ],
     [
       'upstream_rejected',
-      () => Response.json(refusedQuery?.body, { status: refusedQuery?.status ?? 0 }),
+      () => capturedError('refused_query'),
       { code: JsonRpcErrorCode.ServiceUnavailable },
       'Repeat the call once. If it fails again, send fewer journals in one call.',
     ],
@@ -851,7 +841,7 @@ describe('a batch that fills every field', () => {
 
     // Some fields are set only when a source is missing, so that takes a second call.
     disposeServices();
-    initServices({ now: clock.now });
+    initServices({ leastJournals: 1, now: clock.now });
     files['csv-link'] = refused;
     const partial = await check([UNKNOWN, { issns: [MISTYPED], title: ANNALS }]);
 

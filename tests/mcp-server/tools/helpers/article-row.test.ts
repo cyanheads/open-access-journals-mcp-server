@@ -5,34 +5,16 @@
  * @module tests/mcp-server/tools/helpers/article-row.test
  */
 
-import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { articleRowLines } from '@/mcp-server/tools/definitions/_article-row.js';
-
-/** What a CommonMark parser makes of the text. Bun has one built in, and the tests run on Node. */
-function toHtml(markdown: string): string {
-  const script = 'console.log(Bun.markdown.html(await Bun.stdin.text()))';
-  return execFileSync('bun', ['-e', script], { encoding: 'utf8', input: markdown });
-}
-
-const ENTITIES: Readonly<Record<string, string>> = {
-  '&amp;': '&',
-  '&gt;': '>',
-  '&lt;': '<',
-  '&quot;': '"',
-};
-const textOf = (html: string) =>
-  html
-    .replaceAll('<br />\n', '\n')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&(?:amp|gt|lt|quot);/g, (name) => ENTITIES[name] ?? name);
+import { textOfHtml as textOf, toHtml } from '../../../helpers/markdown.js';
 
 const HOSTILE = '- **A** | <b>B</b> & `c`\n# D [e](https://example.org/x) \\';
 const ABSTRACT = `${HOSTILE}\n\n> quoted\n\n1. ${HOSTILE}`;
 const PAPER = 'https://example.org/a (1)/b_*c*.pdf?x=1&y=2';
 const RECORD = 'https://doaj.org/article/0123456789abcdef0123456789abcdef';
 
-const html = toHtml(
+const [html = ''] = toHtml([
   articleRowLines({
     abstract: ABSTRACT,
     author_count: 2,
@@ -62,7 +44,7 @@ const html = toHtml(
     title: HOSTILE,
     year: 2026,
   }).join('\n'),
-);
+]);
 
 describe('values that mean something in Markdown', () => {
   it('read back unchanged, each in its own item', () => {

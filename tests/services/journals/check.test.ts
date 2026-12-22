@@ -17,26 +17,24 @@ import {
 } from '@/services/journals/check.js';
 import { HISTORY_SOURCES, type HistorySource } from '@/services/journals/check-decision.js';
 import {
+  FIRST,
+  FOURTH,
   issnOf,
   listedJournal,
   type OwnRows,
   readLookup,
   refused,
+  SECOND,
   type ServedSources,
   serveSources,
+  THIRD,
+  UNKNOWN,
 } from '../../fixtures/check/sources.js';
-import { startCall } from '../../helpers/call-context.js';
+import { CALL_BUDGET_MS, startCall } from '../../helpers/call-context.js';
 import { useFakeClock } from '../../helpers/fake-clock.js';
 import { recordId } from '../../helpers/simulated-index.js';
 import { hang, useUpstream } from '../../helpers/upstream.js';
 import { htmlAnswer } from '../files/support.js';
-
-const FIRST = '0000-0019';
-const SECOND = '0000-0027';
-const THIRD = '0000-0035';
-const FOURTH = '0000-0043';
-/** On record nowhere. */
-const UNKNOWN = '0000-0051';
 
 const clock = useFakeClock();
 const upstream = useUpstream();
@@ -44,7 +42,7 @@ const upstream = useUpstream();
 let files: FileStore;
 let index: IndexService;
 beforeEach(() => {
-  files = createFileStore({ fetch: globalThis.fetch, now: clock.now });
+  files = createFileStore({ fetch: globalThis.fetch, leastJournals: 1, now: clock.now });
   index = createIndexService({ fetch: globalThis.fetch, now: clock.now });
 });
 afterEach(() => {
@@ -180,6 +178,29 @@ describe('the titles an entry goes by', () => {
       status: 'withdrawn',
       withdrawals: [{ date: '2025-05-04', issns: [SECOND], reason: 'Ceased publishing' }],
     });
+  });
+
+  it('connect a withdrawal under one ISSN with the addition under the other', async () => {
+    serve({
+      added: [['Placeholder & Annals', FIRST, '3-May-2015']],
+      withdrawn: [['Placeholder and Annals', SECOND, '4-May-2025', 'Ceased publishing']],
+    });
+    const title = 'Placeholder and Annals';
+    const expected = { added_on: '2015-05-03', status: 'withdrawn' };
+    expect(await checkOne({ issns: [SECOND] })).toMatchObject(expected);
+    expect(await checkOne({ issns: [SECOND], title })).toMatchObject(expected);
+    expect(await checkOne({ title })).toMatchObject(expected);
+  });
+
+  it('never date a withdrawn journal by the addition of a listed one', async () => {
+    serve({
+      added: [['Placeholder Annals', FIRST, '3-May-2015']],
+      listed: [listedJournal('Placeholder Annals', { eissn: FIRST })],
+      withdrawn: [['Placeholder Annals', SECOND, '4-May-2025', 'Ceased publishing']],
+    });
+    const result = await checkOne({ issns: [SECOND] });
+    expect(result.status).toBe('withdrawn');
+    expect(result).not.toHaveProperty('added_on');
   });
 
   it('lead to a successor through the ISSNs recorded under them', async () => {
@@ -434,15 +455,90 @@ describe('false claims', () => {
       { issns: [FIRST] },
       undefined,
     ],
+    [
+      'under the ISSN of the journal withdrawn under the title given',
+      { claims: [[CLAIM, FIRST]], withdrawn: [[CLAIM, FIRST, '4-May-2025', 'Ceased']] },
+      { title: CLAIM },
+      'issn',
+    ],
+    [
+      'under the title of a listed journal with another ISSN',
+      {
+        added: [[CLAIM, FIRST, '3-May-2015']],
+        claims: [[CLAIM, THIRD]],
+        listed: [listedJournal(CLAIM, { eissn: SECOND, pissn: FIRST })],
+      },
+      { title: CLAIM },
+      undefined,
+    ],
+    [
+      'under the title of a listed journal, when the list has no ISSN',
+      {
+        added: [[CLAIM, FIRST, '3-May-2015']],
+        claims: [[CLAIM, 'NO ISSN']],
+        listed: [listedJournal(CLAIM, { eissn: FIRST })],
+      },
+      { title: CLAIM },
+      'title',
+    ],
+    [
+      'under the title of a withdrawn journal with another ISSN',
+      { claims: [[CLAIM, THIRD]], withdrawn: [[CLAIM, FIRST, '4-May-2025', 'Ceased']] },
+      { title: CLAIM },
+      undefined,
+    ],
+    [
+      'under a title two listed journals share',
+      {
+        added: [
+          [CLAIM, FIRST, '3-May-2015'],
+          [CLAIM, SECOND, '4-May-2015'],
+        ],
+        claims: [[CLAIM, THIRD]],
+        listed: [
+          listedJournal(CLAIM, { eissn: FIRST }),
+          listedJournal('Placeholder annals', { eissn: SECOND }),
+        ],
+      },
+      { title: CLAIM },
+      'title',
+    ],
   ])('%s', async (_where, rows, entry, matchedBy) => {
     serve(rows);
     const { false_claim } = await checkOne(entry);
     expect(false_claim?.matched_by).toBe(matchedBy);
   });
 
+  it.each<[string, OwnRows, CheckEntry, boolean]>([
+    [
+      'a listed journal found by title',
+      {
+        added: [[CLAIM, FIRST, '3-May-2015']],
+        listed: [listedJournal(CLAIM, { eissn: FIRST })],
+      },
+      { title: CLAIM },
+      true,
+    ],
+    ['an ISSN nothing records', {}, { issns: [FIRST], title: CLAIM }, true],
+    [
+      'a listed journal found by ISSN',
+      { listed: [listedJournal(CLAIM, { eissn: FIRST })] },
+      { issns: [FIRST], title: CLAIM },
+      false,
+    ],
+  ])('by a namesake are told of beside %s: %#', async (_beside, rows, entry, told) => {
+    serve({ claims: [[CLAIM, THIRD]], ...rows });
+    const result = await checkOne(entry);
+    expect(result).not.toHaveProperty('false_claim');
+    expect(result.guidance?.includes(`has this title under another ISSN: ${THIRD}.`) ?? false).toBe(
+      told,
+    );
+  });
+
   it('credit the list and say how current it is', async () => {
     serve({ claims: [[CLAIM, FIRST]] });
     expect((await checkOne({ issns: [FIRST] })).false_claim).toEqual({
+      issns: [FIRST],
       list_updated: '2026-12-18',
       matched_by: 'issn',
       source_name: expect.stringContaining('DOAJ'),
@@ -700,7 +796,7 @@ describe('a live lookup answered in part', () => {
         ? hang(request)
         : simulated.respond(request);
     const { deferred, results } = await check([{ issns: [FIRST] }, ...strangers]);
-    expect(clock.elapsedMs()).toBeLessThanOrEqual(45_000);
+    expect(clock.elapsedMs()).toBeLessThanOrEqual(CALL_BUDGET_MS);
     expect(results[0]?.status).toBe('listed');
     expect(deferred.at(-1)).toMatchObject({ input_index: strangers.length, reason: 'deadline' });
     // No time was left to ask for successors.
@@ -776,5 +872,28 @@ describe('the sources of a report', () => {
       ['false_claims_list', true, '2026-12-18'],
       ['journal_snapshot', true, '2026-11-21'],
     ]);
+  });
+});
+
+describe('a long list of titles', () => {
+  it('lets other calls run while it is compared with every title on record', async () => {
+    serve({ added: [['Placeholder Annals', FIRST, '3-May-2015']] });
+    let turns = 0;
+    let watching = true;
+    const count = () => {
+      turns++;
+      if (watching) setImmediate(count);
+    };
+    count();
+    const turnsFor = async (titles: number) => {
+      const before = turns;
+      await check(Array.from({ length: titles }, (_, i) => ({ title: `placeholder ${i}` })));
+      return turns - before;
+    };
+    await turnsFor(1);
+    const few = await turnsFor(1);
+    const many = await turnsFor(1_000);
+    watching = false;
+    expect(many - few).toBeGreaterThanOrEqual(40);
   });
 });

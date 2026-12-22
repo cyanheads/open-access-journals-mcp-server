@@ -17,6 +17,8 @@ export type Clock = () => number;
 
 export interface ServiceOptions {
   fetch?: typeof globalThis.fetch;
+  /** Fewest journals the journal CSV may hold. */
+  leastJournals?: number;
   now?: Clock;
 }
 
@@ -32,13 +34,14 @@ let services: Services | undefined;
 /** Replaces the services with new ones. Nothing is requested until a tool asks for it. */
 export function initServices({
   fetch = globalThis.fetch,
+  leastJournals,
   // Read on each call, so a clock faked after this one still counts.
   now = () => Date.now(),
 }: ServiceOptions = {}): void {
   disposeServices();
   services = {
     clock: now,
-    files: createFileStore({ fetch, now }),
+    files: createFileStore({ fetch, leastJournals, now }),
     index: createIndexService({ fetch, now }),
     venueSamples: new TtlCache({ maxEntries: VENUE_SAMPLES_KEPT, now, ttlMs: VENUE_SAMPLE_TTL_MS }),
   };

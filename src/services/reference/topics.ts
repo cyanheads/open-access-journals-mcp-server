@@ -16,7 +16,15 @@ import type {
 import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
 import { containsWords } from '@/services/journals/title-key.js';
-import { countryCode, languageCode, STATIC_ENTRIES } from '@/services/journals/vocabulary.js';
+import {
+  countryCode,
+  countryName,
+  findLicense,
+  findReviewType,
+  languageCode,
+  languageName,
+  STATIC_ENTRIES,
+} from '@/services/journals/vocabulary.js';
 
 export const REFERENCE_TOPICS = [
   'subjects',
@@ -136,15 +144,33 @@ const STATUS_MEANINGS: Readonly<Record<JournalStatus, string>> = {
 interface Vocabulary {
   /** For the lists that carry codes, which are also the ones in name order. */
   codeOf?: (value: string) => string | undefined;
+  /** The value the filter reads a text as. */
+  find(text: string): string | undefined;
   valuesOf(row: SnapshotRow): readonly string[];
 }
 
 const VOCABULARIES: Readonly<Record<VocabularyTopic, Vocabulary>> = {
-  countries: { codeOf: countryCode, valuesOf: ({ country }) => (country ? [country] : []) },
-  languages: { codeOf: languageCode, valuesOf: ({ languages }) => languages },
-  licenses: { valuesOf: ({ licenses }) => licenses },
-  review_types: { valuesOf: ({ reviewProcess }) => reviewProcess },
+  countries: {
+    codeOf: countryCode,
+    find: (text) => named(countryCode(text), countryName),
+    valuesOf: ({ country }) => (country ? [country] : []),
+  },
+  languages: {
+    codeOf: languageCode,
+    find: (text) => named(languageCode(text), languageName),
+    valuesOf: ({ languages }) => languages,
+  },
+  licenses: { find: findLicense, valuesOf: ({ licenses }) => licenses },
+  review_types: { find: findReviewType, valuesOf: ({ reviewProcess }) => reviewProcess },
 };
+
+function named(code: string | undefined, nameOf: (code: string) => string): string | undefined {
+  return code === undefined ? undefined : nameOf(code);
+}
+
+function isVocabularyTopic(topic: ReferenceTopic): topic is VocabularyTopic {
+  return Object.hasOwn(VOCABULARIES, topic);
+}
 
 /**
  * Reads what a topic lists, waiting at most `waitMs` for the files behind it.
@@ -217,15 +243,20 @@ export async function readTopic(
 
 /**
  * Entries that hold every word of `contains`, in the value, code, parent, or
- * description. Part of a word counts. Text without a letter or digit finds none.
+ * description, and the one the topic's filter reads the whole text as: `Turkey`
+ * is in no entry, but names one. Part of a word counts. Text without a letter or
+ * digit finds none.
  */
 export function entriesContaining(
+  topic: ReferenceTopic,
   entries: readonly ReferenceEntry[],
   contains: string,
 ): readonly ReferenceEntry[] {
   const fits = containsWords(contains);
-  return entries.filter(({ code = '', description = '', parent = '', value }) =>
-    fits(`${value} ${code} ${parent} ${description}`),
+  const meant = isVocabularyTopic(topic) ? VOCABULARIES[topic].find(contains) : undefined;
+  return entries.filter(
+    ({ code = '', description = '', parent = '', value }) =>
+      value === meant || fits(`${value} ${code} ${parent} ${description}`),
   );
 }
 

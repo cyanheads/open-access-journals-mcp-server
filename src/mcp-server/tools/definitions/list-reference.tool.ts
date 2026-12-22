@@ -38,7 +38,7 @@ export const listReferenceTool = tool(NAME, {
       'What to list. subjects, countries, languages, licenses, and review_types: values for the filters of the same kind. statuses: what each result of oajournals_check_journals means. withdrawal_reasons: the reasons in the withdrawal log. coverage: the state, date, size, and limits of each source.',
     ),
     contains: blankAsUnset(z.string().max(500).optional()).describe(
-      'Keep only entries that hold every one of these words in their value, code, parent, or description. Part of a word counts, and case, accents, and punctuation are ignored.',
+      'Keep only entries that hold every one of these words in their value, code, parent, or description. Part of a word counts, and case, accents, and punctuation are ignored. Any other name the filter takes finds its entry too, such as Turkey for Türkiye.',
     ),
     limit: limit.schema.describe('Most entries to return.'),
     cursor: blankAsUnset(z.string().optional()).describe(
@@ -141,7 +141,7 @@ export const listReferenceTool = tool(NAME, {
     if (from && from.d !== edition) {
       throw ctx.fail('invalid_cursor', 'The list has changed since this cursor was returned.');
     }
-    const matches = contains === undefined ? entries : entriesContaining(entries, contains);
+    const matches = contains === undefined ? entries : entriesContaining(topic, entries, contains);
     const start = from?.k ?? 0;
     const end = start + page.count;
 

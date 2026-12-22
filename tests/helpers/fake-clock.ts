@@ -8,9 +8,12 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { afterEach, beforeEach, vi } from 'vitest';
 
 export const START_TIME = '2026-12-22T12:00:00Z';
+export const HOUR_MS = 3_600_000;
 
 /** Turns of the real event loop in which a faked response body is read to its end. */
 const TURNS_TO_DRAIN = 6;
+/** Drains without a timer to run before the work counts as stuck. It can give up its turn many times in a row. */
+const IDLE_DRAINS = 20;
 
 export interface FakeClock {
   /** Moves time by `ms`, running every timer that falls due. */
@@ -59,11 +62,14 @@ export function useFakeClock(): FakeClock {
           return { error, ok: false as const };
         },
       );
-      for (;;) {
+      for (let idle = 0; ; ) {
         await drain();
         if (settled) break;
-        if (vi.getTimerCount() === 0)
-          throw new Error('The work waits for something no timer ends.');
+        if (vi.getTimerCount() === 0) {
+          if (++idle > IDLE_DRAINS) throw new Error('The work waits for something no timer ends.');
+          continue;
+        }
+        idle = 0;
         // The async variant waits on a real timer each time, which is slow on a busy machine.
         vi.advanceTimersToNextTimer();
       }

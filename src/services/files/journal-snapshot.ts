@@ -338,8 +338,7 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
     filing.journals++;
 
     const hasApc = fields.flag('hasApc');
-    let quoted = noPrices;
-    if (hasApc) quoted = fields.prices(prices);
+    const quoted = hasApc ? fields.prices(prices) : noPrices;
 
     const alternativeTitle = fields.text('alternativeTitle');
     const articles = fields.count('articleRecords');

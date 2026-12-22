@@ -10,6 +10,7 @@ import type { ChangeLog } from '@/services/files/change-log.js';
 import type { FalseClaimsList } from '@/services/files/false-claims.js';
 import type { SourceRead } from '@/services/files/file-store.js';
 import { callDeadline } from '@/services/http/deadline.js';
+import type { IndexCall } from '@/services/index-api/index-service.js';
 import { getClock, getFileStore, getIndexService } from '@/services/init-services.js';
 import { containsWords } from '@/services/journals/title-key.js';
 import { countLimit } from './_counts.js';
@@ -82,7 +83,7 @@ function fromClaims({ entries, sheet, updatedOn }: FalseClaimsList): List {
 export const listChangesTool = tool(NAME, {
   title: 'List withdrawn and added journals',
   description:
-    'List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date and title, and withdrawals by reason. Each row says whether the journal is listed now, because many withdrawn journals return. The logs record no country, subject, or publisher: for additions by country or subject that are still listed, call oajournals_search_journals with those filters and added_since. Withdrawals cannot be split that way.',
+    'List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date and title, and withdrawals by reason. Each row with an ISSN says whether that ISSN is listed now, because many withdrawn journals return. The logs record no country, subject, or publisher: for additions by country or subject that are still listed, call oajournals_search_journals with those filters and added_since. Withdrawals cannot be split that way.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -350,8 +351,6 @@ async function readList(
   const read = await (change === 'added' ? files.addedLog : files.withdrawalLog)(signal, waitMs);
   return read.loaded ? { ...read, data: fromLog(read.data) } : read;
 }
-
-type IndexCall = Parameters<ReturnType<typeof getIndexService>['findJournalsByIssn']>[1];
 
 /**
  * Looks the ISSNs up in the live index and answers for each row's. A row counts

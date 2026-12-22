@@ -10,10 +10,18 @@ import { Buffer } from 'node:buffer';
 import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
-import { fixtureJson } from '../../helpers/fixtures.js';
+import { CALL_BUDGET_MS } from '../../helpers/call-context.js';
+import { capturedError } from '../../helpers/fixtures.js';
 import { sparseRecord } from '../../helpers/simulated-index.js';
 import { hang, htmlPage, refuseConnection } from '../../helpers/upstream.js';
 import { htmlAnswer } from '../../services/files/support.js';
+import {
+  CURSOR_RECOVERY,
+  FILES_RECOVERY,
+  RATE_LIMIT_RECOVERY,
+  UNKNOWN_VALUE_RECOVERY,
+  UPSTREAM_RECOVERY,
+} from '../texts.js';
 import { filedUnder } from './records.js';
 import type { SearchTools, ToolFailure, ToolInput } from './tool-calls.js';
 
@@ -26,14 +34,12 @@ interface FailureTerms {
 const SHARED_FAILURES = {
   files_unavailable: {
     code: JsonRpcErrorCode.ServiceUnavailable,
-    recovery:
-      "A source file has not loaded yet. Repeat the call in a minute; oajournals_list_reference topic coverage shows each file's state.",
+    recovery: FILES_RECOVERY,
     retryable: true,
   },
   invalid_cursor: {
     code: JsonRpcErrorCode.ValidationError,
-    recovery:
-      'Repeat the call with exactly the inputs that returned the cursor, or drop cursor to start from the first page.',
+    recovery: CURSOR_RECOVERY,
     retryable: false,
   },
   invalid_query: {
@@ -50,14 +56,8 @@ const SHARED_FAILURES = {
   },
   rate_limited: {
     code: JsonRpcErrorCode.RateLimited,
-    recovery: 'Wait the number of seconds this error states, then repeat the same call.',
+    recovery: RATE_LIMIT_RECOVERY,
     retryable: true,
-  },
-  unknown_filter_value: {
-    code: JsonRpcErrorCode.ValidationError,
-    recovery:
-      'Call oajournals_list_reference with topic subjects, countries, or languages and part of the name in contains, then pass a returned value.',
-    retryable: false,
   },
   upstream_rejected: {
     code: JsonRpcErrorCode.ServiceUnavailable,
@@ -67,8 +67,7 @@ const SHARED_FAILURES = {
   },
   upstream_unavailable: {
     code: JsonRpcErrorCode.ServiceUnavailable,
-    recovery:
-      'DOAJ did not answer, or its answer could not be used. Repeat the same call in a minute.',
+    recovery: UPSTREAM_RECOVERY,
     retryable: true,
   },
 } as const satisfies Record<string, FailureTerms>;
@@ -124,12 +123,21 @@ export interface LiveToolCase {
   /** The input that holds the caller's words. */
   textInput: 'query' | 'topic';
   tool: AnyToolDefinition;
+  /** What to do about a filter value the tool doesn't know, when it has no language filter. */
+  unknownValueRecovery?: string;
 }
 
 /** Registers the tests. Call it once for a tool. */
 export function describeLiveTool(
   { ask, askFailing, clock, serve, serveFiles, upstream }: SearchTools,
-  { listInput, optionalInputs, other, textInput, tool }: LiveToolCase,
+  {
+    listInput,
+    optionalInputs,
+    other,
+    textInput,
+    tool,
+    unknownValueRecovery = UNKNOWN_VALUE_RECOVERY,
+  }: LiveToolCase,
 ): void {
   const REEF = { [textInput]: 'reef' };
   const failing = (input: ToolInput = REEF, signal?: AbortSignal) =>
@@ -162,13 +170,11 @@ export function describeLiveTool(
     ])('fails for %s, within the time one call has', async (_, answer) => {
       serve(RECORDS, answer);
       expectSharedFailure(await failing(), 'upstream_unavailable');
-      expect(clock.elapsedMs()).toBeLessThanOrEqual(45_000);
+      expect(clock.elapsedMs()).toBeLessThanOrEqual(CALL_BUDGET_MS);
     });
 
     it('tells a refused query from an index that is down', async () => {
-      const { refused_query: refusal } =
-        fixtureJson<Record<string, { body: unknown; status: number }>>('index-api/errors.json');
-      serve(RECORDS, () => Response.json(refusal?.body, { status: 400 }));
+      serve(RECORDS, () => capturedError('refused_query'));
       expectSharedFailure(await failing(), 'upstream_rejected');
     });
 
@@ -225,7 +231,11 @@ export function describeLiveTool(
 
     it('names every value of a list it does not know, and sends nothing', async () => {
       const failure = await failing({ ...REEF, country: ['Brazil', 'Atlantis', 'Lilliput'] });
-      expectSharedFailure(failure, 'unknown_filter_value');
+      expectFailure(failure, 'unknown_filter_value', {
+        code: JsonRpcErrorCode.ValidationError,
+        recovery: unknownValueRecovery,
+        retryable: false,
+      });
       expect(failure.message).toContain('Atlantis');
       expect(failure.message).toContain('Lilliput');
       expect(failure.message).not.toContain('"Brazil"');

@@ -8,6 +8,7 @@ import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { createFetchMock } from '@cyanheads/mcp-ts-core/testing';
 import { type JournalSnapshot, parseJournalCsv } from '@/services/files/journal-snapshot.js';
+import type { SnapshotRow } from '@/services/files/snapshot-types.js';
 
 /** The day the samples were downloaded. */
 export const TODAY = '2026-12-22';
@@ -66,6 +67,22 @@ export function parseJournals(rows: readonly JournalCells[]): JournalSnapshot {
   return parseJournalCsv(journalCsv(rows), CSV_NAME);
 }
 
+/** A row of the journal file that lacks everything the values given don't state. */
+export function snapshotRow(
+  values: Partial<SnapshotRow> & Pick<SnapshotRow, 'issns' | 'recordId' | 'title'>,
+): SnapshotRow {
+  return {
+    addedAt: '2020-01-02T03:04:05Z',
+    languages: [],
+    licenses: [],
+    preserved: false,
+    prices: [],
+    reviewProcess: [],
+    subjectPaths: [],
+    ...values,
+  };
+}
+
 /** The error `run` throws. Fails when it returns instead. */
 export function thrownBy(run: () => unknown): unknown {
   try {
@@ -118,6 +135,19 @@ export function sheetAnswer(body: Uint8Array): Answer {
     new Response(new Uint8Array(body), {
       headers: { 'content-type': 'text/csv; charset=utf-8' },
     });
+}
+
+/** The header record of a withdrawn sheet. */
+export const WITHDRAWN_HEADER = ['Journal Title', 'ISSN', 'Date Removed (dd/mm/yyyy)', 'Reason'];
+
+/** A withdrawn sheet with these rows under its header. */
+export function withdrawnSheet(rows: readonly (readonly string[])[]): Answer {
+  return sheetAnswer(csv([WITHDRAWN_HEADER, ...rows]));
+}
+
+/** A withdrawn sheet with one entry for each reason, the newest on top, all dated `date`. */
+export function reasonsSheet(reasons: readonly string[], date = '1-December-2026'): Answer {
+  return withdrawnSheet(reasons.map((reason, i) => [`Journal ${i + 1}`, '', date, reason]));
 }
 
 /** Storage serves the CSV under a type that says nothing. */

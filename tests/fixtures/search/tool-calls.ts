@@ -5,15 +5,16 @@
  * @module tests/fixtures/search/tool-calls
  */
 
-import { Buffer } from 'node:buffer';
 import type { AnyToolDefinition, z } from '@cyanheads/mcp-ts-core';
 import { type FetchMockHarness, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect } from 'vitest';
 import { disposeServices, initServices } from '@/services/init-services.js';
 import { type FakeClock, useFakeClock } from '../../helpers/fake-clock.js';
 import type { RawRecord } from '../../helpers/fixtures.js';
+import { readBack, statesNumber } from '../../helpers/markdown.js';
 import { type SimulatedDirectory, simulateDirectory } from '../../helpers/simulated-index.js';
-import { useUpstream } from '../../helpers/upstream.js';
+import { walkPages } from '../../helpers/tool-call.js';
+import { isIndexRequest, useUpstream } from '../../helpers/upstream.js';
 import {
   type Answer as FileAnswer,
   fakeUpstream,
@@ -75,7 +76,7 @@ export interface SearchTools {
 export function useSearchTools(): SearchTools {
   const clock = useFakeClock();
   const upstream = useUpstream();
-  beforeEach(() => initServices({ now: clock.now }));
+  beforeEach(() => initServices({ leastJournals: 1, now: clock.now }));
   afterEach(() => disposeServices());
 
   const call = async (tool: AnyToolDefinition, input: ToolInput, signal?: AbortSignal) => {
@@ -108,24 +109,16 @@ export function useSearchTools(): SearchTools {
       return { ...error, data: error.data ?? {}, text: readBack(blocks.join('\n')) };
     },
     clock,
-    async readAll<D extends AnyToolDefinition>(tool: D, input: ToolInput) {
-      const pages: ToolAnswer<D>[] = [];
-      let cursor: string | undefined;
-      do {
-        const page = await tools.ask(tool, { ...input, ...(cursor && { cursor }) });
-        pages.push(page);
-        cursor = (page.data as { next_cursor?: string }).next_cursor;
-        if (pages.length > 60) throw new Error('The pages do not end.');
-      } while (cursor);
-      return pages;
+    readAll<D extends AnyToolDefinition>(tool: D, input: ToolInput) {
+      return walkPages(
+        (paging) => tools.ask(tool, { ...input, ...paging }),
+        ({ data }) => (data as { next_cursor?: string }).next_cursor,
+      );
     },
     serve(records, answer) {
       const index = simulateDirectory(records);
       upstream.route({
-        match: ({ url }) => {
-          const { origin, pathname } = new URL(url);
-          return origin === 'https://doaj.org' && pathname.startsWith('/api/');
-        },
+        match: isIndexRequest,
         respond: (request) => (answer ? answer(request, index) : index.respond(request)),
       });
       return index;
@@ -152,12 +145,6 @@ export function isArticleSearch({ url }: Request): boolean {
   return new URL(url).pathname.includes('/search/articles/');
 }
 
-/** A cursor for another place in the list of the one given. */
-export function movedTo(cursor: string | undefined, position: Record<string, unknown>): string {
-  const content = JSON.parse(Buffer.from(cursor ?? '', 'base64url').toString());
-  return Buffer.from(JSON.stringify({ ...content, p: position })).toString('base64url');
-}
-
 /** `label: text` of a row's own fields. */
 export function fieldsOf(row: string | undefined): Record<string, string> {
   return Object.fromEntries(
@@ -165,17 +152,6 @@ export function fieldsOf(row: string | undefined): Record<string, string> {
       label,
       text,
     ]),
-  );
-}
-
-/** Markdown without its escapes, which is what the values were before they were written. */
-function readBack(markdown: string): string {
-  const entities: Record<string, string> = { amp: '&', gt: '>', lt: '<' };
-  // A code span comes first, because nothing in it is an escape.
-  return markdown.replace(
-    /`([^`\n]+)`|\\([!-/:-@[-`{-~\n])|&(?:#(\d+)|(amp|gt|lt));/g,
-    (_match, span?: string, escaped?: string, code?: string, name = '') =>
-      span ?? escaped ?? (code ? String.fromCodePoint(Number(code)) : (entities[name] ?? '')),
   );
 }
 
@@ -243,7 +219,7 @@ function states(text: string, path: string, value: unknown): boolean {
       return flag !== undefined && text.includes(flag(value));
     }
     case 'number':
-      return new RegExp(`(?<![\\d.-])${String(value).replace('.', '\\.')}(?![\\d-])`).test(text);
+      return statesNumber(text, value);
     default:
       // A text of several lines is quoted line by line.
       return String(value)

@@ -6,18 +6,14 @@
  */
 
 import { createHash } from 'node:crypto';
-import { fixtureJson, type RawRecord } from './fixtures.js';
+import { capturedError, type RawRecord } from './fixtures.js';
 import { meets, readLucene } from './lucene.js';
 import { htmlPage } from './upstream.js';
 
-const URL_LIMIT = 4_097;
+/** Characters in the longest URL the upstream takes. */
+export const URL_LIMIT = 4_097;
 const PAGE_LIMIT = 50;
 const REACHABLE_ROWS = 1_000;
-
-interface CapturedError {
-  body: unknown;
-  status: number;
-}
 
 /** One request as the index read it. */
 export interface SeenRequest {
@@ -72,11 +68,6 @@ export function simulateDirectory({
 }
 
 function simulateSearches(recordsFor: (target: string) => readonly RawRecord[]): SimulatedSearches {
-  const errors =
-    fixtureJson<Record<'past_the_window' | 'refused_query', CapturedError>>(
-      'index-api/errors.json',
-    );
-  const refuse = ({ body, status }: CapturedError) => Response.json(body, { status });
   const seen: SeenRequest[] = [];
   return {
     respond: ({ url }) => {
@@ -95,14 +86,14 @@ function simulateSearches(recordsFor: (target: string) => readonly RawRecord[]):
       seen.push(request);
       if (url.length > URL_LIMIT) return htmlPage(400);
       const first = (request.page - 1) * request.pageSize;
-      if (first >= REACHABLE_ROWS) return refuse(errors.past_the_window);
+      if (first >= REACHABLE_ROWS) return capturedError('past_the_window');
       const order = SORTS[request.sort];
-      if (!order) return refuse(errors.refused_query);
+      if (!order) return capturedError('refused_query');
       let query: ReturnType<typeof readLucene>;
       try {
         query = readLucene(request.query);
       } catch {
-        return refuse(errors.refused_query);
+        return capturedError('refused_query');
       }
       const matches = recordsFor(target)
         .filter((record) => meets(query, (field) => valuesOf(record, field)))

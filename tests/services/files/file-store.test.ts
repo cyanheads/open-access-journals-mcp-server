@@ -9,6 +9,7 @@ import { inspect } from 'node:util';
 import { logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFileStore, type FileStore } from '@/services/files/file-store.js';
+import { patient, CALL_BUDGET_MS as WAIT } from '../../helpers/call-context.js';
 import {
   type Answer,
   CSV_NAME,
@@ -31,8 +32,6 @@ import {
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
-/** What a tool call has left at its start. */
-const WAIT = 45 * SECOND;
 const NEXT_CSV_NAME = 'doaj_journalcsv_20261221_2320_utf8.csv';
 
 const LOG_LEVELS = [
@@ -52,9 +51,6 @@ let store: FileStore;
 /** Everything handed to the logger. */
 let logged: unknown[][];
 
-/** A caller that never gives up. */
-const patient = new AbortController().signal;
-
 beforeEach(() => {
   // Only what the store uses: response bodies are read on the real event loop.
   vi.useFakeTimers({
@@ -68,7 +64,7 @@ beforeEach(() => {
     });
   }
   upstream = fakeUpstream();
-  store = createFileStore({ fetch: upstream.fetch, now: Date.now });
+  store = createFileStore({ fetch: upstream.fetch, leastJournals: 1, now: Date.now });
 });
 
 afterEach(() => {
@@ -377,6 +373,38 @@ describe('a file that is turned down', () => {
     expect(store.status().journal_snapshot.state).toBe('failed');
     expect(logged).toHaveLength(1);
     expect(logged[0]?.[0]).toBe('warning');
+  });
+
+  it('a first CSV with a small part of the journals DOAJ lists', async () => {
+    store.dispose();
+    store = createFileStore({ fetch: upstream.fetch, now: Date.now });
+    expect(await store.journals(patient, WAIT)).toMatchObject({
+      failure: {
+        message: 'The file holds 18 rows, and a whole one has at least 10000.',
+        reason: 'too_few_rows',
+      },
+      loaded: false,
+    });
+  });
+
+  it('a CSV that does not end', async () => {
+    const block = new Uint8Array(4_000_000).fill(0x20);
+    let sent = 0;
+    upstream.answers['csv-file'] = () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (sent === 200) controller.close();
+            else controller.enqueue(block);
+            sent++;
+          },
+        }),
+      );
+    expect(await store.journals(patient, WAIT)).toMatchObject({
+      failure: { reason: 'too_large' },
+      loaded: false,
+    });
+    expect(sent).toBeLessThan(50);
   });
 
   it.each<[what: string, answer: Answer, reason: string]>([

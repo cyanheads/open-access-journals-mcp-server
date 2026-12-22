@@ -7,7 +7,8 @@
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { FetchMockResponder } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { logger } from '@cyanheads/mcp-ts-core/utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createIndexService,
   type IndexCall,
@@ -17,7 +18,7 @@ import { planSearch } from '@/services/index-api/paging.js';
 import packageJson from '../../../package.json' with { type: 'json' };
 import { startCall } from '../../helpers/call-context.js';
 import { START_TIME, useFakeClock } from '../../helpers/fake-clock.js';
-import { fixtureJson, type SearchAnswer } from '../../helpers/fixtures.js';
+import { capturedError, fixtureJson, type SearchAnswer } from '../../helpers/fixtures.js';
 import {
   hang,
   hangInBody,
@@ -32,8 +33,6 @@ const clock = useFakeClock();
 const upstream = useUpstream();
 
 const ANSWER = fixtureJson<SearchAnswer>('index-api/journal-search-one-issn.json');
-const ERRORS =
-  fixtureJson<Record<string, { body: unknown; status: number }>>('index-api/errors.json');
 const PLAN = planSearch(
   'journals',
   { clauses: [{ clause: 'index.issn.exact:(1932-6203)', input: 'issns' }] },
@@ -66,11 +65,7 @@ const tooMany = (retryAfter?: string) => () =>
     headers: retryAfter === undefined ? {} : { 'retry-after': retryAfter },
     status: 429,
   });
-const captured = (name: string) => () => {
-  const error = ERRORS[name];
-  if (!error) throw new Error(`No captured error ${name}.`);
-  return Response.json(error.body, { status: error.status });
-};
+const captured = (name: Parameters<typeof capturedError>[0]) => () => capturedError(name);
 
 const search = (call: IndexCall = startCall()) => service.search(PLAN, { limit: 1 }, call);
 const titleOf = async (page: ReturnType<typeof search>) =>
@@ -338,18 +333,61 @@ describe('failures no attempt would change', () => {
   it.each<[string, FetchMockResponder]>([
     ['another 400', captured('past_the_window')],
     ['a 400 with an HTML body', () => htmlPage(400)],
-  ])('reports %s as this server’s own defect, and logs the query', async (_, failure) => {
-    answerWith(failure);
-    const call = startCall();
-    const error = await failureOf(search(call));
-    expect(error).toMatchObject({ code: JsonRpcErrorCode.InternalError });
-    expect(error).not.toHaveProperty('data.reason');
+  ])(
+    'reports %s as this server’s own defect, and logs the query where no caller reads it',
+    async (_, failure) => {
+      const logged = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      answerWith(failure);
+      const call = startCall();
+      const error = await failureOf(search(call));
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.InternalError });
+      expect(error).not.toHaveProperty('data.reason');
+      expect(startedAt).toHaveLength(1);
+      expect(logged.mock.calls).toEqual([
+        [
+          expect.stringMatching(/^DOAJ answered 400: /),
+          expect.any(Error),
+          expect.objectContaining({
+            extra: expect.objectContaining({ query: 'index.issn.exact:(1932-6203)' }),
+            requestId: call.ctx.requestId,
+          }),
+        ],
+      ]);
+      // A call's own log goes to the client as well, and the answer can hold anything.
+      expect(call.logged).toEqual([]);
+      logged.mockRestore();
+    },
+  );
+
+  it('stops reading an answer that is far longer than a page of records', async () => {
+    const block = new Uint8Array(1_000_000).fill(0x20);
+    let sent = 0;
+    answerWith(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (sent === 100) controller.close();
+              else controller.enqueue(block);
+              sent++;
+            },
+          }),
+        ),
+    );
+    expect(await failureOf(search())).toMatchObject({
+      ...UNAVAILABLE,
+      message: 'DOAJ answered with more data than a page of records holds.',
+    });
     expect(startedAt).toHaveLength(1);
-    expect(call.logged.filter(({ level }) => level === 'error')).toEqual([
-      expect.objectContaining({
-        data: expect.objectContaining({ query: 'index.issn.exact:(1932-6203)' }),
-      }),
-    ]);
+    expect(sent).toBeLessThan(25);
+  });
+
+  it('never sends an address longer than DOAJ takes, whatever a position holds', async () => {
+    answerWith(good);
+    const position = { b: `2026-01-01T00:00:00.${'0'.repeat(5_000)}Z`, k: 0, s: 0 };
+    const page = service.search(PLAN, { from: { position, total: 9 }, limit: 1 }, startCall());
+    expect(await failureOf(page)).toMatchObject({ data: { reason: 'query_too_long' } });
+    expect(startedAt).toEqual([]);
   });
 
   it('refuses a query of 4,098 characters before sending it, and names the longest input', async () => {

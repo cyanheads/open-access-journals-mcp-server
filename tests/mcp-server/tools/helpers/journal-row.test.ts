@@ -4,7 +4,6 @@
  * @module tests/mcp-server/tools/helpers/journal-row.test
  */
 
-import { execFileSync } from 'node:child_process';
 import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
@@ -15,6 +14,7 @@ import {
   journalRowLines,
   journalRowSchema,
 } from '@/mcp-server/tools/definitions/_journal-row.js';
+import { textOfHtml as textOf, toHtml } from '../../../helpers/markdown.js';
 
 const FULL_ROW: JournalRowOutput = {
   added_on: '2017-11-14',
@@ -100,24 +100,6 @@ function fields(lines: readonly string[]): Record<string, string> {
   }
   return Object.fromEntries(found);
 }
-
-/** What a CommonMark parser makes of the text. Bun has one built in, and the tests run on Node. */
-function toHtml(markdown: string): string {
-  const script = 'console.log(Bun.markdown.html(await Bun.stdin.text()))';
-  return execFileSync('bun', ['-e', script], { encoding: 'utf8', input: markdown });
-}
-
-const ENTITIES: Readonly<Record<string, string>> = {
-  '&amp;': '&',
-  '&gt;': '>',
-  '&lt;': '<',
-  '&quot;': '"',
-};
-const textOf = (html: string) =>
-  html
-    .replaceAll('<br />\n', '\n')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&(?:amp|gt|lt|quot);/g, (name) => ENTITIES[name] ?? name);
 
 /** Names of a schema's fields, nested ones as `parent.child`. */
 function optionalFields(schema: z.ZodObject): string[] {
@@ -317,7 +299,7 @@ describe('values that mean something in Markdown', () => {
     national_libraries: [HOSTILE],
     urls: { apc: page, waiver: 'data:text/html,<b>x</b>' },
   };
-  const html = toHtml([...journalRowLines(row), ...journalPolicyLines(policy)].join('\n'));
+  const [html = ''] = toHtml([[...journalRowLines(row), ...journalPolicyLines(policy)].join('\n')]);
 
   it('read back unchanged, each in its own item', () => {
     const [, title, items = ''] =

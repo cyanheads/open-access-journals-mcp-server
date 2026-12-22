@@ -1,13 +1,23 @@
 /**
- * @fileoverview What the journal and article searches share: the subject list
- * they wait for only when they need it, the default sort, the wording of orders
- * and limits, and the step between a result page and its cursor.
+ * @fileoverview What the tools that search the live index share: the subject
+ * list they wait for only when they need it, and, for the journal and article
+ * searches, the default sort, the wording of orders and limits, and the step
+ * between a result page and its cursor.
  * @module mcp-server/tools/definitions/_live-search
  */
 
 import type { SubjectIndex } from '@/services/files/snapshot-types.js';
 import type { IndexCall, ResultPage } from '@/services/index-api/index-service.js';
-import { positionSchema, type SearchPlan, type SortName } from '@/services/index-api/paging.js';
+import {
+  longestUrlChars,
+  MAX_URL_CHARS,
+  planSearch,
+  positionSchema,
+  type SearchPlan,
+  type SearchQuery,
+  type SortName,
+} from '@/services/index-api/paging.js';
+import type { SearchTarget } from '@/services/index-api/query-text.js';
 import { getFileStore } from '@/services/init-services.js';
 import { decodeCursor, encodeCursor } from './_cursor.js';
 
@@ -31,6 +41,25 @@ export function chooseSort<Sort extends SortName>(
   return {
     notice: `Sort best_match needs a query, so ${fallback} was applied.`,
     sort: fallback,
+  };
+}
+
+/**
+ * Plans the search. `best_match` states every term once more than the other
+ * sorts, so a long query that only it can't send runs as `added_newest`, the
+ * order it has within its two groups.
+ */
+export function planInSort<T extends SearchTarget, Sort extends SortName>(
+  target: T,
+  query: SearchQuery,
+  sort: Sort,
+): { notice?: string; plan: SearchPlan<T>; sort: Sort | 'added_newest' } {
+  const plan = planSearch(target, query, sort);
+  if (sort !== 'best_match' || longestUrlChars(plan) <= MAX_URL_CHARS) return { plan, sort };
+  return {
+    notice: 'The query is too long for sort best_match, so added_newest was applied.',
+    plan: planSearch(target, query, 'added_newest'),
+    sort: 'added_newest',
   };
 }
 
