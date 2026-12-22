@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "open-access-journals-mcp-server",
+  "version": "0.1.0",
+  "description": "Vet open-access journals, find venues by fees and policy, track withdrawals, search DOAJ articles via MCP. STDIO or Streamable HTTP.",
+  "author": {
+    "name": "cyanheads",
+    "email": "casey@caseyjhand.com",
+    "url": "https://github.com/cyanheads"
+  },
+  "homepage": "https://github.com/cyanheads/open-access-journals-mcp-server#readme",
+  "repository": "https://github.com/cyanheads/open-access-journals-mcp-server",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "ai-agents",
+    "ai-tools",
+    "open-access",
+    "journals",
+    "scholarly-publishing",
+    "article-processing-charges",
+    "research-integrity",
+    "bibliometrics",
+    "typescript",
+    "bun",
+    "stdio",
+    "streamable-http",
+    "cyanheads"
+  ],
+  "mcpServers": {
+    "open-access-journals-mcp-server": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@cyanheads/open-access-journals-mcp-server"
+      ],
+      "env": {
+        "MCP_TRANSPORT_TYPE": "stdio"
+      }
+    }
+  }
+}

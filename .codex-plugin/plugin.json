@@ -1,0 +1,44 @@
+{
+  "name": "open-access-journals-mcp-server",
+  "version": "0.1.0",
+  "description": "Vet open-access journals, find venues by fees and policy, track withdrawals, search DOAJ articles via MCP. STDIO or Streamable HTTP.",
+  "author": {
+    "name": "cyanheads",
+    "email": "casey@caseyjhand.com",
+    "url": "https://github.com/cyanheads"
+  },
+  "homepage": "https://github.com/cyanheads/open-access-journals-mcp-server#readme",
+  "repository": "https://github.com/cyanheads/open-access-journals-mcp-server",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "ai-agents",
+    "ai-tools",
+    "open-access",
+    "journals",
+    "scholarly-publishing",
+    "article-processing-charges",
+    "research-integrity",
+    "bibliometrics",
+    "typescript",
+    "bun",
+    "stdio",
+    "streamable-http",
+    "cyanheads"
+  ],
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "open-access-journals-mcp-server",
+    "shortDescription": "Vet open-access journals, find venues by fees and policy, track withdrawals, search DOAJ articles.",
+    "longDescription": "Check a list of ISSNs or titles against the Directory of Open Access Journals and see which journals are listed, withdrawn and why, never listed, or falsely claiming to be listed. Find journals that publish on a topic and fit limits on author fees, license, peer review, language, and speed, count and compare journals across those policies, follow additions and withdrawals, and search open-access articles by topic, author, ORCID iD, institution, or DOI. Keyless and read-only.",
+    "developerName": "cyanheads",
+    "category": "research",
+    "capabilities": [
+      "Read"
+    ],
+    "websiteURL": "https://github.com/cyanheads/open-access-journals-mcp-server",
+    "defaultPrompt": []
+  }
+}

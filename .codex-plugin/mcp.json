@@ -1,0 +1,12 @@
+{
+  "open-access-journals-mcp-server": {
+    "command": "npx",
+    "args": [
+      "-y",
+      "@cyanheads/open-access-journals-mcp-server"
+    ],
+    "env": {
+      "MCP_TRANSPORT_TYPE": "stdio"
+    }
+  }
+}
