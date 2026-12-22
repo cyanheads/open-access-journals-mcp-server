@@ -42,7 +42,7 @@ export function decodeEntities(html: string): string {
   return html.replace(/&(?:amp|gt|lt|quot);/g, (name) => ENTITIES[name] ?? name);
 }
 
-/** The text a reader sees. */
+/** The text a reader sees. A tag the text ends inside of is dropped too. */
 export function textOfHtml(html: string): string {
-  return decodeEntities(html.replaceAll('<br />\n', '\n').replace(/<[^>]*>/g, ''));
+  return decodeEntities(html.replaceAll('<br />\n', '\n').replace(/<[^>]*(?:>|$)/g, ''));
 }
