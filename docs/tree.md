@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 17:45:58
+Generated on: 2026-12-22 18:07:15
 
 ```text
 open-access-journals-mcp-server/
@@ -24,6 +24,7 @@ open-access-journals-mcp-server/
 │   ├── extensions.json
 │   └── settings.json
 ├── changelog/
+│   ├── 0.1.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -298,6 +299,7 @@ open-access-journals-mcp-server/
 ├── biome.json
 ├── bun.lock
 ├── bunfig.toml
+├── CHANGELOG.md
 ├── CLAUDE.md
 ├── devcheck.config.json
 ├── Dockerfile
