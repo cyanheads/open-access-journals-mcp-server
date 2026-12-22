@@ -1,0 +1,780 @@
+/**
+ * @fileoverview Gathering the evidence for a batch: which rows and records count
+ * for an entry, what the live index is asked, and what becomes of an entry when
+ * a source it needs can't be read.
+ * @module tests/services/journals/check.test
+ */
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createFileStore, type FileStore } from '@/services/files/file-store.js';
+import { createIndexService, type IndexService } from '@/services/index-api/index-service.js';
+import {
+  type CheckDetail,
+  type CheckEntry,
+  type CheckReport,
+  type CheckResult,
+  checkJournals,
+} from '@/services/journals/check.js';
+import { HISTORY_SOURCES, type HistorySource } from '@/services/journals/check-decision.js';
+import {
+  issnOf,
+  listedJournal,
+  type OwnRows,
+  readLookup,
+  refused,
+  type ServedSources,
+  serveSources,
+} from '../../fixtures/check/sources.js';
+import { startCall } from '../../helpers/call-context.js';
+import { useFakeClock } from '../../helpers/fake-clock.js';
+import { recordId } from '../../helpers/simulated-index.js';
+import { hang, useUpstream } from '../../helpers/upstream.js';
+import { htmlAnswer } from '../files/support.js';
+
+const FIRST = '0000-0019';
+const SECOND = '0000-0027';
+const THIRD = '0000-0035';
+const FOURTH = '0000-0043';
+/** On record nowhere. */
+const UNKNOWN = '0000-0051';
+
+const clock = useFakeClock();
+const upstream = useUpstream();
+
+let files: FileStore;
+let index: IndexService;
+beforeEach(() => {
+  files = createFileStore({ fetch: globalThis.fetch, now: clock.now });
+  index = createIndexService({ fetch: globalThis.fetch, now: clock.now });
+});
+afterEach(() => {
+  files.dispose();
+  index.dispose();
+});
+
+const serve = (rows?: OwnRows): ServedSources => serveSources(upstream, rows);
+
+const check = (
+  entries: readonly CheckEntry[],
+  detail: CheckDetail = 'summary',
+): Promise<CheckReport> =>
+  clock.settle(checkJournals(entries, detail, { files, index }, startCall()));
+
+async function checkOne(entry: CheckEntry, detail?: CheckDetail): Promise<CheckResult> {
+  const { results } = await check([entry], detail);
+  const [result] = results;
+  if (!result) throw new Error('The entry was deferred.');
+  return result;
+}
+
+describe('the titles an entry goes by', () => {
+  it.each<readonly [string, OwnRows]>([
+    [
+      'the journal file',
+      {
+        journalFile: [
+          { 'Journal ISSN (print version)': FIRST, 'Journal title': 'Placeholder Annals' },
+        ],
+      },
+    ],
+    [
+      'the journal file, as an alternative title',
+      {
+        journalFile: [
+          {
+            'Alternative title': 'Placeholder Annals',
+            'Journal EISSN (online version)': FIRST,
+            'Journal title': 'Annali di Prova',
+          },
+        ],
+      },
+    ],
+    ['the added log', { added: [['Placeholder Annals', FIRST, '3-May-2025']] }],
+    [
+      'the withdrawal log',
+      { withdrawn: [['Placeholder Annals', FIRST, '3-May-2025', 'Ceased publishing']] },
+    ],
+  ])('lead to a listed journal through %s', async (_source, rows) => {
+    serve({ ...rows, listed: [listedJournal('Placeholder Annals', { pissn: FIRST })] });
+    expect(await checkOne({ title: 'The PLACEHOLDER: Ánnals' })).toMatchObject({
+      journal: { title: 'Placeholder Annals' },
+      matched_by: 'title',
+      status: 'listed',
+      title_matches: true,
+    });
+  });
+
+  it.each<readonly [string, OwnRows]>([
+    ['the added log', { added: [['Placeholder Annals', SECOND, '3-May-2015']] }],
+    [
+      'the journal file, as an alternative title',
+      {
+        journalFile: [
+          {
+            'Added on Date': '2015-05-03T00:00:00Z',
+            'Alternative title': 'Placeholder Annals',
+            'Journal ISSN (print version)': SECOND,
+          },
+        ],
+      },
+    ],
+  ])('include one recorded for its ISSN in %s', async (_source, rows) => {
+    serve({
+      ...rows,
+      listed: [listedJournal('Placeholder Annals', { eissn: FIRST })],
+      withdrawn: [['Placeholder Annals', FIRST, '3-May-2024', 'Ceased publishing']],
+    });
+    expect(await checkOne({ issns: [SECOND] })).toMatchObject({
+      added_on: '2015-05-03',
+      candidates: [{ issns: [FIRST], listed_now: true, title: 'Placeholder Annals' }],
+      status: 'ambiguous',
+    });
+  });
+
+  it('match the titles in a record that another entry led to', async () => {
+    serve({ listed: [listedJournal('Placeholder Annals', { pissn: FIRST })] });
+    const { results } = await check([{ title: 'Placeholder Annals' }, { issns: [FIRST] }]);
+    expect(results).toMatchObject([
+      { matched_by: 'title', status: 'listed' },
+      { matched_by: 'issn', status: 'listed' },
+    ]);
+  });
+
+  it('show a listed journal beside the withdrawal of another ISSN', async () => {
+    serve({
+      journalFile: [
+        { 'Journal ISSN (print version)': FIRST, 'Journal title': 'Placeholder Annals' },
+      ],
+      listed: [
+        listedJournal(
+          'Placeholder Annals',
+          { eissn: SECOND, pissn: FIRST, publisher: { name: 'Placeholder Press' } },
+          '2019-02-03T04:05:06Z',
+        ),
+      ],
+      withdrawn: [['Placeholder annals', THIRD, '3-May-2025', 'Ceased publishing']],
+    });
+    expect(await checkOne({ issns: [THIRD] })).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-02-03',
+          issns: [FIRST, SECOND],
+          listed_now: true,
+          publisher: 'Placeholder Press',
+          title: 'Placeholder Annals',
+        },
+      ],
+      matched_by: 'issn',
+      status: 'withdrawn',
+    });
+  });
+
+  it('connect an addition under one ISSN with the withdrawal under the other', async () => {
+    serve({
+      added: [['Placeholder & Annals', FIRST, '3-May-2015']],
+      withdrawn: [['Placeholder and Annals', SECOND, '4-May-2025', 'Ceased publishing']],
+    });
+    expect(await checkOne({ issns: [FIRST] })).toMatchObject({
+      added_on: '2015-05-03',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2025-05-04', issns: [SECOND], reason: 'Ceased publishing' }],
+    });
+  });
+
+  it('lead to a successor through the ISSNs recorded under them', async () => {
+    serve({
+      added: [['Placeholder Annals', THIRD, '3-May-2015']],
+      listed: [listedJournal('New Placeholder Annals', { eissn: FIRST, replaces: [THIRD] })],
+    });
+    expect(await checkOne({ title: 'Placeholder Annals' })).toMatchObject({
+      added_on: '2015-05-03',
+      journal: { title: 'New Placeholder Annals' },
+      matched_by: 'predecessor_issn',
+      status: 'continued',
+    });
+  });
+
+  it('count a journal held as two records once', async () => {
+    const issns = { eissn: SECOND, pissn: FIRST };
+    serve({
+      listed: [
+        listedJournal('Placeholder Annals', issns),
+        { ...listedJournal('Placeholder Annals', issns), id: recordId('the same again') },
+      ],
+    });
+    expect((await checkOne({ issns: [FIRST, SECOND] })).status).toBe('listed');
+  });
+
+  it('count for nothing without a letter or digit', async () => {
+    serve();
+    const { results } = await check([{ title: '???' }, { issns: [UNKNOWN], title: '—' }]);
+    expect(results.map(({ status }) => status)).toEqual(['invalid_input', 'not_listed']);
+    expect(results[1]?.guidance).toContain(
+      'To rule out the other, call oajournals_check_journals with the title.',
+    );
+  });
+});
+
+describe('what the live index is asked', () => {
+  it('asks once for each ISSN, and for predecessors only of what no listed journal answers', async () => {
+    const { asked } = serve({
+      added: [['Placeholder Annals', THIRD, '3-May-2015']],
+      listed: [listedJournal('Placeholder Letters', { pissn: FIRST })],
+    });
+    const { results } = await check([
+      { issns: [FIRST] },
+      { issns: ['issn 00000019'], title: 'Placeholder Letters' },
+      { issns: [FIRST, SECOND] },
+      { issns: [UNKNOWN] },
+      { issns: [UNKNOWN] },
+      { title: 'Placeholder Annals' },
+    ]);
+    expect(asked('issns')).toEqual([[FIRST, SECOND, UNKNOWN, THIRD]]);
+    expect(asked('predecessors')).toEqual([[UNKNOWN, THIRD]]);
+    expect(results.map(({ input, input_index, status }) => [input_index, input, status])).toEqual([
+      [0, { issns: [FIRST] }, 'listed'],
+      [1, { issns: ['issn 00000019'], title: 'Placeholder Letters' }, 'listed'],
+      [2, { issns: [FIRST, SECOND] }, 'listed'],
+      [3, { issns: [UNKNOWN] }, 'not_listed'],
+      [4, { issns: [UNKNOWN] }, 'not_listed'],
+      [5, { title: 'Placeholder Annals' }, 'removed_no_reason'],
+    ]);
+  });
+
+  it('asks nothing when no entry leads to an ISSN', async () => {
+    const { asked } = serve();
+    const { results, sources } = await check([
+      { issns: ['0000-0018'] },
+      { title: 'Placeholder Annals' },
+    ]);
+    expect(results.map(({ status }) => status)).toEqual(['invalid_input', 'title_unmatched']);
+    expect([...asked('issns'), ...asked('predecessors')]).toEqual([]);
+    expect(sources.slice(0, 2)).toMatchObject([
+      { checked: true, name: 'live_index' },
+      { checked: true, name: 'predecessors' },
+    ]);
+    for (const source of sources.slice(0, 2)) expect(source).not.toHaveProperty('as_of');
+  });
+
+  it('leaves out an ISSN the log misspells, and shows it as the log has it', async () => {
+    const { asked } = serve({
+      withdrawn: [['Placeholder Annals', '0000-0018', '3-May-2025', 'Ceased publishing']],
+    });
+    expect(await checkOne({ title: 'Placeholder Annals' })).toMatchObject({
+      status: 'withdrawn',
+      withdrawals: [{ issns: ['0000-0018'] }],
+    });
+    expect(asked('issns')).toEqual([]);
+  });
+});
+
+describe('a journal added again after a withdrawal', () => {
+  const withdrawnOnce: OwnRows['withdrawn'] = [
+    ['Placeholder Annals', FIRST, '3-May-2025', 'Ceased publishing'],
+  ];
+
+  it('is seen through either ISSN of the entry', async () => {
+    serve({ added: [['Annali di Prova', SECOND, '4-May-2025']], withdrawn: withdrawnOnce });
+    const { results } = await check([{ issns: [FIRST] }, { issns: [FIRST, SECOND] }]);
+    expect(results).toMatchObject([
+      { status: 'withdrawn' },
+      { added_on: '2025-05-04', status: 'removed_no_reason', withdrawals: [{ issns: [FIRST] }] },
+    ]);
+  });
+
+  it.each([
+    ['the day before', '2-May-2025', 'withdrawn'],
+    ['the day after', '4-May-2025', 'removed_no_reason'],
+  ])(
+    'is ordered by the row above when the withdrawal has no readable date: added %s',
+    async (_when, date, status) => {
+      serve({
+        added: [['Placeholder Annals', SECOND, date]],
+        withdrawn: [
+          ...withdrawnOnce,
+          ['Placeholder Annals', SECOND, 'spring 2025', 'Ceased publishing'],
+          ['Placeholder Letters', THIRD, '1-January-2025', 'Ceased publishing'],
+        ],
+      });
+      const result = await checkOne({ issns: [SECOND] });
+      expect(result).toMatchObject({ status, withdrawals: [{ date_text: 'spring 2025' }] });
+      expect(result.withdrawals?.[0]).not.toHaveProperty('date');
+    },
+  );
+
+  it.each([
+    ['the day before the journal file', '20-November-2026', 'removed_no_reason'],
+    ['the day of the journal file', '21-November-2026', 'withdrawn'],
+    ['the day after the journal file', '22-November-2026', 'withdrawn'],
+  ])('is seen in the journal file: withdrawn %s', async (_when, date, status) => {
+    serve({
+      journalFile: [
+        { 'Journal ISSN (print version)': FIRST, 'Journal title': 'Placeholder Annals' },
+      ],
+      withdrawn: [['Placeholder Annals', FIRST, date, 'Ceased publishing']],
+    });
+    const { results } = await check([{ issns: [FIRST] }, { title: 'Placeholder Annals' }]);
+    expect(results.map((result) => result.status)).toEqual([status, status]);
+  });
+});
+
+describe('withdrawals', () => {
+  it('credit the sheet that holds each, with its reason as written', async () => {
+    serve();
+    const { results } = await check([
+      { issns: ['0719-2177'] },
+      { issns: ['2220-9085'] },
+      { issns: ['1603-5194'] },
+    ]);
+    const sheet = 'https://docs.google.com/spreadsheets/d/';
+    expect(results.map(({ withdrawals }) => withdrawals)).toEqual([
+      [
+        {
+          date: '2026-08-10',
+          issns: ['0719-2177'],
+          reason: 'Website URL no longer works;',
+          source_name: expect.stringContaining('DOAJ'),
+          source_url: expect.stringMatching(
+            `^${sheet}1Kv3MbgFSgtSDnEGkA2JacrSjunRu0umHeZCtcMeqO5E/.*gid=2104690845$`,
+          ),
+          title: 'Revista CIS',
+        },
+      ],
+      [
+        {
+          date: '2016-08-15',
+          issns: ['2220-9085'],
+          reason: 'journal not open access ',
+          source_name: expect.stringContaining('DOAJ'),
+          source_url: expect.stringMatching(
+            `^${sheet}183mRBRqs2jOyP0qZWXN8dUd02D4vL0Mov_kgYF8HORM/.*gid=1650882189$`,
+          ),
+          title: 'International Journal of New Computer Architectures and their Applications',
+        },
+      ],
+      [
+        {
+          date: '2016-05-09',
+          issns: ['1603-5194'],
+          reason: expect.stringContaining('failed to submit a valid reapplication'),
+          source_name: expect.stringContaining('DOAJ'),
+          source_url: expect.stringMatching(
+            `^${sheet}183mRBRqs2jOyP0qZWXN8dUd02D4vL0Mov_kgYF8HORM/.*gid=1678073646$`,
+          ),
+          title: '16:9 : a Danish Journal of Film Studies',
+        },
+      ],
+    ]);
+  });
+
+  it('come newest first, each once, whichever of the ISSNs they are under', async () => {
+    serve({
+      listed: [listedJournal('Placeholder Annals', { eissn: SECOND, pissn: FIRST })],
+      withdrawn: [
+        ['Placeholder Annals', SECOND, '3-May-2020', 'the second'],
+        ['Placeholder Annals', `${FIRST}, ${SECOND}`, '3-May-2024', 'the third'],
+        ['Placeholder Annals', THIRD, '3-May-2018', 'the first'],
+      ],
+    });
+    const { unmatched_issns, withdrawals } = await checkOne({ issns: [FIRST, THIRD] });
+    expect(withdrawals?.map(({ reason }) => reason)).toEqual([
+      'the third',
+      'the second',
+      'the first',
+    ]);
+    expect(unmatched_issns).toEqual([THIRD]);
+  });
+});
+
+describe('false claims', () => {
+  const CLAIM = 'Placeholder Annals';
+
+  it.each<readonly [string, OwnRows, CheckEntry, 'issn' | 'title' | undefined]>([
+    ['under an ISSN given', { claims: [[CLAIM, FIRST]] }, { issns: [FIRST] }, 'issn'],
+    [
+      'under the other ISSN of the listed journal',
+      {
+        claims: [[CLAIM, SECOND]],
+        listed: [listedJournal('Placeholder Letters', { eissn: SECOND, pissn: FIRST })],
+      },
+      { issns: [FIRST] },
+      'issn',
+    ],
+    [
+      'under the title given, when the list has no ISSN',
+      { claims: [[CLAIM, 'NO ISSN']] },
+      { issns: [FIRST], title: CLAIM },
+      'title',
+    ],
+    [
+      'under the title given, when the entry has no ISSN',
+      { claims: [[CLAIM, FIRST]] },
+      { title: CLAIM },
+      'title',
+    ],
+    [
+      'under a title the log records for the ISSN',
+      { added: [[CLAIM, FIRST, '3-May-2015']], claims: [[CLAIM, 'NO ISSN']] },
+      { issns: [FIRST] },
+      'title',
+    ],
+    [
+      'under the title given, when both have an ISSN',
+      { claims: [[CLAIM, SECOND]] },
+      { issns: [FIRST], title: CLAIM },
+      undefined,
+    ],
+    [
+      'under the ISSN of a successor',
+      {
+        claims: [[CLAIM, SECOND]],
+        listed: [listedJournal('Placeholder Letters', { eissn: SECOND, replaces: [FIRST] })],
+      },
+      { issns: [FIRST] },
+      undefined,
+    ],
+  ])('%s', async (_where, rows, entry, matchedBy) => {
+    serve(rows);
+    const { false_claim } = await checkOne(entry);
+    expect(false_claim?.matched_by).toBe(matchedBy);
+  });
+
+  it('credit the list and say how current it is', async () => {
+    serve({ claims: [[CLAIM, FIRST]] });
+    expect((await checkOne({ issns: [FIRST] })).false_claim).toEqual({
+      list_updated: '2026-12-18',
+      matched_by: 'issn',
+      source_name: expect.stringContaining('DOAJ'),
+      source_url: expect.stringContaining('1Y_Sza4rPDkf-NNX9kwiErGrKeNTM75md9B63A_gVpaQ'),
+      title: CLAIM,
+    });
+  });
+
+  it('have no title where the list leaves it blank', async () => {
+    serve();
+    const { false_claim } = await checkOne({ issns: ['3165-4827'] });
+    expect(false_claim?.matched_by).toBe('issn');
+    expect(false_claim).not.toHaveProperty('title');
+  });
+});
+
+describe('a title nothing has exactly', () => {
+  it('comes with the five closest that hold every word of it, and how many there are', async () => {
+    serve({
+      added: [
+        ['Placeholder Annals of Botany', FIRST, '3-May-2015'],
+        ['Annals of Placeholder Zoology and Comparative Anatomy', SECOND, '3-May-2015'],
+        ['Annals of Geology', FOURTH, '3-May-2015'],
+      ],
+      journalFile: [
+        {
+          'Added on Date': '2017-05-03T00:00:00Z',
+          'Alternative title': 'Placeholder Annals A',
+          'Journal ISSN (print version)': THIRD,
+          'Journal title': 'Prova',
+          Publisher: 'Placeholder Press',
+        },
+      ],
+      withdrawn: [
+        ['Placeholder Annals of Botany', FIRST, '3-May-2025', 'Ceased publishing'],
+        ['The Placeholder Annals B', FOURTH, '3-May-2025', 'Ceased publishing'],
+        ['Placeholder Annals C', FOURTH, '3-May-2025', 'Ceased publishing'],
+        ['Placeholder Annals D', FOURTH, '3-May-2025', 'Ceased publishing'],
+      ],
+    });
+    const {
+      candidates = [],
+      candidates_total,
+      status,
+    } = await checkOne({
+      title: 'annals, placeholder',
+    });
+    expect({ candidates_total, status }).toEqual({
+      candidates_total: 6,
+      status: 'title_unmatched',
+    });
+    expect(candidates.map(({ title }) => title).toSorted()).toEqual([
+      'Placeholder Annals C',
+      'Placeholder Annals D',
+      'Placeholder Annals of Botany',
+      'Prova',
+      'The Placeholder Annals B',
+    ]);
+    expect(candidates).toContainEqual({
+      added_on: '2015-05-03',
+      issns: [FIRST],
+      title: 'Placeholder Annals of Botany',
+      withdrawn_on: '2025-05-03',
+    });
+    expect(candidates).toContainEqual({
+      added_on: '2017-05-03',
+      alternative_title: 'Placeholder Annals A',
+      issns: [THIRD],
+      publisher: 'Placeholder Press',
+      title: 'Prova',
+    });
+  });
+
+  it('comes with a count of none when no title holds its words', async () => {
+    serve();
+    const result = await checkOne({ title: 'Placeholder Annals' });
+    expect(result).toMatchObject({ candidates_total: 0, status: 'title_unmatched' });
+    expect(result).not.toHaveProperty('candidates');
+  });
+});
+
+describe('a history source that cannot be read', () => {
+  const MAKE_UNREADABLE: Record<HistorySource, (served: ServedSources) => void> = {
+    added_log: ({ files }) => {
+      files['added-current'] = refused;
+    },
+    journal_snapshot: ({ files }) => {
+      files['csv-link'] = refused;
+    },
+    predecessors: ({ live }) => {
+      live.predecessors = refused;
+    },
+    withdrawal_log: ({ files }) => {
+      files['withdrawn-archived'] = htmlAnswer;
+    },
+  };
+  const rows: OwnRows = {
+    added: [
+      ['Placeholder Annals', FIRST, '3-May-2015'],
+      ['Placeholder Letters', SECOND, '3-May-2015'],
+    ],
+  };
+  const byIssn: CheckEntry[] = [
+    { issns: [UNKNOWN] },
+    { issns: [FIRST] },
+    { issns: [UNKNOWN], title: 'Placeholder Letters' },
+  ];
+  const byTitle: CheckEntry[] = [{ title: 'Placeholder Annals' }, { title: 'Placeholder Reviews' }];
+  const everySubset = Array.from({ length: 2 ** HISTORY_SOURCES.length - 1 }, (_, bits) =>
+    HISTORY_SOURCES.filter((_source, i) => (bits + 1) & (1 << i)),
+  );
+
+  it('leaves nothing undetermined while all of them are read', async () => {
+    serve(rows);
+    const { deferred, results, unread } = await check([...byIssn, ...byTitle]);
+    expect({ deferred, unread }).toEqual({ deferred: [], unread: [] });
+    expect(results.map(({ status }) => status)).toEqual([
+      'not_listed',
+      'removed_no_reason',
+      'ambiguous',
+      'removed_no_reason',
+      'title_unmatched',
+    ]);
+  });
+
+  it.each(everySubset.map((unread) => [unread.join(', '), unread] as const))(
+    'leaves an entry that needed it undetermined: %s',
+    async (_names, unread) => {
+      const served = serve(rows);
+      for (const source of unread) MAKE_UNREADABLE[source](served);
+      const report = await check([...byIssn, ...byTitle]);
+
+      expect(report.unread.toSorted()).toEqual(unread.toSorted());
+      expect(
+        report.sources
+          .filter(({ checked }) => !checked)
+          .map(({ name }) => name)
+          .toSorted(),
+      ).toEqual(unread.toSorted());
+
+      const issnResults = report.results.slice(0, byIssn.length);
+      for (const { status, unchecked } of issnResults) {
+        expect(status).toBe('undetermined');
+        expect(unchecked?.toSorted()).toEqual(unread.toSorted());
+      }
+
+      if (unread.includes('journal_snapshot')) {
+        expect(report.deferred).toEqual(
+          byTitle.map((input, i) => ({
+            input,
+            input_index: byIssn.length + i,
+            reason: 'title_index_unavailable',
+          })),
+        );
+        return;
+      }
+      expect(report.deferred).toEqual([]);
+      const titleResults = report.results.slice(byIssn.length);
+      // Nothing records an ISSN under the last title, so there was no predecessor to ask about.
+      const needsNoSuccessor = unread.every((source) => source === 'predecessors');
+      expect(titleResults.map(({ status }) => status)).toEqual([
+        'undetermined',
+        needsNoSuccessor ? 'title_unmatched' : 'undetermined',
+      ]);
+    },
+  );
+
+  it('is taken for unread when it knows none of the predecessors always asked for', async () => {
+    const { live } = serve();
+    live.predecessors = () => Response.json({ results: [], total: 0 });
+    const { results, unread } = await check([{ issns: [UNKNOWN] }]);
+    expect(unread).toEqual(['predecessors']);
+    expect(results).toMatchObject([{ status: 'undetermined', unchecked: ['predecessors'] }]);
+  });
+
+  it('is named beside an answer it could have added to', async () => {
+    const served = serve({
+      listed: [listedJournal('New Placeholder Proceedings', { eissn: FOURTH, replaces: [SECOND] })],
+      withdrawn: [['Placeholder Annals', FIRST, '3-May-2025', 'Ceased publishing']],
+    });
+    MAKE_UNREADABLE.added_log(served);
+    const { results } = await check([
+      { issns: [FIRST] },
+      { title: 'Placeholder Annals' },
+      { issns: [SECOND] },
+    ]);
+    expect(results).toMatchObject([
+      { status: 'withdrawn', unchecked: ['added_log'] },
+      { status: 'withdrawn', unchecked: ['added_log'] },
+      { status: 'continued', unchecked: ['added_log'] },
+    ]);
+  });
+
+  it('is named beside a listed journal whose past withdrawals it would hold', async () => {
+    const served = serve({ listed: [listedJournal('Placeholder Annals', { pissn: FIRST })] });
+    MAKE_UNREADABLE.withdrawal_log(served);
+    expect(await checkOne({ issns: [FIRST] })).toMatchObject({
+      status: 'listed',
+      unchecked: ['withdrawal_log'],
+    });
+  });
+});
+
+describe('a live lookup answered in part', () => {
+  /** Four ISSNs each, so that they need two requests. None is on record. */
+  const strangers: CheckEntry[] = Array.from({ length: 70 }, (_, entry) => ({
+    issns: [0, 1, 2, 3].map((i) => issnOf(1_000 + entry * 4 + i)),
+  }));
+  const inFirstRequest = issnOf(1_000);
+  const inLastRequest = issnOf(1_000 + 70 * 4 - 1);
+
+  it('defers the entries it leaves open, those it reaches through a title included', async () => {
+    const {
+      asked,
+      index: simulated,
+      live,
+    } = serve({
+      added: [['Placeholder Annals', SECOND, '3-May-2015']],
+      listed: [listedJournal('Placeholder Letters', { pissn: FIRST })],
+    });
+    live.issns = (request) =>
+      readLookup(request).issns.includes(SECOND) ? refused(request) : simulated.respond(request);
+    const entries = [
+      { issns: [FIRST] },
+      ...strangers,
+      { issns: [FIRST], title: 'Placeholder Annals' },
+      { title: 'Placeholder Annals' },
+    ];
+    const { deferred, results, sources } = await check(entries);
+
+    const [answered = [], refusedOnes = [], ...more] = asked('issns');
+    expect(more).toEqual([]);
+    expect(answered).toContain(FIRST);
+    expect(refusedOnes).toContain(SECOND);
+    const isOpen = ({ issns = [], title }: CheckEntry) =>
+      title !== undefined || issns.some((issn) => refusedOnes.includes(issn));
+    const open = entries.flatMap((input, input_index) =>
+      isOpen(input) ? { input, input_index, reason: 'deadline' } : [],
+    );
+    expect(open.length).toBeGreaterThan(2);
+    expect(open.length).toBeLessThan(entries.length / 2);
+    expect(deferred).toEqual(open);
+    expect(results).toHaveLength(entries.length - open.length);
+    expect(results[0]?.status).toBe('listed');
+    expect(new Set(results.slice(1).map(({ status }) => status))).toEqual(new Set(['not_listed']));
+    expect(sources[0]).toMatchObject({ checked: false, name: 'live_index' });
+  });
+
+  it('keeps to the time a call has when part of it is never answered', async () => {
+    const { index: simulated, live } = serve({
+      listed: [listedJournal('Placeholder Letters', { pissn: FIRST })],
+    });
+    live.issns = (request) =>
+      readLookup(request).issns.includes(inLastRequest)
+        ? hang(request)
+        : simulated.respond(request);
+    const { deferred, results } = await check([{ issns: [FIRST] }, ...strangers]);
+    expect(clock.elapsedMs()).toBeLessThanOrEqual(45_000);
+    expect(results[0]?.status).toBe('listed');
+    expect(deferred.at(-1)).toMatchObject({ input_index: strangers.length, reason: 'deadline' });
+    // No time was left to ask for successors.
+    expect(results[1]).toMatchObject({ status: 'undetermined', unchecked: ['predecessors'] });
+  });
+
+  it('leaves alone the entries whose predecessors were asked for and answered', async () => {
+    const { index: simulated, live } = serve();
+    live.predecessors = (request) =>
+      readLookup(request).issns.includes(inLastRequest)
+        ? refused(request)
+        : simulated.respond(request);
+    const { deferred, results } = await check(strangers);
+    expect(deferred).toEqual([]);
+    expect(results[0]).toMatchObject({ input: { issns: strangers[0]?.issns } });
+    expect(strangers[0]?.issns).toContain(inFirstRequest);
+    expect(results[0]?.status).toBe('not_listed');
+    expect(results.at(-1)?.status).toBe('undetermined');
+  });
+});
+
+describe('article counts, with the full detail', () => {
+  const journal = listedJournal('Placeholder Annals', { eissn: SECOND, pissn: FIRST });
+  const inFile = (id: string) => ({
+    'Journal ISSN (print version)': FIRST,
+    'Journal title': 'Placeholder Annals',
+    'Most Recent Article Added': '2026-10-11T12:13:14Z',
+    'Number of Article Records': '321',
+    'URL in DOAJ': `https://doaj.org/toc/${id}`,
+  });
+
+  it('come from the row of the journal file for the same record', async () => {
+    serve({ journalFile: [inFile(journal.id)], listed: [journal] });
+    const { journal: shown } = await checkOne({ issns: [SECOND] }, 'full');
+    expect(shown?.policy?.article_records).toEqual({
+      count: 321,
+      latest_added: '2026-10-11',
+      snapshot_date: '2026-11-21',
+    });
+  });
+
+  it('are left out when the file has the ISSN for another record only', async () => {
+    serve({ journalFile: [inFile(recordId('another'))], listed: [journal] });
+    const { journal: shown } = await checkOne({ issns: [SECOND] }, 'full');
+    expect(shown?.policy).toBeDefined();
+    expect(shown?.policy).not.toHaveProperty('article_records');
+  });
+
+  it('are not asked for in a summary', async () => {
+    serve({ journalFile: [inFile(journal.id)], listed: [journal] });
+    expect((await checkOne({ issns: [SECOND] })).journal).not.toHaveProperty('policy');
+  });
+
+  it('name the journal file as unchecked when it could not be read', async () => {
+    const { files: served } = serve({ listed: [journal] });
+    served['csv-link'] = refused;
+    const result = await checkOne({ issns: [FIRST] }, 'full');
+    expect(result.status).toBe('listed');
+    expect(result.journal?.policy).not.toHaveProperty('article_records');
+    expect(result.unchecked).toEqual(['journal_snapshot']);
+  });
+});
+
+describe('the sources of a report', () => {
+  it('say how current each one is', async () => {
+    serve();
+    const { sources } = await check([{ issns: [UNKNOWN] }]);
+    expect(sources.map(({ as_of, checked, name }) => [name, checked, as_of])).toEqual([
+      ['live_index', true, '2026-12-22'],
+      ['predecessors', true, '2026-12-22'],
+      ['withdrawal_log', true, '2026-12-21'],
+      ['added_log', true, '2026-12-21'],
+      ['false_claims_list', true, '2026-12-18'],
+      ['journal_snapshot', true, '2026-11-21'],
+    ]);
+  });
+});

@@ -1,0 +1,2 @@
+# These samples keep the source files' own line endings, which the parsers have to handle.
+*.csv -text

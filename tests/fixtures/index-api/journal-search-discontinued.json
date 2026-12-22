@@ -1,0 +1,64 @@
+{
+  "total": 31,
+  "page": 1,
+  "pageSize": 50,
+  "timestamp": "2026-12-22T12:42:10.120418Z",
+  "query": "bibjson.discontinued_date:[1900-01-01 TO 2026-12-22]",
+  "results": [
+    {
+      "last_updated": "2026-09-17T10:40:47Z",
+      "bibjson": {
+        "discontinued_date": "2015-12-31",
+        "editorial": {
+          "review_process": ["Double anonymous peer review"],
+          "review_url": "http://periodicos.claec.org/index.php/cc/about/editorialPolicies#peerReviewProcess",
+          "board_url": "http://periodicos.claec.org/index.php/cc/about/editorialTeam"
+        },
+        "pid_scheme": { "has_pid_scheme": false },
+        "copyright": {
+          "author_retains": true,
+          "url": "http://periodicos.claec.org/index.php/cc/about/submissions#copyrightNotice"
+        },
+        "keywords": ["political culture", "art", "languages"],
+        "plagiarism": { "detection": false },
+        "subject": [
+          { "code": "NX1-820", "scheme": "LCC", "term": "Arts in general" },
+          { "code": "PN1-6790", "scheme": "LCC", "term": "Literature (General)" }
+        ],
+        "eissn": "2447-018X",
+        "language": ["PT"],
+        "title": "Conexões Culturais",
+        "preservation": { "has_preservation": false },
+        "license": [
+          {
+            "NC": true,
+            "ND": false,
+            "BY": true,
+            "type": "CC BY-NC",
+            "SA": false,
+            "url": "https://creativecommons.org/licenses/by-nc/4.0/"
+          }
+        ],
+        "ref": { "journal": "https://periodicos.claec.org/index.php/relacult/index" },
+        "oa_start": 2015,
+        "alternative_title": "Revista de Linguagens, Artes e Estudos em Cultura",
+        "apc": {
+          "has_apc": false,
+          "url": "http://periodicos.claec.org/index.php/cc/about/submissions"
+        },
+        "other_charges": { "has_other_charges": false },
+        "publication_time_weeks": 8,
+        "deposit_policy": { "service": ["Diadorim"], "has_policy": true },
+        "publisher": { "country": "BR", "name": "Centro Latinoamericano de Estudos em Cultura" },
+        "is_replaced_by": ["2525-7870"],
+        "boai": true,
+        "waiver": { "has_waiver": false }
+      },
+      "admin": { "ticked": true, "last_full_review": "2024-02-29" },
+      "id": "0209da9a4a08451a8b015bf27518cadc",
+      "created_date": "2016-02-03T15:48:57Z"
+    }
+  ],
+  "last": "https://doaj.org/api/v4/search/journals/bibjson.discontinued_date:%5B1900-01-01%20TO%202026-12-22%5D?page=1&pageSize=50&sort=id.exact:asc",
+  "sort": "id.exact:asc"
+}

@@ -1,0 +1,511 @@
+/**
+ * @fileoverview The rows callers see, from full and sparse index records. Rows
+ * are compared strictly: a key set to `undefined` is not an absent key.
+ * @module tests/services/index-api/mappers.test
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  type ArticleRowOptions,
+  type AuthorCriteria,
+  type CodeNames,
+  recordDois,
+  toArticleRow,
+  toJournalPolicy,
+  toJournalRow,
+} from '@/services/index-api/mappers.js';
+import { ArticleRecordSchema, JournalRecordSchema } from '@/services/index-api/records.js';
+import { countryName, languageName } from '@/services/journals/vocabulary.js';
+import { fixtureRecord, type RawRecord } from '../../helpers/fixtures.js';
+import { sparseRecord } from '../../helpers/simulated-index.js';
+
+const PLOS_ONE = 'index-api/journal-search-one-issn.json';
+const DISCONTINUED = 'index-api/journal-search-discontinued.json';
+const SUCCESSORS = 'index-api/journal-search-replaces.json';
+const ORCID_PAIR = 'index-api/article-search-orcid-two-forms.json';
+const TOPIC = 'index-api/article-search-topic-page.json';
+
+const names: CodeNames = { countryName, languageName };
+
+const journalRow = (record: RawRecord) => toJournalRow(JournalRecordSchema.parse(record), names);
+const journalPolicy = (record: RawRecord) =>
+  toJournalPolicy(JournalRecordSchema.parse(record), names);
+const articleRow = (record: RawRecord, options?: ArticleRowOptions) =>
+  toArticleRow(ArticleRecordSchema.parse(record), options);
+
+describe('a journal row', () => {
+  it('names every field of a full record', () => {
+    expect(journalRow(fixtureRecord(PLOS_ONE))).toStrictEqual({
+      added_on: '2007-03-30',
+      alternative_title: 'PLOS ONE',
+      author_keeps_copyright: true,
+      country: 'United States',
+      fees: {
+        apc: true,
+        apc_prices: [{ amount: 2477, currency: 'USD' }],
+        other_charges: false,
+        waiver: true,
+      },
+      homepage: 'https://journals.plos.org/plosone/',
+      issns: { electronic: '1932-6203' },
+      languages: ['English'],
+      licenses: ['CC BY'],
+      preserved: true,
+      publisher: 'Public Library of Science (PLoS)',
+      record_url: 'https://doaj.org/toc/2fdf1470373343b7bd4f825179c685f5',
+      review_process: ['Single anonymous peer review'],
+      subjects: ['Medicine', 'Science'],
+      title: 'PLoS ONE',
+      weeks_to_publication: 29,
+    });
+  });
+
+  it('marks a discontinued journal, its successor, and its last review', () => {
+    expect(journalRow(fixtureRecord(DISCONTINUED))).toMatchObject({
+      added_on: '2016-02-03',
+      discontinued_on: '2015-12-31',
+      last_full_review: '2024-02-29',
+      preserved: false,
+      replaced_by: ['2525-7870'],
+    });
+  });
+
+  it('quotes the highest charge in each currency, in the order of the record', () => {
+    expect(journalRow(fixtureRecord(SUCCESSORS, 1)).fees.apc_prices).toEqual([
+      { amount: 750, currency: 'EUR' },
+      { amount: 3000, currency: 'PLN' },
+    ]);
+  });
+
+  it('leaves out what a sparse record does not say, never as false or 0', () => {
+    const record = sparseRecord('sparse', { title: 'Sparse Journal' }, '2021-05-06T23:59:59Z');
+    expect(journalRow(record)).toStrictEqual({
+      added_on: '2021-05-06',
+      fees: { apc_prices: [] },
+      issns: {},
+      languages: [],
+      licenses: [],
+      record_url: `https://doaj.org/toc/${record.id}`,
+      review_process: [],
+      subjects: [],
+      title: 'Sparse Journal',
+    });
+  });
+
+  it('keeps a false and a 0 that the record does say', () => {
+    expect(
+      journalRow(
+        sparseRecord('said', {
+          apc: { has_apc: false },
+          copyright: { author_retains: false },
+          other_charges: { has_other_charges: false },
+          preservation: { has_preservation: false },
+          publication_time_weeks: 0,
+          waiver: { has_waiver: false },
+        }),
+      ),
+    ).toMatchObject({
+      author_keeps_copyright: false,
+      fees: { apc: false, other_charges: false, waiver: false },
+      preserved: false,
+      weeks_to_publication: 0,
+    });
+  });
+
+  it.each([
+    ['is false', { has_apc: false }],
+    ['is not recorded', {}],
+  ])('quotes no price when has_apc %s, even beside prices', (_, apc) => {
+    const max = [{ currency: 'USD', price: 100 }];
+    expect(journalRow(sparseRecord('no-apc', { apc: { ...apc, max } })).fees.apc_prices).toEqual(
+      [],
+    );
+  });
+
+  it('gives the highest price in each currency', () => {
+    const max = [
+      { currency: 'USD', price: 100 },
+      { currency: 'EUR', price: 90 },
+      { currency: 'USD', price: 250 },
+      { currency: 'USD', price: 40 },
+    ];
+    expect(
+      journalRow(sparseRecord('several', { apc: { has_apc: true, max } })).fees.apc_prices,
+    ).toEqual([
+      { amount: 250, currency: 'USD' },
+      { amount: 90, currency: 'EUR' },
+    ]);
+  });
+
+  it('leaves out a price without a currency or an amount, and keeps a price of 0', () => {
+    const max = [
+      { price: 100 },
+      { currency: 'USD' },
+      { currency: ' ', price: 5 },
+      { currency: 'EUR', price: 0 },
+    ];
+    expect(
+      journalRow(sparseRecord('half', { apc: { has_apc: true, max } })).fees.apc_prices,
+    ).toEqual([{ amount: 0, currency: 'EUR' }]);
+  });
+});
+
+describe('the policy block', () => {
+  it('names every policy and link of a full record', () => {
+    expect(journalPolicy(fixtureRecord(PLOS_ONE))).toStrictEqual({
+      deposit_policy_directories: ['Open Policy Finder'],
+      keywords: [
+        'science',
+        'medicine',
+        'engineering',
+        'social sciences',
+        'multidisciplinary sciences',
+        'humanities',
+      ],
+      open_access_since: 2006,
+      persistent_identifiers: ['DOI'],
+      plagiarism_screening: true,
+      preservation_services: ['CLOCKSS', 'PMC'],
+      urls: {
+        aims_scope: 'https://journals.plos.org/plosone/s/journal-information',
+        apc: 'https://plos.org/publish/fees/',
+        author_instructions: 'https://journals.plos.org/plosone/s/submission-guidelines',
+        copyright: 'https://journals.plos.org/plosone/s/licenses-and-copyright',
+        deposit_policy: 'https://openpolicyfinder.jisc.ac.uk/id/publication/17599',
+        editorial_board: 'https://journals.plos.org/plosone/static/editorial-board',
+        license_terms: 'https://journals.plos.org/plosone/s/licenses-and-copyright',
+        open_access_statement:
+          'https://journals.plos.org/plosone/s/journal-information#loc-open-access',
+        plagiarism:
+          'https://journals.plos.org/plosone/s/ethical-publishing-practice#loc-plagiarism',
+        preservation: 'https://portal.issn.org/resource/ISSN/1932-6203',
+        review_process: 'https://journals.plos.org/plosone/s/editorial-and-peer-review-process',
+        waiver: 'https://www.plos.org/fee-assistance',
+      },
+    });
+  });
+
+  it('names an institution, its country, and the journals this one replaces', () => {
+    expect(journalPolicy(fixtureRecord(SUCCESSORS))).toMatchObject({
+      institution: { country: 'Italy', name: 'University of Milano, Italy' },
+      plagiarism_screening: false,
+      replaces: ['2039-926X'],
+    });
+  });
+
+  it('names labels, national libraries, and other-charges links', () => {
+    expect(
+      journalPolicy(
+        sparseRecord('labels', {
+          labels: ['s2o', 'mirror'],
+          other_charges: { has_other_charges: true, url: 'https://example.org/charges' },
+          preservation: { national_library: ['Library of Examples'] },
+        }),
+      ),
+    ).toStrictEqual({
+      keywords: [],
+      labels: ['s2o', 'mirror'],
+      national_libraries: ['Library of Examples'],
+      urls: { other_charges: 'https://example.org/charges' },
+    });
+  });
+
+  it('keeps an institution without a country, and drops one without a name', () => {
+    expect(
+      journalPolicy(sparseRecord('a', { institution: { name: 'Uppsala University' } })),
+    ).toStrictEqual({ institution: { name: 'Uppsala University' }, keywords: [], urls: {} });
+    expect(journalPolicy(sparseRecord('b', { institution: { country: 'SE' } }))).toStrictEqual({
+      keywords: [],
+      urls: {},
+    });
+  });
+});
+
+describe('an article row', () => {
+  it('names every field of a full record', () => {
+    expect(
+      articleRow(fixtureRecord(ORCID_PAIR), { include: ['abstract', 'authors', 'keywords'] }),
+    ).toStrictEqual({
+      abstract: 'Background: An invented abstract about teaching.\n\nResults: Invented as well.',
+      author_count: 2,
+      author_details: [
+        { name: 'Marisol Quennell', orcid: '0000-0002-1825-0097' },
+        {
+          affiliations: ['Department of Imaginary Studies, University of Example, Brazil'],
+          name: 'Tobias Ferrand-Oyelaran',
+          orcid: '0000-0000-0000-0001',
+        },
+      ],
+      authors: ['Marisol Quennell', 'Tobias Ferrand-Oyelaran'],
+      doi: '10.5555/example.94491',
+      full_text: [
+        {
+          content_type:
+            "{'x': 'http://www.crossref.org/schema/5.3.1', 'j': 'http://www.ncbi.nlm.nih.gov/JATS1'}",
+          url: 'https://example.org/2026/1/e94491',
+        },
+      ],
+      journal: {
+        issns: ['2369-3762'],
+        pages: 'e94491',
+        publisher: 'JMIR Publications',
+        title: 'JMIR Medical Education',
+        volume: '12',
+      },
+      month: 11,
+      record_url: 'https://doaj.org/article/a0000000000000000000000000000001',
+      title: 'An Invented Study of Medical Teaching',
+      year: 2026,
+    });
+  });
+
+  it('reads blank fields as absent', () => {
+    expect(articleRow(fixtureRecord(TOPIC), { include: ['keywords'] })).toStrictEqual({
+      author_count: 2,
+      authors: ['Ilse Drummark', 'Pavel Montcrieff'],
+      doi: '10.5555/j.example.2026.103506',
+      full_text: [{ url: 'http://example.org/pii/EXAMPLE1' }],
+      journal: {
+        issns: ['2666-1543'],
+        pages: '103506',
+        publisher: 'Elsevier',
+        title: 'Journal of Agriculture and Food Research',
+        volume: '33',
+      },
+      keywords: ['Hyperspectral imaging', 'Plant diseases'],
+      month: 2,
+      record_url: 'https://doaj.org/article/a0000000000000000000000000000003',
+      title: 'An invented review of crop disease detection',
+      year: 2027,
+    });
+  });
+
+  it('leaves out what a sparse record does not say', () => {
+    const { created_date, id } = sparseRecord('sparse');
+    expect(
+      articleRow(
+        { bibjson: {}, created_date, id },
+        { include: ['abstract', 'authors', 'keywords'] },
+      ),
+    ).toStrictEqual({
+      author_count: 0,
+      author_details: [],
+      authors: [],
+      full_text: [],
+      journal: { issns: [] },
+      record_url: `https://doaj.org/article/${id}`,
+    });
+  });
+
+  it('adds the abstract, authors, and keywords only when asked', () => {
+    const row = articleRow(fixtureRecord(TOPIC));
+    expect(row).not.toHaveProperty('abstract');
+    expect(row).not.toHaveProperty('author_details');
+    expect(row).not.toHaveProperty('keywords');
+    expect(row).not.toHaveProperty('matched_authors');
+  });
+
+  it('lists the first ten names and counts everyone', () => {
+    const author = Array.from({ length: 12 }, (_, index) => ({ name: `Author ${index + 1}` }));
+    const row = articleRow(sparseRecord('many', { author }), { include: ['authors'] });
+    expect(row.author_count).toBe(12);
+    expect(row.authors).toEqual(author.slice(0, 10).map(({ name }) => name));
+    expect(row.author_details).toHaveLength(12);
+  });
+
+  it('fills the ten names past authors who have none, and still counts those', () => {
+    const author = [
+      { affiliations: ['Institute of Placeholder Research'] },
+      ...Array.from({ length: 10 }, (_, index) => ({ name: `Author ${index + 1}` })),
+    ];
+    const row = articleRow(sparseRecord('nameless', { author }));
+    expect(row.author_count).toBe(11);
+    expect(row.authors).toEqual(Array.from({ length: 10 }, (_, index) => `Author ${index + 1}`));
+  });
+
+  it('keeps an ORCID iD it can not read as it was deposited', () => {
+    const author = [{ name: 'Ngozi Halvorsen', orcid_id: 'https://orcid.org/0000-0002-1825-0098' }];
+    expect(
+      articleRow(sparseRecord('bad-orcid', { author }), { include: ['authors'] }).author_details,
+    ).toEqual([{ name: 'Ngozi Halvorsen', orcid: 'https://orcid.org/0000-0002-1825-0098' }]);
+  });
+
+  it('links only the full text, and only where there is a URL', () => {
+    const link = [
+      { type: 'homepage', url: 'https://example.org/home' },
+      { type: 'fulltext' },
+      { content_type: '', type: 'fulltext', url: 'https://example.org/a.pdf' },
+      { content_type: 'text/html', type: 'fulltext', url: 'https://example.org/a' },
+    ];
+    expect(articleRow(sparseRecord('links', { link })).full_text).toStrictEqual([
+      { url: 'https://example.org/a.pdf' },
+      { content_type: 'text/html', url: 'https://example.org/a' },
+    ]);
+  });
+
+  it.each([
+    ['06', 6],
+    ['6', 6],
+    ['12', 12],
+    [' 1 ', 1],
+    ['June', 6],
+    ['june', 6],
+    ['Sept.', 9],
+    ['SEP', 9],
+    ['Dec', 12],
+    ['May', 5],
+  ])('reads the month %j as %i', (month, number) => {
+    expect(articleRow(sparseRecord('month', { month })).month).toBe(number);
+  });
+
+  it.each(['Fall', 'Summer', '0', '00', '13', 'Ju', 'M', 'Jan-Feb', '1.5', ''])(
+    'has no month for %j',
+    (month) => {
+      expect(articleRow(sparseRecord('month', { month }))).not.toHaveProperty('month');
+    },
+  );
+
+  it.each([
+    ['2021', 2021],
+    [' 1999 ', 1999],
+  ])('reads the year %j as %i', (year, number) => {
+    expect(articleRow(sparseRecord('year', { year })).year).toBe(number);
+  });
+
+  it.each(['21', '2021/22', 'n.d.', ''])('has no year for %j', (year) => {
+    expect(articleRow(sparseRecord('year', { year }))).not.toHaveProperty('year');
+  });
+
+  it.each([
+    ['both ends', { end_page: '752', start_page: '733' }, '733-752'],
+    ['one page twice', { end_page: 'e9', start_page: 'e9' }, 'e9'],
+    ['only a start', { start_page: '733' }, '733'],
+    ['only an end', { end_page: '752' }, '752'],
+  ])('writes the pages of a record with %s', (_, pages, text) => {
+    expect(articleRow(sparseRecord('pages', pages)).journal.pages).toBe(text);
+  });
+});
+
+describe('the DOIs of a record', () => {
+  const doisOf = (...identifier: { id?: string; type?: string }[]) =>
+    recordDois(ArticleRecordSchema.parse(sparseRecord('dois', { identifier })));
+
+  it('lowercases them and drops a resolver prefix', () => {
+    expect(
+      doisOf(
+        { id: '10.1094/PHYTOFR-03-26-0034-A', type: 'doi' },
+        { id: 'https://doi.org/10.5555/B', type: 'doi' },
+      ),
+    ).toEqual(['10.1094/phytofr-03-26-0034-a', '10.5555/b']);
+  });
+
+  it('leaves out other identifiers and text that is not a DOI', () => {
+    expect(
+      doisOf(
+        { id: '1932-6203', type: 'eissn' },
+        { id: 'pending', type: 'doi' },
+        { type: 'doi' },
+        { id: '10.5555/untyped' },
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe('the authors who match a search', () => {
+  const author = [
+    {
+      affiliations: ['Department of Botany, University of São Example, Brazil'],
+      name: 'Quennell, Marisol A.',
+      orcid_id: 'https://orcid.org/0000-0002-1825-0097',
+    },
+    {
+      affiliations: ['Institute of Placeholder Research, Peru', 'Example Hospital, Chile'],
+      name: 'Tobias Ferrand-Oyelaran',
+    },
+    { orcid_id: 'http://orcid.org/0000-0000-0000-0001' },
+    { affiliations: ['Unit of Soils, Crops and Water'], name: 'Ilse Varga' },
+    { affiliations: ['Centre for Tides & Coasts'], name: 'Omar Lindqvist' },
+    { affiliations: ['Observatory of Example Island'] },
+  ];
+  const matched = (matching: AuthorCriteria) =>
+    articleRow(sparseRecord('matching', { author }), { matching }).matched_authors;
+
+  it.each<[string, AuthorCriteria, string[]]>([
+    ['a name in any word order', { name: 'marisol quennell' }, ['Quennell, Marisol A.']],
+    ['one word of a name', { name: 'Ferrand' }, ['Tobias Ferrand-Oyelaran']],
+    [
+      'a phrase in an affiliation, in any case',
+      { affiliations: ['university of são example'] },
+      ['Quennell, Marisol A.'],
+    ],
+    [
+      'an affiliation without its accents',
+      { affiliations: ['Sao Example'] },
+      ['Quennell, Marisol A.'],
+    ],
+    [
+      'any one of several affiliations',
+      { affiliations: ['Peru', 'Brazil'] },
+      ['Quennell, Marisol A.', 'Tobias Ferrand-Oyelaran'],
+    ],
+    ['a later affiliation of one author', { affiliations: ['Chile'] }, ['Tobias Ferrand-Oyelaran']],
+    [
+      'an ampersand where the record has a comma',
+      { affiliations: ['Soils & Crops'] },
+      ['Ilse Varga'],
+    ],
+    [
+      'nothing where the record has an ampersand',
+      { affiliations: ['Tides Coasts'] },
+      ['Omar Lindqvist'],
+    ],
+    ['an https iD', { orcid: '0000-0002-1825-0097' }, ['Quennell, Marisol A.']],
+    [
+      'a name and an affiliation of one person',
+      { affiliations: ['Brazil'], name: 'Quennell' },
+      ['Quennell, Marisol A.'],
+    ],
+  ])('finds %s', (_, matching, expected) => {
+    expect(matched(matching)).toEqual(expected);
+  });
+
+  it.each<[string, AuthorCriteria]>([
+    [
+      'the name and the affiliation belong to different people',
+      { affiliations: ['Peru'], name: 'Quennell' },
+    ],
+    [
+      'the name and the iD belong to different people',
+      { name: 'Ferrand', orcid: '0000-0002-1825-0097' },
+    ],
+    ['the words of the name belong to different people', { name: 'Marisol Ferrand' }],
+    ['only part of a word matches', { name: 'Quenn' }],
+    ['the affiliation has the words in another order', { affiliations: ['Example University'] }],
+    ['only part of an affiliation word matches', { affiliations: ['Per'] }],
+    [
+      'the phrase has "and" where the record has an ampersand',
+      { affiliations: ['Tides and Coasts'] },
+    ],
+    ['a phrase spans two affiliations', { affiliations: ['Peru Example Hospital'] }],
+  ])('is empty when %s', (_, matching) => {
+    expect(matched(matching)).toEqual([]);
+  });
+
+  it('shows an author without a name by the iD alone', () => {
+    expect(matched({ orcid: '0000-0000-0000-0001' })).toEqual(['0000-0000-0000-0001']);
+  });
+
+  it('says that an author matched when the record has neither a name nor an iD', () => {
+    expect(matched({ affiliations: ['Example Island'] })).toEqual(['(no name recorded)']);
+  });
+
+  it('matches both stored forms of one iD', () => {
+    const rows = [0, 1].map(
+      (index) =>
+        articleRow(fixtureRecord(ORCID_PAIR, index), {
+          matching: { orcid: '0000-0002-1825-0097' },
+        }).matched_authors,
+    );
+    expect(rows).toEqual([['Marisol Quennell'], ['M. Quennell']]);
+  });
+});

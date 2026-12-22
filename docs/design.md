@@ -57,9 +57,9 @@ The server answers two questions from that record: where can this be published, 
 
 **Input shape.** Every root is one flat `z.object`. Modes are checked in the handler, because some clients drop fields from later branches of a root union.
 
-**Blank is unset.** `""` and whitespace-only strings are mapped to `undefined` before the inner schema runs. Blank array entries are dropped, and an array left empty is unset. No optional field carries `.min(1)`.
+**Blank is unset.** `""` and whitespace-only strings are mapped to `undefined` before the inner schema runs. Blank array entries are dropped, and an array left empty is unset, except in `journals`, where a blank entry becomes `invalid_input` so that `input_index` counts as the caller does. No optional field carries `.min(1)`.
 
-**List inputs.** A filter that names something takes several values, and a record passes when any one matches: `country`, `language`, `subject`, `license`, `review_process`, `publisher`, and, on article search, `affiliation` and `issns`. Each holds at most 50 values and has the same shape on every tool that takes it. A lone string is read as one value. When a `country`, `language`, `subject`, `license`, `review_process`, or `issns` string isn't recognized whole, it is split at commas; the whole is tried first because 9 country names and many subject terms contain commas ("Iran, Islamic Republic of"). `publisher` and `affiliation` are never split. Different filters combine with AND.
+**List inputs.** A filter that names something takes several values, and a record passes when any one matches: `country`, `language`, `subject`, `license`, `review_process`, `publisher`, and, on article search, `affiliation` and `issns`. Each holds at most 50 values and has the same shape on every tool that takes it. A lone string is read as one value, or as the list it spells when it holds a JSON array. When a `country`, `language`, `subject`, `license`, `review_process`, or `issns` string isn't recognized whole, it is split at commas; the whole is tried first because 9 country names and many subject terms contain commas ("Iran, Islamic Republic of"). The split tries the longest join first, and the 50 values are counted after it. A comma-separated string is read as a subject path only when the path itself holds those commas: ignoring punctuation, `Medicine, Surgery` would equal the path `Medicine: Surgery` and silently drop the rest of Medicine. `publisher` and `affiliation` are never split. Different filters combine with AND.
 
 **Counts.** `limit` and `sample` use one local helper, `countLimit({ default, cap })` in `_counts.ts`: a whole number, minimum 1, with the default advertised. By default no maximum is advertised; a larger value is applied as the cap, with the notice `Requested {input} {n}; applied {cap}, the most one call takes.` With `OAJOURNALS_CLAMP_LIMITS=false` the schema carries `.max(cap)` and rejects. The schema is built lazily (`z.lazy`), so importing a definition never reads the environment. Each clamp writes one log line and increments `oajournals.input.clamps`.
 
@@ -79,7 +79,7 @@ Two list inputs have a processing cap instead of a `limit`; what is past it come
 
 | Input | Accepted | Processed | Basis |
 |:--|:--|:--|:--|
-| `check_journals.journals`, `summary` | 1,000 | 1,000 | below 1 MB (813 KB at 813 bytes a row), because 1,000 entries take up to 60 requests |
+| `check_journals.journals`, `summary` | 1,000 | 1,000 | 1 MB: 990 KB at 990 bytes for a listed row, and up to 60 requests |
 | `check_journals.journals`, `full` | 1,000 | 375 | 1 MB: 943 KB at 2,514 bytes a row |
 | `search_articles.dois` | 1,000 | 200 distinct | below 1 MB (593 KB with every `include`), because long DOIs pack 40 to a request and one DOI can match several records |
 
@@ -89,9 +89,9 @@ Two list inputs have a processing cap instead of a `limit`; what is past it come
 
 **Lookups by upstream string** (ISSN, title key, DOI, country, term) use `Map`, never an object literal.
 
-**Enrichment.** Fields listed as required are written on every success path, zero-hit paths included. `notice` is optional on every tool, holds only what is particular to this call, and joins its fragments with a space: the shared ones first, then the tool's own in the order of its table. A caveat that holds on every call is a required field of its own (`counting_rule`), never a `notice`.
+**Enrichment.** Fields listed as required are written on every success path, zero-hit paths included. `notice` is optional on every tool, holds only what is particular to this call, and joins its fragments with a space: a clamped count first, then what was changed or left unchecked in the query text and the filters, then the tool's own in the order of its table. A caveat that holds on every call is a required field of its own (`counting_rule`), never a `notice`.
 
-**Journal row** (677 bytes on average). Every field without a `?` is filled in all 23,767 rows of the journal CSV:
+**Journal row** (677 bytes on average). Every field without a `?` is filled in all 23,767 rows of the journal CSV today, but the output schema requires only `title`, `issns`, `added_on`, `record_url`, and the lists, which may be empty. Any other value a record lacks is absent and rendered as "not recorded", never `false` or 0:
 
 | Field | Source | Notes |
 |:--|:--|:--|
@@ -108,7 +108,7 @@ Two list inputs have a processing cap instead of a `limit`; what is past it come
 
 `last_updated` is never returned: bulk migrations reset it.
 
-**Policy block** (`detail: full`, adds about 1,100 bytes): `keywords[]`, `institution {name, country?}?`, `open_access_since`, `plagiarism_screening`, `preservation_services[]?`, `national_libraries[]?`, `deposit_policy_directories[]?`, `persistent_identifiers[]?`, `replaces[]?`, `labels[]?` (`s2o` Subscribe to Open, `mirror`, `ojc` Open Journals Collective), `article_records {count, latest_added?, snapshot_date}?` from the journal CSV, and `urls` with optional `apc`, `other_charges`, `waiver`, `copyright`, `review_process`, `editorial_board`, `aims_scope`, `author_instructions`, `open_access_statement`, `license_terms`, `plagiarism`, `preservation`, `deposit_policy`.
+**Policy block** (`detail: full`, adds about 1,100 bytes): `keywords[]`, `institution {name, country?}?`, `open_access_since?`, `plagiarism_screening?`, `preservation_services[]?`, `national_libraries[]?`, `deposit_policy_directories[]?`, `persistent_identifiers[]?`, `replaces[]?`, `labels[]?` (`s2o` Subscribe to Open, `mirror`, `ojc` Open Journals Collective), `article_records {count, latest_added?, snapshot_date}?` from the journal CSV, and `urls` with optional `apc`, `other_charges`, `waiver`, `copyright`, `review_process`, `editorial_board`, `aims_scope`, `author_instructions`, `open_access_statement`, `license_terms`, `plagiarism`, `preservation`, `deposit_policy`.
 
 ### Policy filters
 
@@ -119,7 +119,7 @@ Two list inputs have a processing cap instead of a `limit`; what is past it come
 | `fees` | `none \| no_apc \| apc` | `none`: `bibjson.apc.has_apc:false AND bibjson.other_charges.has_other_charges:false`; `no_apc`: the first alone; `apc`: `has_apc:true` | 224 journals without an APC charge something else, so `none` sets both |
 | `max_apc` | number ≥ 0 | `(bibjson.apc.has_apc:false OR (bibjson.apc.max.currency.exact:"USD" AND bibjson.apc.max.price:[0 TO n]))`, then a local check | the most an author would pay as an APC, so journals without one pass; with `fees: apc` only charging journals do. A journal that charges but quotes no price in the currency is left out |
 | `apc_currency` | three letters, default `USD` | | uppercased; the index matches exact case |
-| `subject` | string[] | `index.schema_codes_tree.exact:("LCC:H" OR …)` | term or LCC code, narrower subjects included |
+| `subject` | string[] | `index.schema_codes_tree.exact:("LCC\:H" OR …)` | term or LCC code, narrower subjects included |
 | `country` | string[] | `bibjson.publisher.country.exact:("BR" OR …)` | the publisher's country |
 | `language` | string[] | `bibjson.language.exact:("ES" OR …)` | languages the journal accepts |
 | `license` | enum[] | `index.license.exact:("CC BY" OR …)` | |
@@ -131,25 +131,25 @@ Two list inputs have a processing cap instead of a `limit`; what is past it come
 
 ### Filter vocabulary
 
-Normalize what has one reading; reject the rest with `unknown_filter_value`. An unknown value can't be passed through, because the upstream answers it with a normal-looking zero.
+Normalize what has one reading; reject the rest: a country, language, or subject with `unknown_filter_value` and close matches, a license or review type as an invalid argument that lists the accepted values. An unknown value can't be passed through, because the upstream answers it with a normal-looking zero.
 
 | Input | Accepted | Vocabulary at runtime |
 |:--|:--|:--|
-| `country` | two-letter code in any case; English name; DOAJ's inverted name ("Iran, Islamic Republic of") or its uninverted form; `UK`, `USA`, `Great Britain`, `Turkey`, `Czech Republic`, `Ivory Coast` | `Intl.DisplayNames` (region) gives code and name. A static table overrides the 17 names where DOAJ's list differs. Works before any file loads |
-| `language` | two-letter code; three-letter code that `Intl.getCanonicalLocales` maps to two letters; English name; `Farsi` | `Intl.DisplayNames` (language) plus 12 overrides, such as "Malay (macrolanguage)" |
-| `subject` | term or full path, ignoring case, accents, and punctuation; LCC code in any case, with or without `LCC:` | the journal CSV: 542 terms, each on one path. Codes come only from rows where `LCC Codes` and `Subjects` have the same length (21,971 of 23,767 rows, no contradictions), which covers 536 terms. Of the other six, a term with coded children resolves to their codes (three), and the rest are sent as `index.classification.exact:("<term>")` (three, with one journal each), joined to the code clause with `OR` inside one group |
+| `country` | two-letter code in any case; English name; DOAJ's inverted name ("Iran, Islamic Republic of") or its uninverted form; `UK`, `USA`, `Great Britain`, `Turkey`, `Czech Republic`, `Ivory Coast` | a static table of code and name for the 142 countries in the journal CSV, checked against live records. The other ISO 3166-1 codes are a static list, and `Intl.DisplayNames` (region) adds accepted names and names those countries. It can't supply codes or returned names, because it differs by runtime and names withdrawn codes too: Bun on macOS says "China mainland", reads `UK` as a region of its own, and gives Vietnam as `VD`. Works before any file loads |
+| `language` | two-letter code; three-letter code, terminological (`deu`) or bibliographic (`ger`); English name; `Farsi` | a static table of the 92 languages in the journal CSV, such as "Malay (macrolanguage)", plus a static list of the other ISO 639-1 codes, with `Intl.DisplayNames` (language) used as for countries. `Intl.getCanonicalLocales` maps the terminological codes; the 20 bibliographic ones, `tgl`, and `hbs` are in the table, because Bun leaves `ger` and Node turns `tgl` into `fil` |
+| `subject` | term or full path, ignoring case, accents, and punctuation; LCC code in any case, with or without `LCC:` | the journal CSV: 542 terms, each on one path, though `General Works` (A) and `General works` (R5-130.5) differ only in case. The exact spelling is tried first, and any other casing means the top-level subject. Codes come only from rows where `LCC Codes` and `Subjects` have the same length (21,971 of 23,767 rows, no contradictions), which covers 536 terms. Each of the other six is sent as `index.classification.exact:("<term>")` and, where it has coded children (three do), their codes too, joined with `OR` inside one group. The codes alone would miss a journal filed directly on "Bibliography" |
 | `license` | the nine values, ignoring case, spaces, hyphens, and a version suffix; a creativecommons.org license URL | static enum: `CC BY`, `CC BY-SA`, `CC BY-ND`, `CC BY-NC`, `CC BY-NC-SA`, `CC BY-NC-ND`, `CC0`, `Public domain`, `Publisher's own license` |
 | `review_process` | the six values, ignoring case and hyphens; `blind` reads as `anonymous`; the words "peer review" are optional | static enum: `Double anonymous peer review`, `Single anonymous peer review`, `Open peer review`, `Editorial review`, `Post-publication peer review`, `Unspecified peer review`. About 14 other free-text values exist, on at most five journals each, and can't be filtered |
 
-While the CSV has never loaded, a code-shaped `subject` is sent as given with the notice `Subject {code} was sent unchecked, because the subject list has not loaded. A mistyped code finds nothing.`, and a term fails with `files_unavailable`.
+While the CSV has never loaded, a `subject` shaped like an LCC code that carries `LCC:`, holds a digit, or is all capitals is sent as given with the notice `Subject {code} was sent unchecked, because the subject list has not loaded. A mistyped code finds nothing.`, and a term fails with `files_unavailable`.
 
 ### Query text
 
 `query`, `topic`, and the article `title` input accept words and `"quoted phrases"`. `title` searches the title field alone; no other input takes this syntax.
 
-1. Strip control characters and lone surrogates, and turn `<` and `>` into spaces.
+1. Turn control characters, lone surrogates, `<`, and `>` into spaces.
 2. Split into words and quoted phrases. An unbalanced quote runs to the end of the text. Outside quotes, parentheses are turned into spaces.
-3. Uppercase `AND` is dropped. Uppercase `OR` joins its neighbors. Uppercase `NOT` excludes the next term. A leading, trailing, or doubled operator is ignored.
+3. Uppercase `AND` is dropped. Uppercase `OR` joins its neighbors. Uppercase `NOT` excludes the next term. A leading, trailing, or doubled operator is ignored. A dropped word doesn't break an operator: `malaria OR the gambia` joins malaria and gambia. `NOT a OR b` excludes both, and in `a OR NOT b` the `OR` is ignored.
 4. A term with no letter or digit is dropped, and so are the unquoted words `a`, `an`, `and`, `by`, `for`, `from`, `in`, `of`, `on`, `the`, `to`, and `with`, in any case. The index treats them as required words: `health and education` finds 119 journals with `and` and 307 without. If no positive term remains, fail with `invalid_query`.
 5. Every term is sent as a quoted phrase, once per field: `(f1:"t" OR f2:"t" OR f3:"t")`. Groups join with `AND`, exclusions with `AND NOT`.
 
@@ -183,14 +183,15 @@ A cursor is base64url JSON: `{ v: 1, q, p, n }`.
 | `id` | `{ b }`: last consumed ID | the end. The next query adds `id.exact:{"b" TO "g"}` |
 | `fastest`, `newest` | `{ k }`: offset | the first 1,000 records |
 | change lists | `{ r }`: rows remaining, counted from the oldest | the end. New log entries land on top, so they never shift a page |
-| groups, reference | `{ k, d }`: offset and snapshot date | the end |
+| groups | `{ k, d }`: offset and snapshot date | the end |
+| reference | `{ k, d }`: offset, and the file's date with its row count, because the withdrawal log can grow within a day | the end |
 | venues | `{ k }`: offset into the ordered venues | the end |
 
 A malformed cursor, one from another tool or different inputs, or one whose snapshot was replaced fails with `invalid_cursor`. `limit` may change between pages.
 
 The position always follows the last **upstream** row consumed, never the last row shown, so a post-filtered page neither repeats nor skips.
 
-`best_match` is two queries: matches where every term is in the title, then the full query `AND NOT` that title condition. Both run newest-added first, and a page can span them. The first page always reads both, so `total` is their exact sum. The order is stated in `order_applied` and never called relevance, because the upstream has none.
+`best_match` is two queries: matches where every required term is in the title and no excluded term is in any text field, then the full query `AND NOT` that title condition. Both run newest-added first, and a page can span them. The first page always reads both, so `total` is their exact sum. A page that ends exactly with the first half continues at `{ s: 1, b: "2100-01-01T00:00:00Z", k: 0 }`. The order is stated in `order_applied` and never called relevance, because the upstream has none.
 
 ### Errors shared by the live tools
 
@@ -199,13 +200,13 @@ Contracts are declared inline on each tool. A miss is always a result.
 | Reason | Code | Retryable | When | Recovery (verbatim) |
 |:--|:--|:--|:--|:--|
 | `rate_limited` | `RateLimited` | yes | the upstream answered 429, or the queue can't start the request in time. The message and `data.retryAfter` always state the seconds: the `Retry-After` header, else the pacer's `cooldown.remainingMs` or the shed error's `retryAfter` | `Wait the number of seconds this error states, then repeat the same call.` |
-| `upstream_unavailable` | `ServiceUnavailable` | yes | network failure, timeout, 5xx, or an HTML page, after retries | `DOAJ did not answer. Repeat the same call in a minute; oajournals_list_reference topic coverage shows which sources are loaded.` |
+| `upstream_unavailable` | `ServiceUnavailable` | yes | network failure, timeout, an HTML page, or any status other than 200, 400, and 429. 408 and 5xx are retried first | `DOAJ did not answer, or its answer could not be used. Repeat the same call in a minute.` |
 | `upstream_rejected` | `ServiceUnavailable` | yes | the upstream answered 400 "There was an error executing your query", which it gives for a refused query and for a search-engine failure alike | `Repeat the call once. If it fails again, use fewer or simpler words in the text inputs.` |
 | `query_too_long` | `ValidationError` | no | the composed URL exceeds 4,097 characters; checked before sending. The message names the longest input | `Shorten the input this error names: use a few distinctive words, or split a long list of values over several calls. Non-Latin letters take several characters each once encoded.` |
-| `invalid_query` | `ValidationError` | no | no searchable word is left | `Give at least one distinctive word that is not excluded with NOT, and put a short word such as "the" in quotes if you need it.` |
+| `invalid_query` | `ValidationError` | no | no searchable word is left, or an `author`, `affiliation`, or `publisher` value holds no letter or digit | `Give at least one distinctive word that is not excluded with NOT, and put a short word such as "the" in quotes if you need it.` |
 | `unknown_filter_value` | `ValidationError` | no | a country, language, or subject isn't recognized. The message names every unrecognized value in the list and up to five close terms for each | `Call oajournals_list_reference with topic subjects, countries, or languages and part of the name in contains, then pass a returned value.` |
 | `invalid_cursor` | `ValidationError` | no | see Cursors | `Repeat the call with exactly the inputs that returned the cursor, or drop cursor to start from the first page.` |
-| `files_unavailable` | `ServiceUnavailable` | yes | a file the tool can't work without has never loaded | `The source file could not be downloaded. Repeat the call in a minute; oajournals_list_reference topic coverage shows each file's state.` |
+| `files_unavailable` | `ServiceUnavailable` | yes | a file the tool can't work without has never loaded | `A source file has not loaded yet. Repeat the call in a minute; oajournals_list_reference topic coverage shows each file's state.` |
 
 Any other 400 is a defect in this server's query building. It surfaces as `InternalError` and is logged with the query.
 
@@ -228,11 +229,11 @@ ISSNs accept any dash or none, surrounding spaces, an `ISSN` or `eISSN` prefix, 
   - `input_index`, `input {issns?, title?}`, `status`, `matched_by?` (`issn | title | predecessor_issn`)
   - `journal?` the journal row, plus `policy?`
   - `invalid_issns[]?`; `unmatched_issns[]?`, valid ISSNs the answering record doesn't hold
-  - `title_matches?` boolean, when `journal` is set and a title was given: whether it equals the record's title or alternative title
+  - `title_matches?` boolean, when the status is `listed` and a title was given: whether it equals the record's title or alternative title
   - `candidates[]? {title, alternative_title?, issns[], publisher?, listed_now?, added_on?, withdrawn_on?}`, complete except for `title_unmatched`, where `candidates_total` counts all of them
-  - `withdrawals[]? {date?, date_text?, reason, title, issns[], source_name, source_url}`, every matching entry, newest first
+  - `withdrawals[]? {date?, date_text?, reason?, title?, issns[], source_name, source_url}`, every matching entry, newest first
   - `added_on?`, the latest date DOAJ is known to have added the journal, on every status with evidence unless `journal` or `candidates` already holds it
-  - `false_claim? {title, matched_by, list_updated?, source_name, source_url}`
+  - `false_claim? {title?, matched_by, list_updated?, source_name, source_url}`
   - `unchecked[]?` names of sources that could not be read for this row
   - `guidance?`
 - `deferred[] {input_index, input, reason: over_cap | deadline | title_index_unavailable}`
@@ -260,7 +261,7 @@ The live index is always asked first: 1,991 of the 11,375 ISSNs in the withdrawa
 - **WT**: withdrawal entries under one of its titles that share no ISSN with the entry, L, or T. Entries that share an ISSN are one journal
 - **A**: added-log or snapshot rows holding one of its ISSNs. A title-only entry uses rows under its title
 
-A withdrawal is **superseded** when later evidence shows the journal listed again: an added-log row for any of the entry's ISSNs (or its title, for a title-only entry) dated after it, or a snapshot dated after it that holds one of them. The same day is not later. For ordering, a row whose date can't be read takes the date of the nearest dated row above it, because the sheets run newest first.
+A withdrawal is **superseded** when later evidence shows the journal listed again: an added-log row for any of the entry's ISSNs (or its title, for a title-only entry) dated after it, or a snapshot dated after it that holds one of them. The same day is not later, and an addition whose date can't be read supersedes nothing. For ordering, a withdrawal whose date can't be read takes the date of the nearest dated row above it, because the sheets run newest first.
 
 **Status decision table.** The first matching row wins. Rows 1 to 11 are for an entry with a valid ISSN or with nothing usable; rows 12 to 18 are for a title without a valid ISSN.
 
@@ -315,8 +316,8 @@ A false claim attaches to any status. It matches by the entry's ISSNs and those 
 
 | Condition | Fragment |
 |:--|:--|
-| entries deferred | `{n} entries were not processed. Pass the inputs in deferred to oajournals_check_journals again.` |
-| a history source unread | `{sources} could not be read, so {n} results are undetermined. Repeat the call for those in a minute.` |
+| entries deferred | `Entries not processed: {n}. Pass the inputs in deferred to oajournals_check_journals again.` |
+| a history source unread | `{sources} could not be read. Results left undetermined: {n}. Repeat the call for those in a minute.`, or at none `{sources} could not be read. No result is undetermined because of it, and unchecked marks those it could have added to.` |
 | false-claims list unread | `The false-claims list could not be read, so false claims were not checked.` |
 
 **Guidance (verbatim).** Every line that applies is joined with a space, in this order.
@@ -333,19 +334,19 @@ A false claim attaches to any status. It matches by the entry's ISSNs and those 
 | `withdrawn`, with `candidates` | `A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.` |
 | `removed_no_reason` | `DOAJ listed this journal once and does not now, and no logged withdrawal explains the removal. Report it as no longer listed, with no reason recorded.` |
 | `undetermined` | `Not found as listed, but {unchecked} could not be read, so an earlier listing or a withdrawal is not ruled out. Call oajournals_check_journals again in a minute.` |
-| `not_listed` | `DOAJ's index, and its logs since March 2014, hold no record of this ISSN. DOAJ lists only fully open-access journals that applied and were accepted, so this is not evidence of a predatory or low-quality journal.` |
+| `not_listed` | `DOAJ's index, and its logs since March 2014, hold no record of any ISSN given. DOAJ lists only fully open-access journals that applied and were accepted, so this is not evidence of a predatory or low-quality journal.` |
 | `not_listed`, no title given | `Most log entries hold only one of a journal's ISSNs. To rule out the other, call oajournals_check_journals with the title.` |
 | `title_unmatched` | `No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.` |
 | `ambiguous`, row 2 | `The ISSNs given belong to different listed journals, shown in candidates. Call oajournals_check_journals with one journal per entry.` |
-| `ambiguous`, row 6 | `This ISSN is not listed, but candidates holds listed journals with the same title. Compare publisher and ISSNs: it may be the same journal under a new ISSN, or another journal with that name.` |
-| `ambiguous`, row 10 | `DOAJ has no record of this ISSN, but holds the title under the ISSNs in candidates. If it is the same journal, call oajournals_check_journals with one of those.` |
+| `ambiguous`, row 6 | `No ISSN given is listed, but candidates holds listed journals with the same title. Compare publisher and ISSNs: it may be the same journal under a new ISSN, or another journal with that name.` |
+| `ambiguous`, row 10 | `DOAJ has no record of any ISSN given, but holds the title under the ISSNs in candidates. If it is the same journal, call oajournals_check_journals with one of those.` |
 | `ambiguous`, row 12 | `More than one journal has this title. Compare publisher and ISSNs in candidates, then call oajournals_check_journals with one ISSN.` |
 | `invalid_input` | `Give a title, or an ISSN of eight characters whose last is a valid check digit.` |
 | `listed`, on the false-claims list | `DOAJ's false-claims list includes past claims. This journal is listed now.` |
 | any other status, on the false-claims list | `DOAJ's false-claims list names this journal as claiming, now or in the past, to be listed when it was not. The list gives no date for the claim.` |
 | false claim matched by title | `The false-claims entry matches by title only, so confirm that it is the same journal.` |
 
-**Errors:** `rate_limited`, `upstream_unavailable`, `upstream_rejected`.
+**Errors:** `rate_limited`, `upstream_unavailable`, and `upstream_rejected`, whose recovery here is `Repeat the call once. If it fails again, send fewer journals in one call.`, because only ISSNs reach the index.
 
 ### `oajournals_search_journals`
 
@@ -361,7 +362,7 @@ Inputs: `query?` (max 500 characters), the policy filters, `sort?`, `limit`, `cu
 
 `index_query` is the Lucene query sent to the index, without the clauses that only page or order it, and `searched_at` is the UTC time of the call. Together they let a search be reported and rerun.
 
-**`max_apc`.** Prices and currencies are indexed as separate lists, so a candidate may meet the number in another currency. A row with no APC passes; for the rest, the row's own price and currency pair is checked. Reading continues until the page is full, the list ends, or eight upstream pages are read. `total` is an upper bound unless this call read the whole list.
+**`max_apc`.** Prices and currencies are indexed as separate lists, so a candidate may meet the number in another currency. A row with no APC passes; for the rest, the row's own price and currency pair is checked. Reading continues until the page is full and a further row is known to pass, the list ends, or eight upstream pages are read. `total` is an upper bound unless this call read the whole list.
 
 **`order_applied` (verbatim)**
 
@@ -375,12 +376,13 @@ Inputs: `query?` (max 500 characters), the policy filters, `sort?`, `limit`, `cu
 | Condition | Fragment |
 |:--|:--|
 | `best_match` without `query` (article search too) | `Sort best_match needs a query, so {applied sort} was applied.` |
-| zero hits, `query` of two or more words | `Journal records hold only a title, a few keywords, and broad subjects. For a specific topic call oajournals_find_venues.` |
-| zero hits, filters set | `No listed journal meets every filter. Drop one of: {filters}.` |
+| zero hits, `query` of two or more words, or of one word with no filter | `Journal records hold only a title, a few keywords, and broad subjects. For a specific topic call oajournals_find_venues.` |
+| zero hits, filters set | `No listed journal meets every filter. Drop one of: {filters}.`, with `query` first in the list when it was given |
 | zero hits, `max_apc` with `fees` `apc` | `No journal that fits the other filters quotes an APC in {currency} at or below {n}. Most journals quote USD, EUR, or GBP: try another apc_currency.` |
 | `max_apc` set without `fees` | `Journals with no APC are included. Those that charge one but quote no price in {currency} are left out.` |
 | read limit reached | `Read {n} candidates and kept {m}. Continue with next_cursor.` |
 | window ended | `Only the first 1,000 records are reachable in this order. Narrow the filters, or use sort id.` |
+| last page of a `max_apc` list, empty | `No further journal matches.` |
 
 **Errors:** all shared reasons.
 
@@ -388,7 +390,7 @@ Inputs: `query?` (max 500 characters), the policy filters, `sort?`, `limit`, `cu
 
 **Description:** `Find journals that already publish on a specific research topic and fit the author's limits on fees, license, language, speed, and other policies. Reads the newest matching articles in the Directory of Open Access Journals (DOAJ), groups them by journal, and keeps the journals that pass the filters, most matching articles first, with example articles. Counts cover only the sampled articles, and about one listed journal in six has no article records and cannot appear. Conference proceedings series can show no author fees even though papers come through paid conferences.`
 
-Inputs: `topic` (required, max 500 characters), the policy filters, `published_since?`, `sample` (default 200), `limit` (default 10), `cursor?`.
+Inputs: `topic` (required, max 500 characters), the policy filters, `published_since?` (`YYYY-MM-DD`, moved to the first of its month, because articles are dated by month, and sent as `index.date:[… TO 2100-01-01]`), `sample` (default 200), `limit` (default 10), `cursor?`.
 
 **Flow**
 
@@ -397,13 +399,13 @@ Inputs: `topic` (required, max 500 characters), the policy filters, `published_s
 3. Query those ISSNs with the filters and `AND NOT bibjson.discontinued_date:[1900-01-01 TO <today>]`, reading every page, and join each journal record to its group by either ISSN. `max_apc` is checked per row.
 4. Order by count, then newest match, then title.
 
-The grouped sample is cached for 15 minutes (50 entries, least recently used evicted) under topic, `published_since`, and `sample`. If the cache is gone, a cursor re-reads the sample, and a notice says the counts were refreshed.
+The grouped sample is cached for 15 minutes (50 entries, least recently used evicted) under topic, `published_since`, and `sample`. If the cache is gone, a cursor re-reads the sample, and a notice says the counts were refreshed. A sample cut short by the deadline isn't cached. Filters too long to leave room for 20 ISSNs in one URL fail with `query_too_long` before any request.
 
-**Output:** `venues[]`: the journal row plus `matching_articles` and `example_articles[] {title, year?, doi?, record_url}`; `next_cursor?`.
+**Output:** `venues[]`: the journal row plus `matching_articles` and `example_articles[] {title?, year?, doi?, record_url}`; `next_cursor?`.
 
 **Required enrichment:** `total` (journals that fit), `matching_total` (articles on the topic), `sampled` (articles read), `journals_seen` (journals in the sample, before the filters), `order_applied`, `filters_applied`, `query_read_as`, `counting_rule`. **Optional:** `notice`.
 
-`counting_rule`: `Counts cover only the {sampled} newest matching articles. About one listed journal in six has no article records and cannot appear here.`
+`counting_rule`: `Counts cover only the articles sampled, {sampled} of {matching_total} that match, newest first. About one listed journal in six has no article records and cannot appear here.`
 
 `order_applied`: `Most matching articles in the sample first, then the newest match.`
 
@@ -411,8 +413,10 @@ The grouped sample is cached for 15 minutes (50 entries, least recently used evi
 
 | Condition | Fragment |
 |:--|:--|
-| no matching article | `No article matches every word. Drop a word, or join alternatives and plurals with OR.` |
-| journals seen, none fits | `{n} journals publish on this topic but none passes the filters. Relax one of: {filters}, or raise sample.` |
+| no matching article | `No article matches every word. Drop a word, or join alternatives and plurals with OR.`, then `An earlier published_since can help too.` when it is set |
+| articles read, none with an ISSN | `None of the articles sampled records a journal ISSN, so no venue can be named.` |
+| journals seen, none fits | `No journal of the {n} found on this topic passes the filters. Relax one of: {filters}, or raise sample.`, without the last clause when every matching article was read, and with `or narrow the topic` when `sample` is at its cap |
+| journals seen, none fits, no filter set | `DOAJ lists none of the journals in the sample as still publishing.`, and `Raise sample to read older articles too.` when some were not read, or at the cap `Narrow the topic: only its newest 1,000 articles can be read.` |
 | `max_apc` set without `fees` | as for `search_journals` |
 | sample cut by the deadline | `Read {sampled} of the {requested} articles requested before time ran out.` |
 | cached sample gone | `The sample was read again, so counts can differ from the earlier page.` |
@@ -421,24 +425,25 @@ The grouped sample is cached for 15 minutes (50 entries, least recently used evi
 
 ### `oajournals_summarize_journals`
 
-**Description:** `Count and compare journals listed in the Directory of Open Access Journals (DOAJ) by one or two of country, subject, license, review process, language, publisher, fees, APC currency, and year added. Each group gives its number of journals, how many charge authors nothing, how many charge an APC, and median weeks to publication and median APC. Group by currency to see fee levels in each currency journals quote. Figures are computed by this server from DOAJ's journal file, which can be up to 30 days old.`
+**Description:** `Count and compare journals listed in the Directory of Open Access Journals (DOAJ) by one or two of country, subject, license, review process, language, publisher, fees, APC currency, and year added. Each group gives its number of journals, how many charge authors nothing, how many charge an APC, and median weeks to publication and median APC. Group by currency to see fee levels in each currency journals quote. Figures are computed by this server from DOAJ's journal file, which can be a month old.`
 
 Inputs: `group_by` (one or two distinct values of `country`, `subject`, `license`, `review_process`, `language`, `publisher`, `fees`, `currency`, `year_added`), the policy filters, `sort` (`journals` default, `no_fee_share`), `limit`, `cursor?`.
 
 - `subject` groups by the 20 top-level areas. With a `subject` filter it groups by the direct children of each subject given, plus one group per subject for journals filed on it directly.
 - `fees` has three groups: `none`, `other_fees_only`, and `apc`.
+- Journals whose row lacks the grouped value form one `not recorded` group. No row does today.
 - `currency` has one group per currency quoted, and each group's `median_apc` is in its own currency. Journals that quote no APC are in no group.
 - A filter chooses journals, not groups: with `language` set to Portuguese and `group_by: language`, the other languages those journals accept are groups too.
 
 **Output**
 
-- `groups[] {values {<dimension>: string}, journals, no_fees, apc, other_fees_only, no_fee_share, median_weeks, median_apc?, apc_journals}`. `no_fees + apc + other_fees_only = journals`. `median_apc` is the median of the highest APC quoted in `apc_currency` (or in the group's own currency), over the `apc_journals` that quote it.
+- `groups[] {values {<dimension>: string}, journals, no_fees, apc, other_fees_only, fees_not_recorded?, no_fee_share?, median_weeks?, median_apc?, apc_journals}`. `no_fees + apc + other_fees_only + fees_not_recorded = journals`; `fees_not_recorded` appears only above 0, and `no_fee_share` is out of the journals whose fees are recorded. `median_apc` is the median of the highest APC quoted in `apc_currency` (or in the group's own currency), over the `apc_journals` that quote it.
 - `overall`, the same fields without `values`
 - `next_cursor?`
 
 **Required enrichment:** `total` (groups), `snapshot_date`, `apc_currency`, `filters_applied`, `order_applied`, `counting_rule`. **Optional:** `notice`.
 
-`counting_rule` is `Each journal is counted once.`, or, with a multi-valued dimension (`subject`, `license`, `review_process`, `language`, `currency`), `A journal with several {dimensions} is counted once in each, so groups do not add up to overall.` With `currency` it adds `Journals that quote no APC are in no group.`
+`counting_rule` is `Each journal is counted once.`, or, with a multi-valued dimension (`subject`, `license`, `review_process`, `language`, `currency`), `A journal with several {dimensions} is counted once in each, so groups do not add up to overall.` With `currency` it adds `Journals that quote no APC are in no group.` When a subject and one below it are both given as filters, it adds `The group named {subjects} holds only journals filed on that subject itself.`
 
 Ties sort by `journals`, then by value. A zero-match filter returns empty `groups`, zero counts in `overall`, and absent medians.
 
@@ -447,18 +452,19 @@ Ties sort by `journals`, then by value. A zero-match filter returns empty `group
 | Condition | Fragment |
 |:--|:--|
 | zero matches | `No listed journal meets every filter. Drop one of: {filters}.` |
-| `apc_journals` in `overall` is below `apc`, without `currency` in `group_by` | `{n} of the {apc} journals that charge an APC quote no price in {currency}, and the median leaves them out. Group by currency to see the others.` |
+| `apc_journals` in `overall` is below `apc`, without `currency` in `group_by` | `Journals that charge an APC but quote no price in {currency}: {n} of {apc}. The median leaves them out. Group by currency to see the others.` |
+| `max_apc` set without `fees` | as for `search_journals` |
 
-**Errors:** `files_unavailable`, `unknown_filter_value`, `invalid_cursor`.
+**Errors:** `files_unavailable`, `unknown_filter_value`, `invalid_cursor`, and `invalid_query`, whose recovery here is `Give each publisher as at least one word of its name.`
 
 ### `oajournals_list_changes`
 
-**Description:** `List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date and title, and withdrawals by reason. Each row says whether the journal is listed now, because many withdrawn journals return. The logs record no country, subject, or publisher: for additions by country or subject, call oajournals_search_journals with those filters and added_since. Withdrawals cannot be split that way.`
+**Description:** `List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date and title, and withdrawals by reason. Each row says whether the journal is listed now, because many withdrawn journals return. The logs record no country, subject, or publisher: for additions by country or subject that are still listed, call oajournals_search_journals with those filters and added_since. Withdrawals cannot be split that way.`
 
 | Param | Type | Notes |
 |:--|:--|:--|
 | `change` | `withdrawn \| added \| false_claim`, default `withdrawn` | |
-| `since`, `until` | `YYYY-MM-DD` | inclusive; not for `false_claim` |
+| `since`, `until` | `YYYY-MM-DD` | inclusive, swapped when reversed; not for `false_claim` |
 | `title_contains` | string | every word, ignoring case and accents |
 | `reason_contains` | string | every word, ignoring case; `withdrawn` only |
 | `limit`, `cursor` | | |
@@ -473,10 +479,12 @@ The 2,859 journals removed on 9 May 2016 are withdrawals with that date and the 
 
 | Condition | Fragment |
 |:--|:--|
-| date filter set, rows without a parsed date | `{n} entries have a date that could not be read and are left out by the date filter.` |
-| live re-check incomplete | `listed_now was checked for {n} of {m} rows. Pass the other ISSNs to oajournals_check_journals.` |
-| zero hits, `reason_contains` | `No reason contains those words. Call oajournals_list_reference with topic withdrawal_reasons.` |
-| zero hits otherwise | `No entry matches. Widen the dates or shorten title_contains; to look up one journal call oajournals_check_journals.` |
+| date filter set, rows without a parsed date | `Entries left out by the date filter because their date could not be read: {n}.` |
+| live re-check incomplete | `Rows checked for listed_now: {n} of {m}. Pass the other ISSNs to oajournals_check_journals.` |
+| `since` after `until` | `since {a} is after until {b}, so the two were swapped.` |
+| zero hits | `No entry matches. Widen or drop: {inputs given}.` |
+| zero hits, `title_contains` | `To look up one journal, call oajournals_check_journals.` |
+| zero hits, `reason_contains` | `oajournals_list_reference topic withdrawal_reasons lists the reasons as written.` |
 
 **Errors:** `files_unavailable`, `invalid_cursor`, and `conflicting_filters` (dates with `false_claim`, or `reason_contains` without `withdrawn`): `Use since and until only with withdrawn or added, and reason_contains only with withdrawn.`
 
@@ -500,20 +508,20 @@ The 2,859 journals removed on 9 May 2016 are withdrawals with that date and the 
 | `sort` | `best_match` (default with `query`), `newest` (default without), `added_newest`, `id` | |
 | `limit`, `cursor` | | |
 
-**Lookup mode.** `dois` can be combined only with `include`. DOIs are accepted bare, with `doi:`, or as doi.org URLs, then lowercased and matched on `index.doi.exact`. The first 200 distinct DOIs are looked up and every match is returned in input order; `limit` and `sort` don't apply, because the list is the request. 200 rows with every `include` is about 600 KB.
+**Lookup mode.** `dois` can be combined only with `include`. DOIs are accepted bare, with `doi:`, or as doi.org URLs, then lowercased and matched on `index.doi.exact`. The first 200 distinct DOIs are looked up and every match is returned in input order; `limit` and `sort` don't apply, because the list is the request, and a `cursor` is a conflict. `unmatched_dois`, `invalid_dois`, and `deferred_dois` hold the caller's own spelling. A row's `doi` is the one asked for: a record that holds two of them comes back once for each, so every DOI given turns up in the answer, and `order_applied` is `In the order the DOIs were given.` 200 rows with every `include` is about 600 KB.
 
 **Output:** `articles[]`, `next_cursor?`, and in lookup mode `unmatched_dois[]`, `invalid_dois[]`, `deferred_dois[]`. Each article (600 bytes on average):
 
-- `title`, `year?`, `month?` (1–12, parsed from numbers or English names; `0` is absent)
+- `title?` (9,568 articles have none), `year?`, `month?` (1–12, parsed from numbers or English names; `0` is absent)
 - `author_count`, `authors[]`: the first 10 names. `include: ["authors"]` returns all in `author_details[] {name?, orcid?, affiliations[]?}`
-- `journal {title, issns[], publisher?, volume?, issue?, pages?}`
+- `journal {title?, issns[], publisher?, volume?, issue?, pages?}`
 - `doi?` without a resolver prefix, `full_text[] {url, content_type?}`, `record_url`
 - `abstract?`, `keywords[]?` when included
-- `matched_authors[]?`, set with `author`, `orcid`, or `affiliation`: the names that satisfy every one of those given. An empty list means no single author does: the matches are spread over several people
+- `matched_authors[]?`, set with `author`, `orcid`, or `affiliation`, and compared as the index compares them: the names that satisfy every one of those given, or the ORCID iD of an author without a name, or `(no name recorded)` for one with neither. An empty list means no single author does: the matches are spread over several people
 
 Author records are parsed by an allow-list of name, ORCID iD, and affiliations, so no contact detail can pass through.
 
-**Required enrichment:** `total`, `order_applied`, `filters_applied`, `searched_at`. **Optional:** `query_read_as`, `index_query` (absent in lookup mode), `notice`. `index_query` and `searched_at` are as for `search_journals`.
+**Required enrichment:** `total`, `order_applied`, `filters_applied`, `searched_at`. **Optional:** `query_read_as`, `index_query` (absent in lookup mode), `notice`. `index_query` and `searched_at` are as for `search_journals`, and `query_read_as` adds `title: {…}` when `title` is given.
 
 All fields combine with AND, so a topic that may appear in the text or in an affiliation takes two calls, one with the place names in `query` and one with them in `affiliation`, merged by DOI or `record_url`.
 
@@ -523,12 +531,18 @@ All fields combine with AND, so a topic that may appear in the text or in an aff
 
 | Condition | Fragment |
 |:--|:--|
-| unmatched DOIs | `{n} DOIs have no article record. Depositing articles is optional, so this does not show closed access or an unlisted journal: pass the journal's ISSN to oajournals_check_journals.` |
-| zero hits, `query` | `No article matches every word. Drop a word, or join variants with OR.` |
+| unmatched DOIs | `DOIs without an article record: {n}. Depositing articles is optional, so this does not show closed access or an unlisted journal: pass the journal's ISSN to oajournals_check_journals.` |
+| zero hits, `query` or `title` | `No article matches every word. Drop a word, or join variants with OR.` |
 | zero hits, `author` | `Names are stored as deposited, often with initials. Try the family name alone, or orcid.` |
 | zero hits, `affiliation` | `Affiliations are stored as deposited, and about one article in seven has none. Try a shorter name, or put the place in query.` |
-| zero hits, `issns` | `These journals may have no article records. Call oajournals_check_journals with the ISSNs.` |
+| zero hits, `issns` | `These journals may have no article records. Call oajournals_check_journals with the ISSNs and detail full, which counts them.` |
+| zero hits, `orcid` | `Only about one article in eight records any ORCID iD. Try the name in author.` |
+| zero hits, subject, country, or years with another condition | `No article meets every condition. Drop one of: {conditions}.` |
+| zero hits, subject or country alone | `Call oajournals_search_journals with the same {input} to see which journals are listed there.` |
+| invalid DOIs | `Entries that are not DOIs: {n}, listed in invalid_dois. Search for those articles by title.` |
+| deferred DOIs | `DOIs not looked up: {n}. {reason of a failed batch} Pass deferred_dois as dois in another call.` |
 | window ended | as for journals |
+| `year_from` after `year_to` | `year_from {a} is after year_to {b}, so the two were swapped.` |
 
 **Errors:** all shared reasons, plus:
 
@@ -542,12 +556,14 @@ All fields combine with AND, so a topic that may appear in the text or in an aff
 
 Inputs: `topic` (`subjects | countries | languages | licenses | review_types | statuses | withdrawal_reasons | coverage`), `contains?`, `limit`, `cursor?`.
 
-**Output:** `entries[] {value, code?, parent?, journals?, description?}`, `notes[]`, `next_cursor?`. **Required enrichment:** `total`, `counts_as_of` (a date, or `not loaded`). **Optional:** `notice`.
+**Output:** `entries[] {value, code?, parent?, journals?, description?}`, `notes[]`, `next_cursor?`. **Required enrichment:** `total`, `counts_as_of` (a date, `not loaded`, or `no counts` for `statuses` and `coverage`). **Optional:** `notice`.
 
-- `subjects`: 542 entries, `parent` as the full path, `journals` including narrower subjects.
-- `withdrawal_reasons`: reasons grouped ignoring case, surrounding space, and a trailing semicolon. `value` is the most frequent spelling, and `journals` counts entries.
-- `coverage`: one entry per source with its state, date, row count, and limits.
-- `statuses` is static, one entry for each status `check_journals` returns.
+- `contains` keeps the entries that hold every word in their value, code, parent, or description. Part of a word counts, and case, accents, and punctuation don't. Text without a letter or digit finds nothing.
+- `subjects`: 542 entries in path order, `parent` as the full path, `journals` including narrower subjects.
+- `withdrawal_reasons`: reasons over all three sheets of the withdrawal log (109 on 22 December 2026), grouped ignoring case, surrounding space, and a trailing semicolon, the most frequent first. `value` is the most frequent spelling, and `journals` counts entries.
+- `coverage`: one entry each for `live_index`, `journal_snapshot`, `added_log`, `withdrawal_log`, and `false_claims_list`. `description` holds the state, date, row count, and limits. The files are loaded for it, and one that can't load is reported as such. The live index is not probed.
+- `statuses` is static, one entry for each of the nine statuses `check_journals` returns. `JOURNAL_STATUSES` in `topics.ts` is the one list of them.
+- `review_types` lists only the six values the filter accepts. The CSV holds 14 more wordings, used by 19 journals, and a note gives that number.
 - `countries`, `languages`, `licenses`, and `review_types` fall back to static lists while the CSV has never loaded, with the notice `Journal counts are missing, because the journal file has not loaded. Call again in a minute.`
 - Zero hits with `contains`: the notice `Nothing in {topic} contains those words. Call again with a shorter contains, or without it for the full list.`
 
@@ -568,7 +584,7 @@ src/
   config/server-config.ts          OAJOURNALS_CLAMP_LIMITS
   services/
     init-services.ts               initServices({ fetch?, now? }), disposeServices(), and the
-                                   accessors: index service, file store, venue-sample cache
+                                   accessors: index service, file store, clock, venue-sample cache
     http/user-agent.ts
     http/deadline.ts               call deadline, remaining time, waitFor(promise, signal, ms)
     http/ttl-cache.ts              LRU with TTL (venue samples)
@@ -579,24 +595,32 @@ src/
     index-api/batches.ts           greedy packing of identifiers into URLs, control ISSNs
     index-api/paging.ts            sort plans, segments, positions, page planning
     files/csv-bytes.ts             byte-level CSV reader
+    files/snapshot-types.ts        row and subject shapes
+    files/title-index.ts           rows by key, titles by the words they contain
     files/file-store.ts            SourceFile<T>
     files/journal-snapshot.ts      CSV rows, ISSN, title, and subject indexes
     files/change-log.ts            log entries, date and ISSN parsing
     files/false-claims.ts
     journals/identifiers.ts        ISSN, DOI, ORCID normalization and check digits
     journals/title-key.ts
+    journals/prices.ts             the highest price in each currency
     journals/vocabulary.ts         country, language, license, review type, subject
     journals/filters.ts            the filter table: clause and predicate
-    journals/check.ts              evidence gathering and the decision table
+    journals/check.ts              evidence gathering for check_journals
+    journals/check-decision.ts     the decision table, guidance, and unread sources
+    journals/venue-sample.ts       shape of a cached venue sample
     journals/venues.ts             sample, group, filter, order
     journals/summary.ts            grouping and medians
-    reference/topics.ts            static text for list_reference
+    reference/topics.ts            topics, statuses, their text, and the entries of list_reference
   mcp-server/tools/definitions/
     _counts.ts                     countLimit and the clamp notice
     _cursor.ts                     encode, decode, input hash
     _schemas.ts                    blank and list input helpers, the shared policy-filter inputs
     _text.ts                       Markdown rendering helpers
     _journal-row.ts                journal row and policy block: output schema and rendering
+    _article-row.ts                article row: output schema and rendering
+    _applied-filters.ts            filters_applied: output schema and rendering
+    _live-search.ts                sorts, orders, and cursors the two searches share
     check-journals.tool.ts         search-journals.tool.ts
     find-venues.tool.ts            summarize-journals.tool.ts
     list-changes.tool.ts           search-articles.tool.ts
@@ -604,11 +628,11 @@ src/
 skills/open-access-journals-guide/SKILL.md
 ```
 
-`check.ts` separates gathering evidence (async) from choosing a status (a pure function over the evidence).
+`check.ts` gathers evidence (async). `check-decision.ts` chooses a status, as a pure function over that evidence.
 
 ### Entry point
 
-`createApp({ name: 'open-access-journals-mcp-server', title: 'open-access-journals-mcp-server', tools, resources: [], prompts: [], skills: 'skills', instructions, sessionMode: 'stateless', usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' }, setup, teardown })`. `setup` parses config and creates the services without loading a file. `teardown` disposes the pacer and aborts file loads. There is no `websiteUrl`. `skills: 'skills'` fails startup when the folder is missing, so it is set only once the skill exists (see Implementation Order).
+`createApp({ name: 'open-access-journals-mcp-server', title: 'open-access-journals-mcp-server', tools, resources: [], prompts: [], skills: 'skills', instructions, sessionMode: 'stateless', usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' }, setup, teardown })`. `setup` parses config and creates the services without loading a file. `teardown` disposes the pacer and aborts file loads. There is no `websiteUrl`. `skills: 'skills'` fails startup when the folder is missing, so the two ship together.
 
 ### HTTP boundary
 
@@ -620,7 +644,7 @@ skills/open-access-journals-guide/SKILL.md
 - **Retry:** `withRetry` around pacer, fetch, and parse: two retries, 1 s base. Network errors, timeouts, 5xx, an HTML 200, and the reference-only 400 retry. A 429 retries only with a `Retry-After` that fits the deadline. A pacer shed never retries.
 - **Side reads** (predecessors, the live re-check in `list_changes`) start only with at least 3 s left, make one attempt, and never fail the call. The result says what wasn't checked.
 - A caller's abort is rethrown untouched.
-- Every upstream 200 is parsed with Zod. An unexpected shape, in the envelope or in any one record, is `upstream_unavailable`, not retried. A record is never skipped, because a skipped journal would read as not listed.
+- Every upstream 200 is parsed with Zod. An unexpected shape, in the envelope or in any one record, is `upstream_unavailable`, not retried. A record is never skipped, because a skipped journal would read as not listed. So that one sparse record doesn't fail its page, only an ID, a creation time, and a journal's title are required of it.
 
 ### Request budget
 
@@ -643,7 +667,7 @@ When time runs short:
 
 ### Identifier batches
 
-The API rejects a URL over 4,097 characters (its server caps the request line at 4,094 bytes). Batches are packed greedily up to that length, then every result page is read under `sort=id.exact:asc`. ISSNs are validated first and sent unquoted, about 235 per URL. DOIs are quoted phrases, about 90 per URL at typical length and 40 at 69 characters.
+The API rejects a URL over 4,097 characters (its server caps the request line at 4,094 bytes). Batches are packed greedily up to that length, then every result page is read under `sort=id.exact:asc`. ISSNs are validated first and sent unquoted, about 235 per URL. A DOI keeps its `<` and `>`, which the index accepts. DOIs are quoted phrases, about 90 per URL at typical length and 40 at 69 characters.
 
 **Control ISSNs.** The upstream answers an unknown or renamed field with 200 and `total: 0`, which would read as "not listed" for every journal. It renamed one field on 17 December 2026. So every ISSN lookup in `check_journals` and `list_changes` also asks for 1932-6203 and 2045-2322, two long-listed journals, and an answer holding neither is `upstream_unavailable`. Predecessor lookups carry 1304-9399 and 2333-7931 the same way, and an answer matching neither marks `predecessors` as unread. A control that the caller didn't ask for is dropped from the result.
 
@@ -654,14 +678,14 @@ The API rejects a URL over 4,097 characters (its server caps the request line at
 | Journal CSV | `GET https://doaj.org/csv` answers 307 to a signed `*.amazonaws.com` URL whose file name carries the date; download only when the name changes | every used column present, by name | 24 h |
 | Change log, `Added` (gid 0) and `Withdrawn` (gid 2104690845) | `docs.google.com/spreadsheets/d/1Kv3MbgFSgtSDnEGkA2JacrSjunRu0umHeZCtcMeqO5E/export?format=csv&gid=…` | a row whose first cell is `Journal Title`, with `ISSN` and a date column | 6 h |
 | Archived log, `Added` (gid 0), `Withdrawn` (gid 1650882189), and the 2016 removals (gid 1678073646) | sheet `183mRBRqs2jOyP0qZWXN8dUd02D4vL0Mov_kgYF8HORM` | same; the third starts with `Journal Name` | never; it is frozen |
-| False claims | sheet `1Y_Sza4rPDkf-NNX9kwiErGrKeNTM75md9B63A_gVpaQ` | `Journal Title`; the update date is in a cell above it | 6 h |
+| False claims (gid 0) | sheet `1Y_Sza4rPDkf-NNX9kwiErGrKeNTM75md9B63A_gVpaQ` | `Journal Title`; the update date is in a cell above it | 6 h |
 
 **`SourceFile<T>` behavior**
 
 - **First use loads.** Concurrent callers join one load. The load has its own 60 s abort controller, so a caller who aborts stops waiting without ending it for the others.
-- **Waiting.** A first load is awaited for up to 20 s. A due re-check is awaited for up to 5 s, then the last good copy is served with its date while the load continues.
+- **Waiting.** A first load is awaited for up to 20 s. A due re-check is awaited for up to 5 s from its start, so later callers don't each wait again, then the last good copy is served with its date while the load continues.
 - **Ownership.** The store holds each load, records its failure as state, and aborts it in `teardown`. No promise is left unhandled.
-- **Validation before replacement.** Status 200; for sheets a `text/csv` content type; the header check; and at least 80% of the previous copy's rows. The CSV is served as `binary/octet-stream`, so its header row is the test. An HTML page fails both checks. A rejected refresh keeps the old copy.
+- **Validation before replacement.** Status 200; for sheets a `text/csv` content type; the header check; and at least one row, and at least 80% of the previous copy's rows. The withdrawn sheets also need their `Reason` column, and a dated sheet needs one date that can be read. A CSV row with no title, page URL, or date added rejects the file, because a skipped row would read as not listed. Any other blank or unreadable value (a publisher, a price that isn't `1200 USD`) is absent from its row, and more than 1% of rows unreadable in one column rejects the file as a changed format. The CSV is served as `binary/octet-stream`, so its header row is the test. An HTML page fails both checks. A rejected refresh keeps the old copy.
 - **After a failure**, the next attempt waits 30 s if there is no copy, 5 minutes if there is.
 - **Nothing is written to disk.**
 
@@ -670,8 +694,8 @@ The API rejects a URL over 4,097 characters (its server caps the request line at
 **Log parsing**
 
 - Locate the header row by its first cell. Its position differs per sheet.
-- ISSNs: `(\d{4})\s*[dash]?\s*(\d{3}[\dXx])`, not touching other digits. All matches in the cell are kept, since 211 archived cells hold a second one in parentheses. Cells also contain byte-order marks, line breaks, spaced dashes, and text such as `NO ISSN`.
-- Dates: `21-December-2026`, `9-Aug-2016`, and `9 August 2026` read as day, month, year. In `28/10/2016` or `8/15/2016` the part above 12 is the day; if both are 12 or less the date is unread. `Q1, 2014` is unread (91 rows, all in the archived log). An unread date keeps its text, and for ordering takes the date of the nearest dated row above it.
+- ISSNs: `(\d{4})\s*[dash]?\s*(\d{3}[\dXx])`, not touching other digits. All matches in the cell are kept, since 211 archived cells hold a second one in parentheses. Cells also contain byte-order marks, line breaks, spaced dashes, and text such as `NO ISSN`. Check digits aren't verified: 22 log and 4 false-claims ISSNs fail and are kept as written.
+- Dates: `21-December-2026`, `9-Aug-2016`, and `9 August 2026` read as day, month, year. In `28/10/2016` or `8/15/2016` the part above 12 is the day; if both are 12 or less the date is unread. `Q1, 2014` is unread (91 rows, all in the archived log). So is a date before 19 March 2014, the day the logs start, or after today: six archived rows have one by mistake, such as `28-September-2003` among rows of September 2023 and `12-Aug-0202`, and read as written they would order a withdrawal or an addition years too early. An unread date keeps its text, and for ordering takes the date of the nearest dated row above it, or the first date below it when none is above.
 - Reasons are stored verbatim and compared ignoring case: 34 spellings in the current log are 23 distinct reasons.
 - A row with a blank title keeps its ISSN and is matched by ISSN only.
 
@@ -700,9 +724,9 @@ One paragraph, under the 2,048 characters at which some clients cut it.
 - **Gates**
   - Before calling a journal unlisted: read `deferred` and `invalid_issns`, repeat anything `undetermined`, and pass the title if only an ISSN was given.
   - Before reporting a withdrawal: quote the reason, separate conduct from closure, check `candidates` and `listed_now` for the same journal under another ISSN, and credit the sheet.
-  - `title_matches: false`, or `ambiguous` with an unlisted ISSN: compare publisher and homepage before treating the two as one journal.
+  - `title_matches: false`, or `ambiguous` with an unlisted ISSN: compare publisher and ISSNs before treating the two as one journal.
   - A false-claims entry with status `listed` is a past claim, not a current one.
-  - A missing `added_on` means the addition predates the logs (March 2014), not that the journal was never added.
+  - A missing `added_on` on a withdrawn or removed journal usually means the addition predates the logs (March 2014). It says nothing about a journal that isn't listed.
   - Before reporting withdrawals for a country or subject: the logs record neither, so the country has to come from another source, by ISSN.
   - Before saying a venue is free: use `fees: none`, not `no_apc`, and check conference series on their own site.
   - Before comparing venue counts: they cover the sample, not the journal's output, and some journals deposit no articles.
@@ -728,84 +752,7 @@ Only `fetch` and the clock are faked.
 | Clock | `now()` plus Vitest fake timers | drives the pacer, retries, TTLs, and deadlines; no test sleeps |
 | Wiring | `initServices({ fetch?, now? })` in `setup()`; tool tests call it in `beforeEach` and `disposeServices()` in `afterEach` | |
 
-`check.ts` exports the decision function apart from the gathering, and `query-text.ts`, `filters.ts`, `paging.ts`, `batches.ts`, `csv-bytes.ts`, and the log parsers in `change-log.ts` are pure, so each is tested without a fake.
-
-## Implementation Order
-
-Four steps. Wave 1 comes first. Waves 2 and 3 depend only on wave 1 and run side by side in one working tree. Registration comes last. Every source file belongs to one step, and a later step reads an earlier step's files without editing them: a defect found there is reported, not patched in place.
-
-Source and tests have separate owners. A build wave writes nothing under `tests/`, with the one deletion noted in wave 1.
-
-**Wave 1: foundations**
-
-- Delete the scaffold's `echo*` files under `src/mcp-server/tools/`, `src/mcp-server/resources/`, and `src/mcp-server/prompts/`, and in the same step the six test files that import them: the five `echo*` files under `tests/` and `tests/smoke/definitions.smoke.test.ts`.
-- `src/index.ts`, registering `list_reference` alone. It leaves out `skills` and `instructions`, which name things that don't exist yet.
-- `src/config/server-config.ts`
-- `src/services/init-services.ts`
-- `src/services/http/`, `src/services/index-api/`, `src/services/files/`, and `src/services/reference/`, whole
-- `src/services/journals/`: `identifiers.ts`, `title-key.ts`, `vocabulary.ts`, `filters.ts`
-- `src/mcp-server/tools/definitions/`: the five underscore-prefixed files and `list-reference.tool.ts`
-- `OAJOURNALS_CLAMP_LIMITS` in `server.json`, `manifest.json`, `.claude-plugin/plugin.json`, `.codex-plugin/mcp.json`, and `.env.example`
-
-`list_reference` lands here because the other tools route to it and it exercises the file store.
-
-**Wave 2: checking, counts, and changes**
-
-- `src/services/journals/`: `check.ts`, `summary.ts`
-- `src/mcp-server/tools/definitions/`: `check-journals.tool.ts`, `summarize-journals.tool.ts`, `list-changes.tool.ts`
-
-**Wave 3: discovery and the skill**
-
-- `src/services/journals/venues.ts`
-- `src/mcp-server/tools/definitions/`: `search-journals.tool.ts`, `find-venues.tool.ts`, `search-articles.tool.ts`
-- `skills/open-access-journals-guide/SKILL.md`
-
-**Registration, after waves 2 and 3**
-
-- `src/index.ts`: the six remaining tools, `skills: 'skills'`, and `instructions`
-
-**While waves 2 and 3 share the tree**, each type-checks with `bunx tsc --noEmit --incremental false -p tsconfig.build.json`, reads only the errors in its own files, and formats only its own files. `bun run devcheck` rewrites files across the repository, so it runs after wave 1 and after registration, not between. `lint:mcp` finds definition files by name, so it covers a tool before it is registered.
-
-### Tests by step
-
-Tests mirror `src/` under `tests/`. The test author owns that directory and writes each set beside or after its step.
-
-**Wave 1**
-
-- `tests/helpers/`: the shared harness and trimmed upstream samples
-- query text: trailing backslash, unbalanced quote, lone `OR`, only-punctuation terms, dropped function words, parentheses, lowercase `or`, a closing-parenthesis injection, a field prefix, control characters
-- filters: several values on one filter; a value containing a comma against a comma-separated list; every unknown value named; each filter's clause and predicate agreeing on the same sample
-- `max_apc`: a price that matches only in another currency fails; a journal with no APC passes, except with `fees: apc`
-- URL length at 4,097 and 4,098
-- paging: a page spanning both halves of `best_match`; ties at one `created_date`; a post-filtered page resuming at the upstream row; a cursor from other inputs
-- control ISSNs: a lookup answered with `total: 0` fails instead of reading as a miss
-- files: two callers sharing one load; one aborting while the other succeeds; an HTML refresh keeping the old copy; the CSV skipped when its name is unchanged
-- the CSV reader: quoted commas, doubled quotes, line breaks in cells, a byte-order mark, multi-byte text
-- dates and ISSN cells in every form listed under Log parsing
-- both ORCID forms in the query
-- sparse records: no `apc.max`, no abstract, an author with no name, no link
-- clamping, and strict mode
-- `list_reference`: each topic, and its fallbacks before the CSV has loaded
-
-**Wave 2**
-
-- every row of the status table, as literal evidence in and status out
-- supersession: a later addition under either ISSN of an entry, the same day, an unread date, a snapshot after the withdrawal
-- a journal listed under its print ISSN, with a withdrawal and a false claim logged under its electronic one
-- every row of the missing-source table, and that `not_listed`, `title_unmatched`, and `removed_no_reason` never appear with a source unread
-- each guidance and notice line, and several joined
-- `summarize_journals`: a journal in several groups, `currency` medians, `fees` groups adding up to `journals`
-- `list_changes`: date bounds, unread dates, paging while new entries arrive, an incomplete live re-check
-
-**Wave 3**
-
-- `find_venues`: groups joined by a shared ISSN, discontinued journals left out, a cursor after the cached sample expired, a sample cut by the deadline
-- `search_journals` and `search_articles`: every zero-hit notice, `index_query` without the paging clauses
-- DOI lookup: input order, a DOI with two records, unmatched, invalid, and deferred DOIs
-
-**Every tool, with its wave:** both surfaces carry the same data, through `runToolContract`.
-
-**Registration:** a smoke test that all seven tools and the skill are registered, and that `instructions` stays under 2,048 characters.
+`check-decision.ts`, `query-text.ts`, `filters.ts`, `paging.ts`, `batches.ts`, `csv-bytes.ts`, and the log parsers in `change-log.ts` are pure, so each is tested without a fake. Tests mirror `src/` under `tests/`, and every tool is tested through `runToolContract` on both `structuredContent` and `content[]`.
 
 ## API Reference
 
@@ -851,7 +798,9 @@ Checked live on 22 December 2026.
 
 **Confirmed:** `index.license.exact`, `bibjson.publisher.name`, `bibjson.labels`, `bibjson.replaces.exact`, `bibjson.discontinued_date` with closed bounds, `index.title` (alternative titles included), `bibjson.journal.country.exact`, `bibjson.year` ranges.
 
-**Record sparsity** (700 journals, 600 articles): `apc.max` 37% of journals, `alternative_title` 38%, `pissn` 58%, `eissn` 95%, `institution` 45%, `last_full_review` 86%. Of articles, 95% have an abstract, 92% a month, 66% a start page, 86% any affiliation, and 13% any ORCID iD. In a sample of 200, 39 had no DOI. A few authors have no name.
+**Record sparsity** (700 journals, 600 articles): `apc.max` 37% of journals, `alternative_title` 38%, `pissn` 58%, `eissn` 95%, `institution` 45%, `last_full_review` 86%. Of articles, 95% have an abstract, 92% a month, 66% a start page, 86% any affiliation, and 13% any ORCID iD. In a sample of 200, 39 had no DOI. A few authors have no name, or a blank one, and some affiliations hold only whitespace; blanks are read as absent. `_exists_:field` is accepted in a query: no journal lacks a field the journal row requires, and no article lacks a journal title or its ISSNs.
+
+**CSV against live records** (229 journals, one for each country and language). Fees, prices, other charges, waiver, license, review process, and added date were equal in all of them, and weeks and copyright in all but one record edited since the file was made. `has_preservation` is true exactly when `Preservation Services` or `Preservation Service: national library` is filled; a filled preservation URL alone doesn't count. The CSV's `Subjects` leaves out a parent that the record lists beside its child, and any subject whose name is part of another path beside it: 57 journals lose "Science" next to "Social Sciences", or "Music" next to "Musical instruction and study". `LCC Codes` still holds the code, so the loader puts the path back.
 
 ## Measurements
 
@@ -861,11 +810,11 @@ Checked live on 22 December 2026.
 |:--|:--|:--|
 | CSV download, 26.1 MB, redirect included | 2.8 s | 2.9 s |
 | Parse 22 of 52 columns, 23,767 rows, by slicing decoded text | 111 ms, 44 MB retained | 168 ms, 174 MB retained |
-| The same from bytes, interned | 187 ms, 12 MB | 121 ms, 16 MB |
-| CSV rows with ISSN and title indexes | 200 ms, 17 MB | 139 ms, 27 MB |
-| All logs with indexes (35,759 entries) | 153 ms, 26 MB | 97 ms, 29 MB |
+| The same from bytes, interned, with ISSN, title, and subject indexes | 240 ms, 19 MB | 190 ms, 29 MB |
+| All logs and the false-claims list with indexes (35,759 entries) | 150 ms, 13 MB | 110 ms, 18 MB |
+| Word index over 42,416 distinct titles, built on first use | 58 ms, 5 MB | 40 ms, 11 MB |
 
-Sheets download in 0.3–1.8 s each, 2.5 MB together. All files in memory take 43 MB under Node and 56 MB under Bun.
+Sheets download in 0.3–1.8 s each, 2.5 MB together. All files in memory take 31 MB under Node and 47 MB under Bun, before the word index.
 
 | Request | URL length | Answer |
 |:--|:--|:--|
@@ -918,10 +867,11 @@ A venue search over 200 sampled articles took 4 article requests and 3 journal r
 23. **`record_url` names the DOAJ page.** The acronym stays out of identifiers.
 24. **No get tools and no SQL workspace.** Search rows already hold whole records, and the questions asked of the journal table are counts and medians over one or two groupings.
 25. **No file loads at startup.** A stdio session that only searches articles never downloads 26 MB.
+26. **Only identity is required of an upstream record.** Every current record fills the other fields, but one that didn't would otherwise fail every page holding it, or the whole CSV. A value left out is absent, passes no filter on that field, and forms its own `not recorded` group in counts.
 
 ## Known Limitations
 
-- The CSV is up to 30 days old, so titles, counts, and medians lag the live index.
+- The CSV can be a month old (31 days on 22 December 2026), so titles, counts, and medians lag the live index.
 - **Withdrawals can't be split by country, subject, or publisher.** The logs record a title, an ISSN, a date, and a reason, and DOAJ removes the journal and article records that held the rest. Additions can: `search_journals` with `country` and `added_since` covers those still listed.
 - Nine in ten withdrawal entries hold one ISSN. A journal checked by its other ISSN alone, never logged as an addition, reads as `not_listed` until its title is given.
 - The logs start on 19 March 2014. An earlier addition has no date once the journal is gone, and an earlier withdrawal leaves no record.
@@ -933,3 +883,4 @@ A venue search over 200 sampled articles took 4 article requests and 3 journal r
 - Author names are stored as deposited, so one person can appear under several forms.
 - Some articles carry future publication dates (11,672 dated 2027 or later), nearly all in the first half of the year.
 - Abbreviated journal titles aren't expanded.
+- The upstream answers a renamed filter field with zero matches. ISSN lookups are guarded by control ISSNs; searches, DOI lookups, and lookups with filters are not.

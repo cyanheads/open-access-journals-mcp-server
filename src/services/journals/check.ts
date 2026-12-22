@@ -1,0 +1,587 @@
+/**
+ * @fileoverview Checks a batch of journals: gathers what the live index, the
+ * change logs, and the journal file hold about each, and puts the decision into
+ * the shape callers see. Entries that ask the same share one answer, and every
+ * live lookup covers the whole batch.
+ * @module services/journals/check
+ */
+
+import {
+  type ChangeEntry,
+  type ChangeKind,
+  type ChangeLog,
+  LOG_SHEETS,
+} from '@/services/files/change-log.js';
+import { FALSE_CLAIMS_SHEET, type FalseClaimsList } from '@/services/files/false-claims.js';
+import type { FileStore, SourceRead } from '@/services/files/file-store.js';
+import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
+import { findTitlesContaining, TitleIndex } from '@/services/files/title-index.js';
+import type { IndexCall, IndexService, KeyLookup } from '@/services/index-api/index-service.js';
+import {
+  type JournalPolicy,
+  type JournalRow,
+  toJournalPolicy,
+  toJournalRow,
+} from '@/services/index-api/mappers.js';
+import type { JournalRecord } from '@/services/index-api/records.js';
+import {
+  type Candidate,
+  decide,
+  type Evidence,
+  guidanceFor,
+  type HistorySource,
+  type MatchedBy,
+  needsPredecessors,
+  newestFirst,
+  type RecordedRows,
+  recordIssns,
+  titleCandidate,
+  type Verdict,
+} from '@/services/journals/check-decision.js';
+import { normalizeIssn } from '@/services/journals/identifiers.js';
+import { titleKey } from '@/services/journals/title-key.js';
+import { countryName, languageName } from '@/services/journals/vocabulary.js';
+import type { JournalStatus } from '@/services/reference/topics.js';
+
+/** The most entries one call answers. A full result is about three times as long as a summary. */
+export const ENTRIES_PROCESSED = { full: 375, summary: 1_000 } as const;
+
+export type CheckDetail = keyof typeof ENTRIES_PROCESSED;
+
+/** Every source a check reads, by the name its results use. */
+export const CHECK_SOURCES = [
+  'live_index',
+  'predecessors',
+  'withdrawal_log',
+  'added_log',
+  'false_claims_list',
+  'journal_snapshot',
+] as const;
+
+export const DEFER_REASONS = ['over_cap', 'deadline', 'title_index_unavailable'] as const;
+
+export type DeferReason = (typeof DEFER_REASONS)[number];
+
+/** Titles suggested when no journal has exactly the one given. */
+const SIMILAR_TITLES = 5;
+
+const JOURNAL_SEARCH_URL = 'https://doaj.org/search/journals';
+const JOURNAL_FILE_URL = 'https://doaj.org/csv';
+
+/** One journal to check, as the caller wrote it. */
+export interface CheckEntry {
+  issns?: string[] | undefined;
+  title?: string | undefined;
+}
+
+export interface ArticleRecords {
+  count: number;
+  latest_added?: string;
+  snapshot_date: string;
+}
+
+export interface CheckedJournal extends JournalRow {
+  policy?: JournalPolicy & { article_records?: ArticleRecords };
+}
+
+export interface CheckedWithdrawal {
+  date?: string;
+  date_text?: string;
+  issns: string[];
+  reason?: string;
+  source_name: string;
+  source_url: string;
+  title?: string;
+}
+
+export interface CheckedFalseClaim {
+  list_updated?: string;
+  matched_by: 'issn' | 'title';
+  source_name: string;
+  source_url: string;
+  title?: string;
+}
+
+/** What every entry that asks the same is told. */
+interface Answer {
+  added_on?: string;
+  candidates?: Candidate[];
+  candidates_total?: number;
+  false_claim?: CheckedFalseClaim;
+  guidance?: string;
+  journal?: CheckedJournal;
+  matched_by?: MatchedBy;
+  status: JournalStatus;
+  title_matches?: boolean;
+  unchecked?: HistorySource[];
+  unmatched_issns?: string[];
+  withdrawals?: CheckedWithdrawal[];
+}
+
+export interface CheckResult extends Answer {
+  input: { issns?: string[]; title?: string };
+  /** Position in the list passed in, from 0. */
+  input_index: number;
+  invalid_issns?: string[];
+}
+
+export interface DeferredEntry extends Pick<CheckResult, 'input' | 'input_index'> {
+  reason: DeferReason;
+}
+
+export interface SourceCheck {
+  as_of?: string;
+  /** Whether all that this call needed of the source was read. */
+  checked: boolean;
+  name: (typeof CHECK_SOURCES)[number];
+  url?: string;
+}
+
+export interface CheckReport {
+  /** In input order, like `results`. */
+  deferred: DeferredEntry[];
+  results: CheckResult[];
+  sources: SourceCheck[];
+  /** The history sources that could not be read, for any entry. */
+  unread: HistorySource[];
+}
+
+/** What an entry asks, in the form it is looked up. */
+interface Question {
+  /** `titleKey` of the title. Absent when there is none, or nothing in it to compare. */
+  givenTitle?: string;
+  issns: readonly string[];
+}
+
+/** A question with what the files hold about it. */
+interface Case extends Question {
+  forIssns: RecordedRows;
+  forTitle: RecordedRows;
+  recordedTitles: ReadonlySet<string>;
+  /** ISSNs recorded under any title of {@link titlesOf}. */
+  titleIssns: readonly string[];
+  /** The entry's own withdrawals included. */
+  withdrawnUnderTitles: readonly ChangeEntry[];
+}
+
+/** The live records one call has read. */
+interface Listed {
+  lookup: KeyLookup<JournalRecord>;
+  /** By the titles the records themselves give. */
+  titles: TitleIndex<JournalRecord>;
+  unread: ReadonlySet<string>;
+}
+
+/** All the evidence but the successors, which are asked for only when they could matter. */
+type UndecidedEvidence = Omit<Evidence, 'successors'>;
+
+type Outcome = { answer: Answer } | { deferred: DeferReason };
+
+/**
+ * Checks at most `ENTRIES_PROCESSED[detail]` entries and defers the rest. An
+ * entry whose live lookups were not all answered is deferred too, and never
+ * reported as missing.
+ * @throws when no part of the live lookup could be read
+ */
+export async function checkJournals(
+  entries: readonly CheckEntry[],
+  detail: CheckDetail,
+  { files, index }: { files: FileStore; index: IndexService },
+  call: IndexCall,
+): Promise<CheckReport> {
+  const history = await readHistory(files, call);
+  const taken = entries.slice(0, ENTRIES_PROCESSED[detail]).map(readEntry);
+
+  const outcomes = new Map<string, Outcome>();
+  const cases = new Map<string, Case>();
+  for (const { id, question } of taken) {
+    if (cases.has(id) || outcomes.has(id)) continue;
+    // Most listed journals are found by title only through the journal file.
+    if (!history.snapshot && question.issns.length === 0 && question.givenTitle !== undefined) {
+      outcomes.set(id, { deferred: 'title_index_unavailable' });
+    } else {
+      cases.set(id, openCase(question, history));
+    }
+  }
+
+  const wanted = [...cases.values()].flatMap(({ issns, titleIssns }) => [...issns, ...titleIssns]);
+  const listed = readListed(await index.findJournalsByIssn(wanted, call));
+  const pending: { evidence: UndecidedEvidence; id: string; predecessors: readonly string[] }[] =
+    [];
+  for (const [id, opened] of cases) {
+    const evidence = gather(opened, listed, history);
+    if (evidence) pending.push({ evidence, id, predecessors: predecessorIssns(evidence) });
+    else outcomes.set(id, { deferred: 'deadline' });
+  }
+
+  const asked = pending.flatMap(({ predecessors }) => predecessors);
+  const successors = await index.findSuccessors(asked, call);
+  const unreadPredecessors = new Set(successors.unread);
+  for (const { evidence, id, predecessors } of pending) {
+    const complete: Evidence = {
+      ...evidence,
+      successors: distinctJournals(recordsHolding(predecessors, successors)),
+      unread: predecessors.some((issn) => unreadPredecessors.has(issn))
+        ? ['predecessors', ...evidence.unread]
+        : evidence.unread,
+    };
+    outcomes.set(id, { answer: answer(complete, history, detail) });
+  }
+
+  const results: CheckResult[] = [];
+  const deferred: DeferredEntry[] = [];
+  entries.forEach(({ issns, title }, input_index) => {
+    const input = { ...(issns && { issns }), ...(title && { title }) };
+    const processed = taken[input_index];
+    const outcome = processed && outcomes.get(processed.id);
+    if (!outcome) {
+      deferred.push({ input_index, input, reason: 'over_cap' });
+    } else if ('deferred' in outcome) {
+      deferred.push({ input_index, input, reason: outcome.deferred });
+    } else {
+      const { invalidIssns } = processed;
+      results.push({
+        input_index,
+        input,
+        ...outcome.answer,
+        ...(invalidIssns.length > 0 && { invalid_issns: invalidIssns }),
+      });
+    }
+  });
+
+  const today = call.ctx.timestamp.slice(0, 10);
+  return {
+    deferred,
+    results,
+    sources: [
+      {
+        name: 'live_index',
+        checked: listed.lookup.unread.length === 0,
+        ...(wanted.length > 0 && { as_of: today }),
+        url: JOURNAL_SEARCH_URL,
+      },
+      {
+        name: 'predecessors',
+        checked: successors.unread.length === 0,
+        ...(asked.length > 0 && { as_of: today }),
+        url: JOURNAL_SEARCH_URL,
+      },
+      ...history.sources,
+    ],
+    unread: [
+      ...(successors.unread.length > 0 ? (['predecessors'] as const) : []),
+      ...history.unread,
+    ],
+  };
+}
+
+/** The files, as far as they could be read. */
+interface History {
+  added: ChangeLog | undefined;
+  claims: FalseClaimsList | undefined;
+  snapshot: JournalSnapshot | undefined;
+  sources: readonly SourceCheck[];
+  unread: readonly HistorySource[];
+  withdrawn: ChangeLog | undefined;
+}
+
+async function readHistory(files: FileStore, { ctx, deadline }: IndexCall): Promise<History> {
+  const waitMs = deadline.remainingMs();
+  const [withdrawn, added, claims, snapshot] = await Promise.all([
+    files.withdrawalLog(ctx.signal, waitMs),
+    files.addedLog(ctx.signal, waitMs),
+    files.falseClaims(ctx.signal, waitMs),
+    files.journals(ctx.signal, waitMs),
+  ]);
+  return {
+    added: loadedData(added),
+    claims: loadedData(claims),
+    snapshot: loadedData(snapshot),
+    withdrawn: loadedData(withdrawn),
+    sources: [
+      { name: 'withdrawal_log', ...stateOf(withdrawn), ...currentSheet('withdrawn') },
+      { name: 'added_log', ...stateOf(added), ...currentSheet('added') },
+      { name: 'false_claims_list', ...stateOf(claims), url: FALSE_CLAIMS_SHEET.url },
+      { name: 'journal_snapshot', ...stateOf(snapshot), url: JOURNAL_FILE_URL },
+    ],
+    unread: [
+      ...(withdrawn.loaded ? [] : (['withdrawal_log'] as const)),
+      ...(added.loaded ? [] : (['added_log'] as const)),
+      ...(snapshot.loaded ? [] : (['journal_snapshot'] as const)),
+    ],
+  };
+}
+
+function loadedData<T>(read: SourceRead<T>): T | undefined {
+  return read.loaded ? read.data : undefined;
+}
+
+function stateOf(read: SourceRead<unknown>): Pick<SourceCheck, 'as_of' | 'checked'> {
+  return { checked: read.loaded, ...(read.loaded && read.asOf && { as_of: read.asOf }) };
+}
+
+/** The sheet of a log that still grows. A withdrawal from an older one links that sheet itself. */
+function currentSheet(change: ChangeKind): Pick<SourceCheck, 'url'> {
+  const [sheet] = LOG_SHEETS[change];
+  return sheet ? { url: sheet.url } : {};
+}
+
+function readEntry({ issns = [], title = '' }: CheckEntry) {
+  const valid = new Set<string>();
+  const invalidIssns: string[] = [];
+  for (const given of issns) {
+    const issn = normalizeIssn(given);
+    if (issn) valid.add(issn);
+    else invalidIssns.push(given);
+  }
+  const givenTitle = titleKey(title);
+  const question: Question = { issns: [...valid], ...(givenTitle && { givenTitle }) };
+  return { id: `${question.issns.join(' ')}\n${givenTitle}`, invalidIssns, question };
+}
+
+interface KeyedRows<T> {
+  get(key: string): readonly T[] | undefined;
+}
+
+/** Rows under any of the keys, each once. */
+function rowsUnder<T>(rows: KeyedRows<T> | undefined, keys: Iterable<string>): T[] {
+  return rows ? [...new Set(Array.from(keys, (key) => rows.get(key) ?? []).flat())] : [];
+}
+
+function recorded(
+  { added, snapshot, withdrawn }: History,
+  by: 'issns' | 'titles',
+  keys: Iterable<string>,
+): RecordedRows {
+  const wanted = [...keys];
+  return {
+    added: rowsUnder(added?.[by], wanted),
+    snapshot: rowsUnder(snapshot?.[by], wanted),
+    withdrawn: newestFirst(rowsUnder(withdrawn?.[by], wanted)),
+  };
+}
+
+function openCase(question: Question, history: History): Case {
+  const { givenTitle, issns } = question;
+  const forIssns = recorded(history, 'issns', issns);
+  const recordedTitles = new Set(
+    [
+      ...[...forIssns.added, ...forIssns.withdrawn].map((entry) => entry.title),
+      ...forIssns.snapshot.flatMap((row) => [row.title, row.alternativeTitle]),
+    ].flatMap((title) => (title && titleKey(title)) || []),
+  );
+  const underTitles = recorded(history, 'titles', titlesOf({ ...question, recordedTitles }));
+  return {
+    ...question,
+    forIssns,
+    forTitle: recorded(history, 'titles', givenTitle === undefined ? [] : [givenTitle]),
+    recordedTitles,
+    titleIssns: issnsOf(underTitles),
+    withdrawnUnderTitles: underTitles.withdrawn,
+  };
+}
+
+/** Keys of the title given and of every title recorded for the ISSNs. */
+function titlesOf({
+  givenTitle,
+  recordedTitles,
+}: Pick<Evidence, 'givenTitle' | 'recordedTitles'>): ReadonlySet<string> {
+  return new Set([...(givenTitle === undefined ? [] : [givenTitle]), ...recordedTitles]);
+}
+
+/** ISSNs the rows hold, without the few that a log misspells: no journal can be looked up by those. */
+function issnsOf({ added, snapshot, withdrawn }: RecordedRows): string[] {
+  const issns = [...snapshot, ...added, ...withdrawn].flatMap((row) => row.issns);
+  return [...new Set(issns.flatMap((issn) => normalizeIssn(issn) ?? []))];
+}
+
+function readListed(lookup: KeyLookup<JournalRecord>): Listed {
+  const titles = new TitleIndex<JournalRecord>();
+  for (const record of eachOnce([...lookup.found.values()].flat())) {
+    titles.add(record.bibjson.title, record);
+    if (record.bibjson.alternative_title) titles.add(record.bibjson.alternative_title, record);
+  }
+  return { lookup, titles, unread: new Set(lookup.unread) };
+}
+
+/** `undefined` when one of the entry's lookups was not answered. */
+function gather(
+  opened: Case,
+  live: Listed,
+  { snapshot, unread, withdrawn }: History,
+): UndecidedEvidence | undefined {
+  const { forIssns, forTitle, givenTitle, issns, recordedTitles, titleIssns } = opened;
+  if ([...issns, ...titleIssns].some((issn) => live.unread.has(issn))) return;
+
+  const listed = recordsHolding(issns, live.lookup);
+  const listedIds = new Set(listed.map((record) => record.id));
+  const sameTitle = eachOnce([
+    ...recordsHolding(titleIssns, live.lookup),
+    ...rowsUnder(live.titles, titlesOf(opened)),
+  ]).filter((record) => !listedIds.has(record.id));
+  const connected = new Set([...issns, ...[...listed, ...sameTitle].flatMap(recordIssns)]);
+  const answering = issns.length > 0 ? listed : sameTitle;
+  return {
+    forIssns,
+    forTitle,
+    ...(givenTitle !== undefined && { givenTitle }),
+    issns,
+    journalWithdrawals: newestFirst(rowsUnder(withdrawn?.issns, answering.flatMap(recordIssns))),
+    listed: distinctJournals(listed),
+    recordedTitles,
+    sameTitle: distinctJournals(sameTitle),
+    ...(snapshot && { snapshotDate: snapshot.date }),
+    titleWithdrawals: opened.withdrawnUnderTitles.filter(
+      (entry) => !entry.issns.some((issn) => connected.has(issn)),
+    ),
+    unread,
+  };
+}
+
+/** The ISSNs a successor would name, or none when no successor could change the answer. */
+function predecessorIssns(evidence: UndecidedEvidence): readonly string[] {
+  if (!needsPredecessors(evidence)) return [];
+  return evidence.issns.length > 0 ? evidence.issns : issnsOf(evidence.forTitle);
+}
+
+function recordsHolding(
+  issns: readonly string[],
+  { found }: KeyLookup<JournalRecord>,
+): JournalRecord[] {
+  return eachOnce(rowsUnder(found, issns));
+}
+
+/** By ID, because a journal whose two ISSNs fell into different requests was read twice. */
+function eachOnce(records: readonly JournalRecord[]): JournalRecord[] {
+  return [...new Map(records.map((record) => [record.id, record])).values()];
+}
+
+/**
+ * DOAJ can hold one journal as two records with the same ISSNs, as its journal
+ * file does for two of them. Counted apart, they would make it look ambiguous.
+ */
+function distinctJournals(records: readonly JournalRecord[]): JournalRecord[] {
+  const byIssns = new Map<string, JournalRecord>();
+  for (const record of records) {
+    const key = recordIssns(record).sort().join(' ') || record.id;
+    if (!byIssns.has(key)) byIssns.set(key, record);
+  }
+  return [...byIssns.values()];
+}
+
+function answer(evidence: Evidence, history: History, detail: CheckDetail): Answer {
+  const verdict = decide(evidence);
+  const { givenTitle } = evidence;
+  const { addedOn, journal, matchedBy, titleMatches, unmatchedIssns } = verdict;
+  const falseClaim = findFalseClaim(history.claims, evidence, verdict);
+  const guidance = guidanceFor(verdict, {
+    falseClaimBy: falseClaim?.matched_by,
+    titleGiven: givenTitle !== undefined,
+  });
+  const similar =
+    verdict.finding === 'title_unknown' && givenTitle !== undefined
+      ? findSimilarTitles(givenTitle, history)
+      : undefined;
+  const candidates = similar?.candidates ?? verdict.candidates;
+  // The verdict never waits for the journal file here, but the article counts come from it.
+  const lacksCounts = detail === 'full' && verdict.status === 'listed' && !history.snapshot;
+  const unchecked = new Set<HistorySource>([
+    ...verdict.unchecked,
+    ...(lacksCounts ? (['journal_snapshot'] as const) : []),
+  ]);
+  return {
+    status: verdict.status,
+    ...(matchedBy && { matched_by: matchedBy }),
+    ...(journal && { journal: describeJournal(journal, history.snapshot, detail) }),
+    ...(unmatchedIssns.length > 0 && { unmatched_issns: [...unmatchedIssns] }),
+    ...(titleMatches !== undefined && { title_matches: titleMatches }),
+    ...(candidates.length > 0 && { candidates: [...candidates] }),
+    ...(similar && { candidates_total: similar.total }),
+    ...(verdict.withdrawals.length > 0 && {
+      withdrawals: verdict.withdrawals.map(describeWithdrawal),
+    }),
+    ...(addedOn && { added_on: addedOn }),
+    ...(falseClaim && { false_claim: falseClaim }),
+    ...(unchecked.size > 0 && { unchecked: [...unchecked] }),
+    ...(guidance && { guidance }),
+  };
+}
+
+/**
+ * By ISSN when both sides have one. A title alone connects them only when the
+ * list or the caller gives no ISSN, because different journals share titles.
+ */
+function findFalseClaim(
+  claims: FalseClaimsList | undefined,
+  evidence: Evidence,
+  { journal, status }: Verdict,
+): CheckedFalseClaim | undefined {
+  const { issns } = evidence;
+  // A successor's own ISSNs say nothing about the journal that was asked about.
+  const held = status === 'listed' && journal ? recordIssns(journal) : [];
+  const [byIssn] = rowsUnder(claims?.issns, [...issns, ...held]);
+  const claim =
+    byIssn ??
+    rowsUnder(claims?.titles, titlesOf(evidence)).find(
+      (row) => issns.length === 0 || row.issns.length === 0,
+    );
+  if (!claims || !claim) return;
+  return {
+    ...(claim.title && { title: claim.title }),
+    matched_by: byIssn ? 'issn' : 'title',
+    ...(claims.updatedOn && { list_updated: claims.updatedOn }),
+    source_name: claims.sheet.name,
+    source_url: claims.sheet.url,
+  };
+}
+
+function findSimilarTitles(givenTitle: string, history: History) {
+  const indexes = [history.snapshot?.titles, history.added?.titles, history.withdrawn?.titles];
+  const { keys, total } = findTitlesContaining(
+    givenTitle,
+    indexes.filter((titles) => titles !== undefined),
+    SIMILAR_TITLES,
+  );
+  const candidates = keys.flatMap((key) => titleCandidate(recorded(history, 'titles', [key])));
+  return { candidates, total };
+}
+
+function describeJournal(
+  record: JournalRecord,
+  snapshot: JournalSnapshot | undefined,
+  detail: CheckDetail,
+): CheckedJournal {
+  const names = { countryName, languageName };
+  const row = toJournalRow(record, names);
+  if (detail === 'summary') return row;
+  const articles = rowsUnder(snapshot?.issns, recordIssns(record)).find(
+    ({ recordId }) => recordId === record.id,
+  )?.articleRecords;
+  return {
+    ...row,
+    policy: {
+      ...toJournalPolicy(record, names),
+      ...(snapshot &&
+        articles && {
+          article_records: {
+            count: articles.count,
+            ...(articles.latestAdded && { latest_added: articles.latestAdded.slice(0, 10) }),
+            snapshot_date: snapshot.date,
+          },
+        }),
+    },
+  };
+}
+
+function describeWithdrawal(entry: ChangeEntry): CheckedWithdrawal {
+  const { date, dateText, issns, reason, sheet, title } = entry;
+  return {
+    ...(date && { date }),
+    ...(dateText && { date_text: dateText }),
+    ...(reason && { reason }),
+    ...(title && { title }),
+    issns: [...issns],
+    source_name: sheet.name,
+    source_url: sheet.url,
+  };
+}

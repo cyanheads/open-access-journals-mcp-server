@@ -1,0 +1,950 @@
+/**
+ * @fileoverview The status decision by itself: literal evidence in, and the
+ * status, what is shown with it, and the advice out. The rows, their order, and
+ * the texts are those of the decision table in `docs/design.md`.
+ * @module tests/services/journals/check-decision.test
+ */
+
+import fc from 'fast-check';
+import { describe, expect, it } from 'vitest';
+import type { ChangeEntry } from '@/services/files/change-log.js';
+import type { SnapshotRow } from '@/services/files/snapshot-types.js';
+import { type JournalRecord, JournalRecordSchema } from '@/services/index-api/records.js';
+import {
+  type Candidate,
+  decide,
+  type Evidence,
+  guidanceFor,
+  HISTORY_SOURCES,
+  type MatchedBy,
+  type Verdict,
+} from '@/services/journals/check-decision.js';
+import { sparseRecord } from '../../helpers/simulated-index.js';
+
+const GIVEN = '0000-0019';
+const ALSO_GIVEN = '0000-0027';
+const OTHER = '0000-0035';
+const ANOTHER = '0000-0043';
+const FURTHER = '0000-0051';
+
+const FILE_DATE = '2026-11-21';
+const LISTED_ON = '2020-01-01';
+
+const SHEET = { gid: 0, id: 'log', name: 'A log', url: 'https://example.org/log' };
+
+function added(date: string, issns: readonly string[], title = 'Alpha'): ChangeEntry {
+  return { change: 'added', date, issns, orderDate: date, sheet: SHEET, title };
+}
+
+function withdrawn(date: string, issns: readonly string[], title = 'Alpha'): ChangeEntry {
+  return {
+    change: 'withdrawn',
+    date,
+    issns,
+    orderDate: date,
+    reason: 'Ceased publishing',
+    sheet: SHEET,
+    title,
+  };
+}
+
+/** The entry with a date that can't be read. It keeps its place, which is the date it had. */
+function undated({ date: _, ...entry }: ChangeEntry): ChangeEntry {
+  return { ...entry, dateText: '3/4/2021' };
+}
+
+function inFile(issns: readonly string[], fields: Partial<SnapshotRow> = {}): SnapshotRow {
+  return {
+    addedAt: '2015-01-01T00:00:00Z',
+    issns,
+    languages: [],
+    licenses: [],
+    preserved: false,
+    prices: [],
+    recordId: 'record',
+    reviewProcess: [],
+    subjectPaths: [],
+    title: 'Alpha',
+    ...fields,
+  };
+}
+
+function listedJournal(title: string, pissn: string, eissn?: string): JournalRecord {
+  return JournalRecordSchema.parse(sparseRecord(`${title} ${pissn}`, { eissn, pissn, title }));
+}
+
+/** How a listed journal is shown among candidates. */
+function listedAs(title: string, ...issns: string[]): Candidate {
+  return { added_on: LISTED_ON, issns, listed_now: true, title };
+}
+
+/** Evidence with its two groups of rows laid flat, everything left out being empty. */
+interface Held extends Partial<Omit<Evidence, 'forIssns' | 'forTitle' | 'recordedTitles'>> {
+  /** Rows holding one of the ISSNs. */
+  added?: ChangeEntry[];
+  inFile?: SnapshotRow[];
+  recordedTitles?: string[];
+  /** Rows under the title given. */
+  titleAdded?: ChangeEntry[];
+  titleInFile?: SnapshotRow[];
+  titleWithdrawn?: ChangeEntry[];
+  withdrawn?: ChangeEntry[];
+}
+
+function evidence({
+  added = [],
+  inFile = [],
+  recordedTitles = [],
+  titleAdded = [],
+  titleInFile = [],
+  titleWithdrawn = [],
+  withdrawn = [],
+  ...rest
+}: Held): Evidence {
+  return {
+    forIssns: { added, snapshot: inFile, withdrawn },
+    forTitle: { added: titleAdded, snapshot: titleInFile, withdrawn: titleWithdrawn },
+    issns: [],
+    journalWithdrawals: [],
+    listed: [],
+    recordedTitles: new Set(recordedTitles),
+    sameTitle: [],
+    snapshotDate: FILE_DATE,
+    successors: [],
+    titleWithdrawals: [],
+    unread: [],
+    ...rest,
+  };
+}
+
+/** An entry with one valid ISSN, for which the logs or the file record the title Alpha. */
+const withIssn = (held: Held): Evidence =>
+  evidence({ issns: [GIVEN], recordedTitles: ['alpha'], ...held });
+
+/** An entry with the title Alpha and no valid ISSN. */
+const withTitle = (held: Held): Evidence => evidence({ givenTitle: 'alpha', ...held });
+
+type Told = Omit<Partial<Verdict>, 'finding' | 'journal'> & { journal?: string };
+
+/** The verdict without its internal name, and with the journal by its title. */
+function told({ finding: _, journal, ...verdict }: Verdict): Told {
+  return { ...verdict, ...(journal && { journal: journal.bibjson.title }) };
+}
+
+const NOTHING_SHOWN: Told = { candidates: [], unchecked: [], unmatchedIssns: [], withdrawals: [] };
+
+describe('each row of the decision table', () => {
+  const past = withdrawn('2020-06-01', [GIVEN]);
+  const earlier = withdrawn('2018-06-01', [GIVEN]);
+  const elsewhere = withdrawn('2022-03-01', [ANOTHER]);
+
+  const rows: readonly (readonly [row: string, evidence: Evidence, told: Told])[] = [
+    ['1: no valid ISSN and no title', evidence({}), { status: 'invalid_input' }],
+    [
+      '2: the ISSNs are held by two listed journals',
+      withIssn({
+        issns: [GIVEN, OTHER],
+        listed: [listedJournal('Alpha', GIVEN, ALSO_GIVEN), listedJournal('Beta', OTHER)],
+      }),
+      {
+        candidates: [listedAs('Alpha', GIVEN, ALSO_GIVEN), listedAs('Beta', OTHER)],
+        status: 'ambiguous',
+      },
+    ],
+    [
+      '3: one listed journal, under one of the ISSNs given',
+      withIssn({
+        givenTitle: 'alpha',
+        issns: [GIVEN, OTHER],
+        journalWithdrawals: [withdrawn('2021-02-03', [ALSO_GIVEN]), past],
+        listed: [listedJournal('Alpha', GIVEN, ALSO_GIVEN)],
+        withdrawn: [past],
+      }),
+      {
+        journal: 'Alpha',
+        matchedBy: 'issn',
+        status: 'listed',
+        titleMatches: true,
+        unmatchedIssns: [OTHER],
+        withdrawals: [withdrawn('2021-02-03', [ALSO_GIVEN]), past],
+      },
+    ],
+    [
+      '3: one listed journal, and another one under the title given',
+      withIssn({
+        givenTitle: 'beta',
+        listed: [listedJournal('Alpha', GIVEN)],
+        sameTitle: [listedJournal('Beta', OTHER)],
+      }),
+      {
+        candidates: [listedAs('Beta', OTHER)],
+        journal: 'Alpha',
+        matchedBy: 'issn',
+        status: 'listed',
+        titleMatches: false,
+      },
+    ],
+    [
+      '4: a listed journal names one of the ISSNs as a predecessor',
+      withIssn({
+        added: [added('2016-01-01', [GIVEN])],
+        successors: [listedJournal('Beta', OTHER)],
+        withdrawn: [past],
+      }),
+      {
+        addedOn: '2016-01-01',
+        journal: 'Beta',
+        matchedBy: 'predecessor_issn',
+        status: 'continued',
+        withdrawals: [past],
+      },
+    ],
+    [
+      '4: several do',
+      withIssn({ successors: [listedJournal('Beta', OTHER), listedJournal('Gamma', ANOTHER)] }),
+      {
+        candidates: [listedAs('Beta', OTHER), listedAs('Gamma', ANOTHER)],
+        matchedBy: 'predecessor_issn',
+        status: 'continued',
+      },
+    ],
+    [
+      '5: withdrawn, and not listed again since',
+      withIssn({
+        added: [added('2019-04-05', [GIVEN])],
+        sameTitle: [listedJournal('Alpha', OTHER)],
+        withdrawn: [past, earlier],
+      }),
+      {
+        addedOn: '2019-04-05',
+        candidates: [listedAs('Alpha', OTHER)],
+        matchedBy: 'issn',
+        status: 'withdrawn',
+        withdrawals: [past, earlier],
+      },
+    ],
+    [
+      '6: listed journals have the title, under other ISSNs',
+      withIssn({
+        added: [added('2021-01-01', [GIVEN])],
+        sameTitle: [listedJournal('Alpha', OTHER), listedJournal('Alpha', ANOTHER)],
+        withdrawn: [past],
+      }),
+      {
+        addedOn: '2021-01-01',
+        candidates: [listedAs('Alpha', OTHER), listedAs('Alpha', ANOTHER)],
+        status: 'ambiguous',
+        withdrawals: [past],
+      },
+    ],
+    [
+      '7: added under the ISSN given, withdrawn under another',
+      withIssn({
+        added: [added('2021-01-01', [GIVEN])],
+        titleWithdrawals: [elsewhere],
+        withdrawn: [past],
+      }),
+      {
+        addedOn: '2021-01-01',
+        matchedBy: 'title',
+        status: 'withdrawn',
+        withdrawals: [elsewhere, past],
+      },
+    ],
+    [
+      '8: nothing found, and a source unread',
+      withIssn({
+        added: [added('2021-01-01', [GIVEN])],
+        unread: ['predecessors'],
+        withdrawn: [past],
+      }),
+      {
+        addedOn: '2021-01-01',
+        status: 'undetermined',
+        unchecked: ['predecessors'],
+        withdrawals: [past],
+      },
+    ],
+    [
+      '9: added once, and no withdrawal explains why it is gone',
+      withIssn({ added: [added('2021-01-01', [GIVEN])], withdrawn: [past] }),
+      {
+        addedOn: '2021-01-01',
+        matchedBy: 'issn',
+        status: 'removed_no_reason',
+        withdrawals: [past],
+      },
+    ],
+    [
+      '9: in the journal file, and in no log',
+      withIssn({ inFile: [inFile([GIVEN])] }),
+      { addedOn: '2015-01-01', matchedBy: 'issn', status: 'removed_no_reason' },
+    ],
+    [
+      '10: only the title is on record',
+      withIssn({
+        givenTitle: 'alpha',
+        recordedTitles: [],
+        titleAdded: [added('2016-01-01', [OTHER]), added('2014-05-01', [OTHER])],
+        titleWithdrawals: [withdrawn('2020-06-01', [OTHER])],
+        titleWithdrawn: [withdrawn('2020-06-01', [OTHER])],
+      }),
+      {
+        candidates: [
+          {
+            added_on: '2016-01-01',
+            issns: [OTHER],
+            listed_now: false,
+            title: 'Alpha',
+            withdrawn_on: '2020-06-01',
+          },
+        ],
+        status: 'ambiguous',
+      },
+    ],
+    [
+      '11: nothing on record',
+      withIssn({ givenTitle: 'alpha', recordedTitles: [] }),
+      { status: 'not_listed' },
+    ],
+    [
+      '12: one journal listed and another withdrawn under the title',
+      withTitle({
+        sameTitle: [listedJournal('Alpha', OTHER)],
+        titleAdded: [added('2016-01-01', [ANOTHER, FURTHER])],
+        titleWithdrawals: [withdrawn('2020-06-01', [ANOTHER])],
+      }),
+      {
+        candidates: [
+          listedAs('Alpha', OTHER),
+          {
+            added_on: '2016-01-01',
+            issns: [ANOTHER, FURTHER],
+            listed_now: false,
+            title: 'Alpha',
+            withdrawn_on: '2020-06-01',
+          },
+        ],
+        status: 'ambiguous',
+      },
+    ],
+    [
+      '12: two journals withdrawn under the title',
+      withTitle({
+        titleWithdrawals: [withdrawn('2021-01-01', [OTHER]), withdrawn('2020-01-01', [ANOTHER])],
+      }),
+      {
+        candidates: [
+          { issns: [OTHER], listed_now: false, title: 'Alpha', withdrawn_on: '2021-01-01' },
+          { issns: [ANOTHER], listed_now: false, title: 'Alpha', withdrawn_on: '2020-01-01' },
+        ],
+        status: 'ambiguous',
+      },
+    ],
+    [
+      '13: one listed journal has the title',
+      withTitle({
+        journalWithdrawals: [withdrawn('2018-01-01', [OTHER])],
+        sameTitle: [listedJournal('The Álpha', OTHER)],
+      }),
+      {
+        journal: 'The Álpha',
+        matchedBy: 'title',
+        status: 'listed',
+        titleMatches: true,
+        withdrawals: [withdrawn('2018-01-01', [OTHER])],
+      },
+    ],
+    [
+      '14: a listed journal continues the one recorded under the title',
+      withTitle({
+        successors: [listedJournal('Beta', OTHER)],
+        titleAdded: [added('2016-01-01', [ANOTHER])],
+        titleWithdrawals: [withdrawn('2020-06-01', [ANOTHER])],
+      }),
+      {
+        addedOn: '2016-01-01',
+        journal: 'Beta',
+        matchedBy: 'predecessor_issn',
+        status: 'continued',
+        withdrawals: [withdrawn('2020-06-01', [ANOTHER])],
+      },
+    ],
+    [
+      '14: several do',
+      withTitle({ successors: [listedJournal('Beta', OTHER), listedJournal('Gamma', FURTHER)] }),
+      {
+        candidates: [listedAs('Beta', OTHER), listedAs('Gamma', FURTHER)],
+        matchedBy: 'predecessor_issn',
+        status: 'continued',
+      },
+    ],
+    [
+      '15: one journal withdrawn under the title, in two entries that share an ISSN',
+      withTitle({
+        titleAdded: [added('2016-01-01', [OTHER])],
+        titleWithdrawals: [
+          withdrawn('2020-06-01', [OTHER, ANOTHER]),
+          withdrawn('2015-06-01', [ANOTHER]),
+        ],
+      }),
+      {
+        addedOn: '2016-01-01',
+        matchedBy: 'title',
+        status: 'withdrawn',
+        withdrawals: [
+          withdrawn('2020-06-01', [OTHER, ANOTHER]),
+          withdrawn('2015-06-01', [ANOTHER]),
+        ],
+      },
+    ],
+    [
+      '16: nothing found under the title, and a source unread',
+      withTitle({ titleAdded: [added('2016-01-01', [OTHER])], unread: ['withdrawal_log'] }),
+      { addedOn: '2016-01-01', status: 'undetermined', unchecked: ['withdrawal_log'] },
+    ],
+    [
+      '17: added under the title, and gone',
+      withTitle({ titleAdded: [added('2016-01-01', [OTHER])] }),
+      { addedOn: '2016-01-01', matchedBy: 'title', status: 'removed_no_reason' },
+    ],
+    [
+      '17: withdrawn under the title, added again, and gone',
+      withTitle({
+        titleAdded: [added('2021-01-01', [OTHER])],
+        titleWithdrawals: [withdrawn('2020-06-01', [OTHER])],
+      }),
+      {
+        addedOn: '2021-01-01',
+        matchedBy: 'title',
+        status: 'removed_no_reason',
+        withdrawals: [withdrawn('2020-06-01', [OTHER])],
+      },
+    ],
+    ['18: nothing under the title', withTitle({}), { status: 'title_unmatched' }],
+  ];
+
+  it.each(rows)('row %s', (_row, held, expected) => {
+    expect(told(decide(held))).toEqual({ ...NOTHING_SHOWN, ...expected });
+  });
+
+  it('leaves the date added to the journal or the candidates where they hold it', () => {
+    const own = { added: [added('2016-01-01', [GIVEN])] };
+    const under = { titleAdded: [added('2016-01-01', [GIVEN])] };
+    const [alpha, beta] = [listedJournal('Alpha', GIVEN), listedJournal('Beta', OTHER)];
+    const verdicts = [
+      decide(withIssn({ ...own, listed: [alpha, beta] })),
+      decide(withIssn({ ...own, listed: [alpha] })),
+      decide(withTitle({ ...under, sameTitle: [alpha, beta] })),
+      decide(withTitle({ ...under, sameTitle: [alpha] })),
+    ];
+    expect(verdicts.map(({ addedOn, status }) => [status, addedOn])).toEqual([
+      ['ambiguous', undefined],
+      ['listed', undefined],
+      ['ambiguous', undefined],
+      ['listed', undefined],
+    ]);
+  });
+
+  it('gives the latest addition any source dates', () => {
+    const log = [added('2019-01-01', [GIVEN]), undated(added('2024-01-01', [GIVEN]))];
+    const row = (addedAt: string) => inFile([GIVEN], { addedAt });
+    expect(decide(withIssn({ added: log })).addedOn).toBe('2019-01-01');
+    expect(decide(withIssn({ added: log, inFile: [row('2015-08-09T10:11:12Z')] })).addedOn).toBe(
+      '2019-01-01',
+    );
+    expect(decide(withIssn({ added: log, inFile: [row('2022-08-09T10:11:12Z')] })).addedOn).toBe(
+      '2022-08-09',
+    );
+  });
+});
+
+/**
+ * Rows 1 and 2, 2 and 3, and 11 and 12 can't both hold, because one needs what
+ * the other rules out. The last test stands at the border of the latter two.
+ */
+describe('the order of the rows', () => {
+  const listed = { listed: [listedJournal('Alpha', GIVEN)] };
+  const successor = { successors: [listedJournal('Beta', FURTHER)] };
+  const ownWithdrawal = { withdrawn: [withdrawn('2020-06-01', [GIVEN])] };
+  const sameTitle = { sameTitle: [listedJournal('Alpha', OTHER)] };
+  const wasAdded = { added: [added('2016-01-01', [GIVEN])] };
+  const titleWithdrawal = { titleWithdrawals: [withdrawn('2021-06-01', [ANOTHER])] };
+  const titleOnRecord = {
+    givenTitle: 'alpha',
+    titleWithdrawn: [withdrawn('2015-06-01', [ANOTHER])],
+  };
+  const titleWasAdded = { titleAdded: [added('2016-01-01', [ANOTHER])] };
+  const sourceUnread: Held = { unread: ['added_log'] };
+
+  it.each<readonly [string, Evidence, Told]>([
+    ['3 before 4', withIssn({ ...listed, ...successor }), { matchedBy: 'issn', status: 'listed' }],
+    ['4 before 5', withIssn({ ...successor, ...ownWithdrawal }), { status: 'continued' }],
+    ['5 before 6', withIssn({ ...ownWithdrawal, ...sameTitle }), { status: 'withdrawn' }],
+    [
+      '6 before 7',
+      withIssn({ ...sameTitle, ...wasAdded, ...titleWithdrawal }),
+      { status: 'ambiguous' },
+    ],
+    [
+      '7 before 8',
+      withIssn({ ...wasAdded, ...titleWithdrawal, ...sourceUnread }),
+      { matchedBy: 'title', status: 'withdrawn', unchecked: ['added_log'] },
+    ],
+    ['8 before 9', withIssn({ ...sourceUnread, ...wasAdded }), { status: 'undetermined' }],
+    ['8 before 10', withIssn({ ...sourceUnread, ...titleOnRecord }), { status: 'undetermined' }],
+    ['9 before 10', withIssn({ ...wasAdded, ...titleOnRecord }), { status: 'removed_no_reason' }],
+    ['10 before 11', withIssn(titleOnRecord), { status: 'ambiguous' }],
+    ['12 before 13', withTitle({ ...sameTitle, ...titleWithdrawal }), { status: 'ambiguous' }],
+    [
+      '13 before 14',
+      withTitle({ ...sameTitle, ...successor }),
+      { matchedBy: 'title', status: 'listed' },
+    ],
+    ['14 before 15', withTitle({ ...successor, ...titleWithdrawal }), { status: 'continued' }],
+    [
+      '15 before 16',
+      withTitle({ ...titleWithdrawal, ...sourceUnread }),
+      { status: 'withdrawn', unchecked: ['added_log'] },
+    ],
+    ['16 before 17', withTitle({ ...sourceUnread, ...titleWasAdded }), { status: 'undetermined' }],
+    ['17 before 18', withTitle(titleWasAdded), { status: 'removed_no_reason' }],
+  ])('row %s', (_pair, held, expected) => {
+    expect(told(decide(held))).toMatchObject(expected);
+  });
+
+  it('tells rows apart where no evidence fits both', () => {
+    const two = [listedJournal('Alpha', GIVEN), listedJournal('Beta', OTHER)];
+    const namingOne = withIssn({ givenTitle: 'alpha', issns: [GIVEN, OTHER], listed: two });
+    expect(decide(namingOne).status, 'the title picks one of two journals').toBe('ambiguous');
+
+    const underTitle = { givenTitle: 'alpha', ...sameTitle };
+    expect(decide(withIssn(underTitle)).status, 'an ISSN beside a listed title').toBe('ambiguous');
+    expect(decide(withTitle(underTitle)).status, 'the listed title alone').toBe('listed');
+  });
+});
+
+describe('a withdrawal that later evidence overrules', () => {
+  const gone = withdrawn('2020-06-01', [GIVEN]);
+
+  it.each<readonly [string, Held, string]>([
+    ['added the day after', { added: [added('2020-06-02', [GIVEN])] }, 'removed_no_reason'],
+    [
+      'added later under the other ISSN given',
+      { added: [added('2021-01-01', [ALSO_GIVEN])], issns: [GIVEN, ALSO_GIVEN] },
+      'removed_no_reason',
+    ],
+    ['added the same day', { added: [added('2020-06-01', [GIVEN])] }, 'withdrawn'],
+    ['added before', { added: [added('2020-05-31', [GIVEN])] }, 'withdrawn'],
+    [
+      'added later, on a date that cannot be read',
+      { added: [undated(added('2021-01-01', [GIVEN]))] },
+      'withdrawn',
+    ],
+    ['in a journal file of a later day', { inFile: [inFile([GIVEN])] }, 'removed_no_reason'],
+    [
+      'in a journal file of the same day',
+      { inFile: [inFile([GIVEN])], snapshotDate: '2020-06-01' },
+      'withdrawn',
+    ],
+    [
+      'in a journal file of an earlier day',
+      { inFile: [inFile([GIVEN])], snapshotDate: '2020-05-31' },
+      'withdrawn',
+    ],
+    ['not in the later journal file', {}, 'withdrawn'],
+  ])('%s', (_when, held, status) => {
+    expect(told(decide(withIssn({ ...held, withdrawn: [gone] })))).toMatchObject({
+      status,
+      withdrawals: [gone],
+    });
+  });
+
+  it.each([
+    ['added after its place in the log', '2020-06-02', 'removed_no_reason'],
+    ['added before its place in the log', '2020-05-31', 'withdrawn'],
+  ])('one whose own date cannot be read: %s', (_when, date, status) => {
+    const held = { added: [added(date, [GIVEN])], withdrawn: [undated(gone)] };
+    expect(decide(withIssn(held)).status).toBe(status);
+  });
+
+  it('asks only about the newest withdrawal', () => {
+    const held = { added: [added('2019-01-01', [GIVEN])] };
+    const before = withdrawn('2018-01-01', [GIVEN]);
+    expect(decide(withIssn({ ...held, withdrawn: [gone, before] })).status).toBe('withdrawn');
+    expect(decide(withIssn({ ...held, withdrawn: [before] })).status).toBe('removed_no_reason');
+  });
+
+  it.each<readonly [string, Held, string]>([
+    ['added the day after', { titleAdded: [added('2020-06-02', [GIVEN])] }, 'removed_no_reason'],
+    ['added the same day', { titleAdded: [added('2020-06-01', [GIVEN])] }, 'withdrawn'],
+    [
+      'added later, on a date that cannot be read',
+      { titleAdded: [undated(added('2021-01-01', [GIVEN]))] },
+      'withdrawn',
+    ],
+    ['in a journal file of a later day', { titleInFile: [inFile([GIVEN])] }, 'removed_no_reason'],
+  ])('for an entry with a title alone: %s', (_when, held, status) => {
+    const found = { ...held, titleWithdrawals: [gone], titleWithdrawn: [gone] };
+    expect(decide(withTitle(found)).status).toBe(status);
+  });
+
+  describe('logged under the same title and another ISSN', () => {
+    const elsewhere = withdrawn('2020-06-01', [OTHER]);
+
+    it.each<readonly [string, Held, string]>([
+      ['added the same day', { added: [added('2020-06-01', [GIVEN])] }, 'withdrawn'],
+      ['added the day after', { added: [added('2020-06-02', [GIVEN])] }, 'removed_no_reason'],
+      [
+        'added later, on a date that cannot be read',
+        { added: [undated(added('2021-01-01', [GIVEN]))] },
+        'withdrawn',
+      ],
+      [
+        'still in a journal file of a later day',
+        { inFile: [inFile([GIVEN])] },
+        'removed_no_reason',
+      ],
+      [
+        'in a journal file of an earlier day',
+        { inFile: [inFile([GIVEN])], snapshotDate: '2020-05-31' },
+        'withdrawn',
+      ],
+      ['never added', {}, 'not_listed'],
+    ])('%s', (_when, held, status) => {
+      expect(decide(withIssn({ ...held, titleWithdrawals: [elsewhere] })).status).toBe(status);
+    });
+
+    it('counts only under a title recorded for the ISSN, not under the one given', () => {
+      const held = {
+        added: [added('2019-01-01', [GIVEN], 'Alpha')],
+        givenTitle: 'beta',
+        titleWithdrawals: [withdrawn('2020-06-01', [OTHER], 'Beta')],
+      };
+      expect(told(decide(withIssn(held)))).toMatchObject({
+        status: 'removed_no_reason',
+        withdrawals: [],
+      });
+    });
+  });
+});
+
+describe('entries of one journal under a title', () => {
+  it('are joined by a third entry that shares an ISSN with both', () => {
+    const [first, second] = [withdrawn('2021-01-01', [OTHER]), withdrawn('2020-01-01', [ANOTHER])];
+    const both = withdrawn('2019-01-01', [OTHER, ANOTHER]);
+    expect(decide(withTitle({ titleWithdrawals: [first, second] })).status).toBe('ambiguous');
+    expect(decide(withTitle({ titleWithdrawals: [first, second, both] })).status).toBe('withdrawn');
+  });
+
+  it('make one candidate, described by the journal file where it can be', () => {
+    const { candidates } = decide(
+      withIssn({
+        givenTitle: 'alpha',
+        titleAdded: [added('2016-01-01', [OTHER])],
+        titleInFile: [
+          inFile([OTHER, ANOTHER], {
+            addedAt: '2024-02-03T04:05:06Z',
+            alternativeTitle: 'Alpha Letters',
+            publisher: 'Placeholder Press',
+            title: 'ALPHA',
+          }),
+        ],
+        titleWithdrawn: [withdrawn('2023-01-01', [OTHER]), withdrawn('2022-01-01', [FURTHER])],
+      }),
+    );
+    expect(candidates).toEqual([
+      {
+        added_on: '2024-02-03',
+        alternative_title: 'Alpha Letters',
+        issns: [OTHER, ANOTHER],
+        listed_now: false,
+        publisher: 'Placeholder Press',
+        title: 'ALPHA',
+        withdrawn_on: '2023-01-01',
+      },
+      { issns: [FURTHER], listed_now: false, title: 'Alpha', withdrawn_on: '2022-01-01' },
+    ]);
+  });
+});
+
+describe('any evidence at all', () => {
+  const ABSENT: readonly string[] = ['not_listed', 'title_unmatched', 'removed_no_reason'];
+
+  const day = fc.constantFrom('2016-05-09', '2020-06-01', FILE_DATE, '2026-12-01');
+  const issns = fc.subarray([GIVEN, ALSO_GIVEN, OTHER, ANOTHER]);
+  const title = fc.constantFrom('Alpha', 'Beta');
+  const entries = (make: typeof added) =>
+    fc.array(
+      fc
+        .tuple(day, issns, title, fc.boolean())
+        .map(([date, held, name, readable]) =>
+          readable ? make(date, held, name) : undated(make(date, held, name)),
+        ),
+      { maxLength: 3, minLength: 1 },
+    );
+  const fileRows = fc.array(
+    fc
+      .tuple(day, issns, title)
+      .map(([date, held, name]) => inFile(held, { addedAt: `${date}T01:02:03Z`, title: name })),
+    { maxLength: 2, minLength: 1 },
+  );
+  const journals = fc.subarray(
+    [listedJournal('Alpha', GIVEN), listedJournal('Beta', OTHER), listedJournal('Alpha', ANOTHER)],
+    { maxLength: 2, minLength: 1 },
+  );
+  /** Mostly nothing, since only an entry with little on record can be called absent. */
+  const mostlyNone = <T>(some: fc.Arbitrary<T[]>) =>
+    fc.oneof({ arbitrary: fc.constant<T[]>([]), weight: 4 }, { arbitrary: some, weight: 1 });
+
+  const anyEvidence = fc
+    .record({
+      added: mostlyNone(entries(added)),
+      givenTitle: fc.constantFrom(undefined, 'alpha', 'beta'),
+      inFile: mostlyNone(fileRows),
+      issns: fc.constantFrom([], [GIVEN], [GIVEN, ALSO_GIVEN]),
+      journalWithdrawals: mostlyNone(entries(withdrawn)),
+      listed: mostlyNone(journals),
+      recordedTitles: fc.subarray(['alpha', 'beta']),
+      sameTitle: mostlyNone(journals),
+      successors: mostlyNone(journals),
+      titleAdded: mostlyNone(entries(added)),
+      titleInFile: mostlyNone(fileRows),
+      titleWithdrawals: mostlyNone(entries(withdrawn)),
+      titleWithdrawn: mostlyNone(entries(withdrawn)),
+      withdrawn: mostlyNone(entries(withdrawn)),
+    })
+    .map(({ givenTitle, ...held }) =>
+      evidence({ ...held, ...(givenTitle !== undefined && { givenTitle }) }),
+    );
+  const someSources = fc.subarray([...HISTORY_SOURCES], { minLength: 1 });
+
+  it('reaches every status that says a journal is absent, once all sources are read', () => {
+    const drawn = fc.sample(anyEvidence, { numRuns: 1_000, seed: 20_261_222 });
+    const statuses = new Set<string>(drawn.map((held) => decide(held).status));
+    expect(ABSENT.filter((status) => !statuses.has(status))).toEqual([]);
+    expect(statuses).not.toContain('undetermined');
+  });
+
+  it('never makes a journal absent while a source is unread', () => {
+    fc.assert(
+      fc.property(anyEvidence, someSources, (held, unread) => {
+        const { status, unchecked } = decide({ ...held, unread });
+        expect(ABSENT).not.toContain(status);
+        if (status === 'undetermined') expect(unchecked).toEqual(unread);
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it('gives the answer it would have given with all sources read, or none', () => {
+    fc.assert(
+      fc.property(anyEvidence, someSources, (held, unread) => {
+        expect([decide(held).status, 'undetermined']).toContain(decide({ ...held, unread }).status);
+      }),
+      { numRuns: 500 },
+    );
+  });
+});
+
+/** The advice, word for word, in the order it is given. */
+const ADVICE = {
+  byTitleOnly: 'Matched by title only. Pass an ISSN to confirm this is the journal you mean.',
+  pastWithdrawal:
+    "Listed now. DOAJ's log also records a past withdrawal, kept in withdrawals with its date and reason.",
+  strangeWithdrawal:
+    "The withdrawal is for an ISSN that is not on this journal's record. Compare its title before treating the two as one journal.",
+  otherTitle:
+    'DOAJ lists this journal under a different title from the one given. Check that it is the journal you mean.',
+  continued:
+    'The journal given is not listed itself. A listed journal records it as a predecessor: journal holds that successor, or candidates when there are several.',
+  withdrawn:
+    'Read the reason before drawing a conclusion: some concern publishing practice, others a closed journal, a dead website, or a missed reapplication deadline.',
+  withdrawnUnderTitle:
+    'The withdrawal is logged under the same title and another ISSN, shown in withdrawals.',
+  withdrawnBesideListed:
+    'A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.',
+  removed:
+    'DOAJ listed this journal once and does not now, and no logged withdrawal explains the removal. Report it as no longer listed, with no reason recorded.',
+  undetermined:
+    'Not found as listed, but withdrawal_log could not be read, so an earlier listing or a withdrawal is not ruled out. Call oajournals_check_journals again in a minute.',
+  notListed:
+    "DOAJ's index, and its logs since March 2014, hold no record of any ISSN given. DOAJ lists only fully open-access journals that applied and were accepted, so this is not evidence of a predatory or low-quality journal.",
+  notListedNoTitle:
+    "Most log entries hold only one of a journal's ISSNs. To rule out the other, call oajournals_check_journals with the title.",
+  titleUnmatched:
+    "No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.",
+  issnsOfSeveral:
+    'The ISSNs given belong to different listed journals, shown in candidates. Call oajournals_check_journals with one journal per entry.',
+  titleListedElsewhere:
+    'No ISSN given is listed, but candidates holds listed journals with the same title. Compare publisher and ISSNs: it may be the same journal under a new ISSN, or another journal with that name.',
+  titleRecordedElsewhere:
+    'DOAJ has no record of any ISSN given, but holds the title under the ISSNs in candidates. If it is the same journal, call oajournals_check_journals with one of those.',
+  titleOfSeveral:
+    'More than one journal has this title. Compare publisher and ISSNs in candidates, then call oajournals_check_journals with one ISSN.',
+  invalid: 'Give a title, or an ISSN of eight characters whose last is a valid check digit.',
+  listedOnFalseList: "DOAJ's false-claims list includes past claims. This journal is listed now.",
+  onFalseList:
+    "DOAJ's false-claims list names this journal as claiming, now or in the past, to be listed when it was not. The list gives no date for the claim.",
+  falseClaimByTitle:
+    'The false-claims entry matches by title only, so confirm that it is the same journal.',
+} as const;
+
+describe('guidance', () => {
+  const alpha = listedJournal('Alpha', GIVEN, ALSO_GIVEN);
+  const listed = { listed: [alpha] };
+  const own = withdrawn('2020-06-01', [GIVEN]);
+  const wasAdded = { added: [added('2016-01-01', [GIVEN])] };
+  const elsewhere = { titleWithdrawals: [withdrawn('2021-06-01', [OTHER])] };
+
+  const cases: readonly (readonly [
+    when: string,
+    evidence: Evidence,
+    lines: readonly (keyof typeof ADVICE)[],
+    falseClaimBy?: MatchedBy,
+  ])[] = [
+    ['nothing to add', withIssn({ ...listed, givenTitle: 'alpha' }), []],
+    ['listed by title', withTitle({ sameTitle: [alpha] }), ['byTitleOnly']],
+    [
+      'listed after a withdrawal',
+      withIssn({ ...listed, journalWithdrawals: [own], withdrawn: [own] }),
+      ['pastWithdrawal'],
+    ],
+    [
+      'listed after a withdrawal under its other ISSN',
+      withIssn({ ...listed, journalWithdrawals: [withdrawn('2020-06-01', [ALSO_GIVEN])] }),
+      ['pastWithdrawal'],
+    ],
+    [
+      'listed beside a withdrawal under an ISSN it does not hold',
+      withIssn({ ...listed, issns: [GIVEN, OTHER], withdrawn: [withdrawn('2020-06-01', [OTHER])] }),
+      ['strangeWithdrawal'],
+    ],
+    [
+      'listed, with withdrawals under both kinds of ISSN',
+      withIssn({
+        ...listed,
+        issns: [GIVEN, OTHER],
+        withdrawn: [withdrawn('2021-06-01', [OTHER]), own],
+      }),
+      ['pastWithdrawal'],
+    ],
+    ['listed under another title', withIssn({ ...listed, givenTitle: 'beta' }), ['otherTitle']],
+    ['continued', withIssn({ successors: [alpha] }), ['continued']],
+    ['continued, by title', withTitle({ successors: [alpha] }), ['continued']],
+    ['withdrawn', withIssn({ withdrawn: [own] }), ['withdrawn']],
+    ['withdrawn, by title', withTitle({ titleWithdrawals: [own] }), ['withdrawn']],
+    [
+      'withdrawn under another ISSN',
+      withIssn({ ...wasAdded, ...elsewhere }),
+      ['withdrawn', 'withdrawnUnderTitle'],
+    ],
+    [
+      'withdrawn beside a listed journal of that title',
+      withIssn({ sameTitle: [listedJournal('Alpha', OTHER)], withdrawn: [own] }),
+      ['withdrawn', 'withdrawnBesideListed'],
+    ],
+    ['removed', withIssn(wasAdded), ['removed']],
+    ['removed, by title', withTitle({ titleAdded: wasAdded.added }), ['removed']],
+    ['undetermined', withIssn({ unread: ['withdrawal_log'] }), ['undetermined']],
+    ['undetermined, by title', withTitle({ unread: ['withdrawal_log'] }), ['undetermined']],
+    ['not listed, with a title', withIssn({ givenTitle: 'alpha' }), ['notListed']],
+    ['not listed, without one', withIssn({}), ['notListed', 'notListedNoTitle']],
+    ['title unmatched', withTitle({}), ['titleUnmatched']],
+    [
+      'ISSNs of two listed journals',
+      withIssn({ issns: [GIVEN, OTHER], listed: [alpha, listedJournal('Beta', OTHER)] }),
+      ['issnsOfSeveral'],
+    ],
+    [
+      'the title listed under other ISSNs',
+      withIssn({ sameTitle: [listedJournal('Alpha', OTHER)] }),
+      ['titleListedElsewhere'],
+    ],
+    [
+      'the title on record under other ISSNs',
+      withIssn({ givenTitle: 'alpha', titleAdded: [added('2016-01-01', [OTHER])] }),
+      ['titleRecordedElsewhere'],
+    ],
+    [
+      'several journals with the title',
+      withTitle({ sameTitle: [alpha, listedJournal('Alpha', OTHER)] }),
+      ['titleOfSeveral'],
+    ],
+    ['nothing usable', evidence({}), ['invalid']],
+    ['listed, and on the false-claims list', withIssn(listed), ['listedOnFalseList'], 'issn'],
+    [
+      'listed by title, after a withdrawal and a false claim',
+      withTitle({ journalWithdrawals: [own], sameTitle: [alpha] }),
+      ['byTitleOnly', 'pastWithdrawal', 'listedOnFalseList', 'falseClaimByTitle'],
+      'title',
+    ],
+    [
+      'listed by title, under a title its record no longer gives',
+      withTitle({ sameTitle: [listedJournal('Beta', OTHER)] }),
+      ['byTitleOnly', 'otherTitle'],
+    ],
+    [
+      'listed under another title, beside a strange withdrawal and a false claim',
+      withIssn({
+        ...listed,
+        givenTitle: 'beta',
+        issns: [GIVEN, OTHER],
+        withdrawn: [withdrawn('2020-06-01', [OTHER])],
+      }),
+      ['strangeWithdrawal', 'otherTitle', 'listedOnFalseList'],
+      'issn',
+    ],
+    [
+      'continued, and on the false-claims list',
+      withIssn({ successors: [alpha] }),
+      ['continued', 'onFalseList'],
+      'issn',
+    ],
+    [
+      'withdrawn under another ISSN, and a false claim by title',
+      withIssn({ ...wasAdded, ...elsewhere }),
+      ['withdrawn', 'withdrawnUnderTitle', 'onFalseList', 'falseClaimByTitle'],
+      'title',
+    ],
+    [
+      'withdrawn beside a listed journal, and on the false-claims list',
+      withIssn({ sameTitle: [listedJournal('Alpha', OTHER)], withdrawn: [own] }),
+      ['withdrawn', 'withdrawnBesideListed', 'onFalseList'],
+      'issn',
+    ],
+    [
+      'not listed, without a title, and on the false-claims list',
+      withIssn({}),
+      ['notListed', 'notListedNoTitle', 'onFalseList'],
+      'issn',
+    ],
+    [
+      'title unmatched, and on the false-claims list',
+      withTitle({}),
+      ['titleUnmatched', 'onFalseList', 'falseClaimByTitle'],
+      'title',
+    ],
+    [
+      'undetermined, and on the false-claims list',
+      withIssn({ unread: ['withdrawal_log'] }),
+      ['undetermined', 'onFalseList'],
+      'issn',
+    ],
+  ];
+
+  for (const [when, held, lines, falseClaimBy] of cases) {
+    it(when, () => {
+      const titleGiven = held.givenTitle !== undefined;
+      expect(guidanceFor(decide(held), { falseClaimBy, titleGiven })).toBe(
+        lines.map((line) => ADVICE[line]).join(' '),
+      );
+    });
+  }
+
+  it('names every source that could not be read', () => {
+    const held = withIssn({ unread: [...HISTORY_SOURCES] });
+    const guidance = guidanceFor(decide(held), { titleGiven: false });
+    for (const source of HISTORY_SOURCES) expect(guidance).toContain(source);
+  });
+});

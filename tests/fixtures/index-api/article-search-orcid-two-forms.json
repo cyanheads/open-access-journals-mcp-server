@@ -1,0 +1,91 @@
+{
+  "total": 2,
+  "page": 1,
+  "pageSize": 10,
+  "timestamp": "2026-12-22T12:29:44.018233Z",
+  "query": "bibjson.author.orcid_id.exact:(\"https\\://orcid.org/0000-0002-1825-0097\" OR \"http\\://orcid.org/0000-0002-1825-0097\")",
+  "results": [
+    {
+      "last_updated": "2026-12-03T18:51:35Z",
+      "bibjson": {
+        "identifier": [
+          { "id": "2369-3762", "type": "eissn" },
+          { "id": "10.5555/Example.94491", "type": "doi" }
+        ],
+        "abstract": "Background: An invented abstract about teaching.\n\nResults: Invented as well.",
+        "author": [
+          { "name": "Marisol Quennell", "orcid_id": "https://orcid.org/0000-0002-1825-0097" },
+          {
+            "affiliations": ["Department of Imaginary Studies, University of Example, Brazil"],
+            "name": "Tobias Ferrand-Oyelaran",
+            "orcid_id": "https://orcid.org/0000-0000-0000-0001"
+          }
+        ],
+        "end_page": "e94491",
+        "journal": {
+          "volume": "12",
+          "country": "CA",
+          "issns": ["2369-3762"],
+          "publisher": "JMIR Publications",
+          "language": ["EN"],
+          "title": "JMIR Medical Education"
+        },
+        "link": [
+          {
+            "content_type": "{'x': 'http://www.crossref.org/schema/5.3.1', 'j': 'http://www.ncbi.nlm.nih.gov/JATS1'}",
+            "type": "fulltext",
+            "url": "https://example.org/2026/1/e94491"
+          }
+        ],
+        "month": "11",
+        "start_page": "e94491",
+        "subject": [
+          { "code": "LC8-6691", "scheme": "LCC", "term": "Special aspects of education" }
+        ],
+        "title": "An Invented Study of Medical Teaching",
+        "year": "2026"
+      },
+      "id": "a0000000000000000000000000000001",
+      "created_date": "2026-12-03T18:51:35Z"
+    },
+    {
+      "last_updated": "2022-03-29T15:40:59Z",
+      "bibjson": {
+        "identifier": [
+          { "id": "2641-3337", "type": "eissn" },
+          { "id": "10.5555/example_a_00136", "type": "doi" }
+        ],
+        "abstract": "An invented abstract about mapping.",
+        "author": [
+          { "name": "M. Quennell", "orcid_id": "http://orcid.org/0000-0002-1825-0097" },
+          { "name": "Ngozi Halvorsen", "affiliations": ["Institute of Placeholder Research"] }
+        ],
+        "end_page": "752",
+        "journal": {
+          "volume": "2",
+          "number": "2",
+          "country": "US",
+          "issns": ["2641-3337"],
+          "publisher": "The MIT Press",
+          "language": ["EN"],
+          "title": "Quantitative Science Studies"
+        },
+        "link": [
+          {
+            "content_type": "text/html",
+            "type": "fulltext",
+            "url": "https://example.org/qss/733"
+          }
+        ],
+        "start_page": "733",
+        "subject": [{ "code": "Z", "scheme": "LCC", "term": "Bibliography. Library science" }],
+        "title": "An Invented Map of Coauthors",
+        "year": "2021"
+      },
+      "id": "a0000000000000000000000000000002",
+      "created_date": "2022-03-29T15:40:59Z"
+    }
+  ],
+  "last": "https://doaj.org/api/v4/search/articles/bibjson.author.orcid_id.exact:(%22https%5C://orcid.org/0000-0002-1825-0097%22%20OR%20%22http%5C://orcid.org/0000-0002-1825-0097%22)?page=1&pageSize=10&sort=index.date:desc",
+  "sort": "index.date:desc"
+}

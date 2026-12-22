@@ -21,7 +21,8 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
-        "NODE_ENV": "production"
+        "NODE_ENV": "production",
+        "OAJOURNALS_CLAMP_LIMITS": "${user_config.oajournals_clamp_limits}"
       }
     }
   },
@@ -31,6 +32,13 @@
     }
   },
   "tools_generated": true,
-  "prompts_generated": true,
-  "user_config": {}
+  "user_config": {
+    "oajournals_clamp_limits": {
+      "type": "string",
+      "title": "Clamp result counts",
+      "description": "true (default) applies a count above its cap as the cap, with a notice. false rejects counts above the cap.",
+      "required": false,
+      "default": "true"
+    }
+  }
 }

@@ -1,0 +1,54 @@
+{
+  "total": 462,
+  "page": 1,
+  "pageSize": 50,
+  "timestamp": "2026-12-22T12:46:05.774920Z",
+  "query": "(bibjson.title:\"crop\" OR bibjson.abstract:\"crop\" OR bibjson.keywords:\"crop\")",
+  "results": [
+    {
+      "last_updated": "2026-12-16T05:27:08Z",
+      "bibjson": {
+        "identifier": [
+          { "id": "2666-1543", "type": "eissn" },
+          { "id": "10.5555/j.example.2026.103506", "type": "doi" }
+        ],
+        "abstract": "An invented abstract about crop disease.",
+        "author": [
+          {
+            "affiliations": ["Faculty of Fictional Agronomy, Example City"],
+            "name": "Ilse Drummark"
+          },
+          {
+            "affiliations": ["Corresponding author.; Faculty of Fictional Agronomy, Example City"],
+            "name": "Pavel Montcrieff"
+          }
+        ],
+        "end_page": "",
+        "journal": {
+          "volume": "33",
+          "number": "",
+          "country": "NL",
+          "issns": ["2666-1543"],
+          "publisher": "Elsevier",
+          "language": ["EN"],
+          "title": "Journal of Agriculture and Food Research"
+        },
+        "keywords": ["Hyperspectral imaging", "Plant diseases"],
+        "link": [{ "type": "fulltext", "url": "http://example.org/pii/EXAMPLE1" }],
+        "month": "02",
+        "start_page": "103506",
+        "subject": [
+          { "code": "S1-972", "scheme": "LCC", "term": "Agriculture (General)" },
+          { "code": "TX341-641", "scheme": "LCC", "term": "Nutrition. Foods and food supply" }
+        ],
+        "title": "An invented review of crop disease detection",
+        "year": "2027"
+      },
+      "id": "a0000000000000000000000000000003",
+      "created_date": "2026-12-16T05:27:08Z"
+    }
+  ],
+  "next": "https://doaj.org/api/v4/search/articles/(bibjson.title:%22crop%22%20OR%20bibjson.abstract:%22crop%22%20OR%20bibjson.keywords:%22crop%22)?page=2&pageSize=50&sort=index.date:desc",
+  "last": "https://doaj.org/api/v4/search/articles/(bibjson.title:%22crop%22%20OR%20bibjson.abstract:%22crop%22%20OR%20bibjson.keywords:%22crop%22)?page=10&pageSize=50&sort=index.date:desc",
+  "sort": "index.date:desc"
+}

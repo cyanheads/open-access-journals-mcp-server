@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 12:19:50
+Generated on: 2026-12-22 15:37:49
 
 ```text
 open-access-journals-mcp-server/
@@ -26,6 +26,7 @@ open-access-journals-mcp-server/
 ├── changelog/
 │   └── template.md
 ├── docs/
+│   └── design.md
 ├── framework-skills/
 │   ├── add-app-tool/
 │   │   └── SKILL.md
@@ -133,33 +134,155 @@ open-access-journals-mcp-server/
 │   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
+├── skills/
+│   └── open-access-journals-guide/
+│       └── SKILL.md
 ├── src/
+│   ├── config/
+│   │   └── server-config.ts
 │   ├── mcp-server/
-│   │   ├── prompts/
-│   │   │   └── definitions/
-│   │   │       └── echo.prompt.ts
-│   │   ├── resources/
-│   │   │   └── definitions/
-│   │   │       ├── echo-app-ui.app-resource.ts
-│   │   │       └── echo.resource.ts
 │   │   └── tools/
 │   │       └── definitions/
-│   │           ├── echo-app.app-tool.ts
-│   │           └── echo.tool.ts
+│   │           ├── _applied-filters.ts
+│   │           ├── _article-row.ts
+│   │           ├── _counts.ts
+│   │           ├── _cursor.ts
+│   │           ├── _journal-row.ts
+│   │           ├── _live-search.ts
+│   │           ├── _schemas.ts
+│   │           ├── _text.ts
+│   │           ├── check-journals.tool.ts
+│   │           ├── find-venues.tool.ts
+│   │           ├── list-changes.tool.ts
+│   │           ├── list-reference.tool.ts
+│   │           ├── search-articles.tool.ts
+│   │           ├── search-journals.tool.ts
+│   │           └── summarize-journals.tool.ts
+│   ├── services/
+│   │   ├── files/
+│   │   │   ├── change-log.ts
+│   │   │   ├── csv-bytes.ts
+│   │   │   ├── false-claims.ts
+│   │   │   ├── file-store.ts
+│   │   │   ├── journal-snapshot.ts
+│   │   │   ├── snapshot-types.ts
+│   │   │   └── title-index.ts
+│   │   ├── http/
+│   │   │   ├── deadline.ts
+│   │   │   ├── ttl-cache.ts
+│   │   │   └── user-agent.ts
+│   │   ├── index-api/
+│   │   │   ├── batches.ts
+│   │   │   ├── index-service.ts
+│   │   │   ├── mappers.ts
+│   │   │   ├── paging.ts
+│   │   │   ├── query-text.ts
+│   │   │   └── records.ts
+│   │   ├── journals/
+│   │   │   ├── check-decision.ts
+│   │   │   ├── check.ts
+│   │   │   ├── filters.ts
+│   │   │   ├── identifiers.ts
+│   │   │   ├── prices.ts
+│   │   │   ├── summary.ts
+│   │   │   ├── title-key.ts
+│   │   │   ├── venue-sample.ts
+│   │   │   ├── venues.ts
+│   │   │   └── vocabulary.ts
+│   │   ├── reference/
+│   │   │   └── topics.ts
+│   │   └── init-services.ts
 │   └── index.ts
 ├── tests/
+│   ├── config/
+│   │   └── server-config.test.ts
+│   ├── fixtures/
+│   │   ├── check/
+│   │   │   └── sources.ts
+│   │   ├── files/
+│   │   │   ├── .gitattributes
+│   │   │   ├── added-archived.csv
+│   │   │   ├── added-current.csv
+│   │   │   ├── false-claims.csv
+│   │   │   ├── journals.csv
+│   │   │   ├── removed-2016.csv
+│   │   │   ├── withdrawn-archived.csv
+│   │   │   └── withdrawn-current.csv
+│   │   ├── index-api/
+│   │   │   ├── article-search-orcid-two-forms.json
+│   │   │   ├── article-search-topic-page.json
+│   │   │   ├── errors.json
+│   │   │   ├── journal-search-discontinued.json
+│   │   │   ├── journal-search-one-issn.json
+│   │   │   └── journal-search-replaces.json
+│   │   └── search/
+│   │       ├── live-tool-suite.ts
+│   │       ├── records.ts
+│   │       └── tool-calls.ts
 │   ├── fuzz/
-│   │   └── echo-tool.fuzz.test.ts
-│   ├── integration/
-│   │   └── echo-contract.int.test.ts
-│   ├── prompts/
-│   │   └── echo.prompt.test.ts
-│   ├── resources/
-│   │   └── echo.resource.test.ts
-│   ├── smoke/
-│   │   └── definitions.smoke.test.ts
-│   └── tools/
-│       └── echo.tool.test.ts
+│   │   └── query-text.fuzz.test.ts
+│   ├── helpers/
+│   │   ├── call-context.ts
+│   │   ├── fake-clock.ts
+│   │   ├── fixtures.ts
+│   │   ├── lucene.ts
+│   │   ├── simulated-index.test.ts
+│   │   ├── simulated-index.ts
+│   │   └── upstream.ts
+│   ├── mcp-server/
+│   │   └── tools/
+│   │       ├── helpers/
+│   │       │   ├── applied-filters.test.ts
+│   │       │   ├── article-row.test.ts
+│   │       │   ├── counts.test.ts
+│   │       │   ├── cursor.test.ts
+│   │       │   ├── journal-row.test.ts
+│   │       │   ├── schemas.test.ts
+│   │       │   └── text.test.ts
+│   │       ├── check-journals.tool.test.ts
+│   │       ├── find-venues.tool.test.ts
+│   │       ├── list-changes.tool.test.ts
+│   │       ├── list-reference.tool.test.ts
+│   │       ├── search-articles.tool.test.ts
+│   │       ├── search-journals.tool.test.ts
+│   │       └── summarize-journals.tool.test.ts
+│   ├── services/
+│   │   ├── files/
+│   │   │   ├── change-log.test.ts
+│   │   │   ├── csv-bytes.test.ts
+│   │   │   ├── false-claims.test.ts
+│   │   │   ├── file-store.test.ts
+│   │   │   ├── journal-snapshot.test.ts
+│   │   │   ├── support.ts
+│   │   │   └── title-index.test.ts
+│   │   ├── http/
+│   │   │   ├── deadline.test.ts
+│   │   │   ├── ttl-cache.test.ts
+│   │   │   └── user-agent.test.ts
+│   │   ├── index-api/
+│   │   │   ├── batches.test.ts
+│   │   │   ├── index-service.lookups.test.ts
+│   │   │   ├── index-service.requests.test.ts
+│   │   │   ├── index-service.samples.test.ts
+│   │   │   ├── index-service.search.test.ts
+│   │   │   ├── mappers.test.ts
+│   │   │   ├── paging.test.ts
+│   │   │   ├── query-text.test.ts
+│   │   │   └── records.test.ts
+│   │   ├── journals/
+│   │   │   ├── check-decision.test.ts
+│   │   │   ├── check.test.ts
+│   │   │   ├── filters.test.ts
+│   │   │   ├── identifiers.test.ts
+│   │   │   ├── summary.test.ts
+│   │   │   ├── title-key.test.ts
+│   │   │   ├── venues.test.ts
+│   │   │   └── vocabulary.test.ts
+│   │   ├── reference/
+│   │   │   └── topics.test.ts
+│   │   └── init-services.test.ts
+│   └── smoke/
+│       └── registration.smoke.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

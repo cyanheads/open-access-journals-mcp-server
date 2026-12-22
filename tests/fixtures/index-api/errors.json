@@ -1,0 +1,20 @@
+{
+  "refused_query": {
+    "status": 400,
+    "body": {
+      "status": "bad_request",
+      "error": "There was an error executing your query (ref: f48c7518-fe02-11f1-95d8-d20722a4a44e) (ref: f49373c3-fe02-11f1-9850-d20722a4a44e)"
+    }
+  },
+  "past_the_window": {
+    "status": 400,
+    "body": {
+      "status": "bad_request",
+      "error": "You cannot access results beyond 1000 records via this API.\n    If you would like to see more results, you can download all of our data from\n    https://doaj.org/docs/public-data-dump/. You can also harvest from our OAI-PMH endpoints; articles: https://doaj.org/oai.article, journals: https://doaj.org/oai (ref: f22932cc-fe02-11f1-bb04-d20722a4a44e)"
+    }
+  },
+  "not_found": {
+    "status": 404,
+    "body": { "status": "not_found", "error": " (ref: f6fe3f46-fe02-11f1-9996-d20722a4a44e)" }
+  }
+}

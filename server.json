@@ -16,6 +16,13 @@
       "version": "0.1.0",
       "environmentVariables": [
         {
+          "name": "OAJOURNALS_CLAMP_LIMITS",
+          "description": "true applies a count above its cap as the cap, with a notice; false advertises each cap as a strict maximum and rejects larger values.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -34,6 +41,13 @@
       "runtimeHint": "npx",
       "version": "0.1.0",
       "environmentVariables": [
+        {
+          "name": "OAJOURNALS_CLAMP_LIMITS",
+          "description": "true applies a count above its cap as the cap, with a notice; false advertises each cap as a strict maximum and rejects larger values.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
         {
           "name": "MCP_TRANSPORT_TYPE",
           "description": "Selects the HTTP transport.",

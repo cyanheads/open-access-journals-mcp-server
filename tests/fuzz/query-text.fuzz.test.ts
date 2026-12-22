@@ -1,0 +1,188 @@
+/**
+ * @fileoverview Whatever a caller writes, the query it becomes is well formed
+ * and holds the caller's text only as escaped phrases.
+ * @module tests/fuzz/query-text.fuzz.test
+ */
+
+import fc from 'fast-check';
+import { describe, expect, it } from 'vitest';
+import { searchUrl } from '@/services/index-api/paging.js';
+import {
+  composeQuery,
+  type ParsedQuery,
+  parseQueryText,
+  phrase,
+  type SearchTarget,
+  TEXT_FIELDS,
+  textCondition,
+} from '@/services/index-api/query-text.js';
+import { type LuceneQuery, readLucene } from '../helpers/lucene.js';
+
+/** Pieces that mean something to the parser or to Lucene, lone surrogates and control characters included. */
+const PIECES = [
+  ...'"\\()[]{}:*?~/<>^+-!&|=,;.\' ',
+  'AND',
+  'OR',
+  'NOT',
+  'TO',
+  'or',
+  'not',
+  'the',
+  'rice',
+  'Blast2',
+  'título',
+  '稲',
+  'title:',
+  'created_date:[1990 TO 2100]',
+  '") OR id.exact:{"0" TO "g"}',
+  '\\"',
+  '\\\\',
+  '\n',
+  '\u0000',
+  '\u0085',
+  '\u2028',
+  '\ud800',
+  '\udfff',
+  '𝒳',
+];
+
+const pieces = fc.array(fc.constantFrom(...PIECES), { maxLength: 30 });
+const callerText = fc.oneof(
+  fc.string({ maxLength: 80, unit: 'binary' }),
+  pieces.map((parts) => parts.join('')),
+  pieces.map((parts) => parts.join(' ')),
+);
+const target = fc.constantFrom<SearchTarget>('articles', 'journals');
+const RUNS = { numRuns: 2_000 };
+
+/** The query with every quoted phrase emptied. A quote left over is an unbalanced one. */
+function withoutPhrases(query: string): string {
+  return query.replace(/"(?:\\.|[^"\\])*"/gs, '""');
+}
+
+function deepestAndLast(text: string): { last: number; lowest: number } {
+  let last = 0;
+  let lowest = 0;
+  for (const letter of text) {
+    if (letter === '(') last++;
+    if (letter === ')') last--;
+    lowest = Math.min(lowest, last);
+  }
+  return { last, lowest };
+}
+
+/** The query as it should be read back, built from the terms and nothing else. */
+function expectedReading({ excluded, required }: ParsedQuery, fields: readonly string[]) {
+  const anyOf = (terms: ParsedQuery['required'][number]): LuceneQuery => {
+    const conditions = terms.flatMap(({ text }) =>
+      fields.map((field) => ({ field, phrase: text })),
+    );
+    const [only] = conditions;
+    return conditions.length === 1 && only ? only : { any: conditions };
+  };
+  const groups: LuceneQuery[] = [
+    ...required.map(anyOf),
+    ...excluded.map((terms) => ({ not: anyOf(terms) })),
+  ];
+  const [only] = groups;
+  return groups.length === 1 ? only : { all: groups };
+}
+
+describe('any text as a query', () => {
+  it('has balanced quotes and parentheses, and no operator of the caller’s', () => {
+    fc.assert(
+      fc.property(callerText, target, (text, kind) => {
+        const parsed = parseQueryText(text);
+        if (!parsed) return;
+        const { anywhere, inTitle, titleTerms } = textCondition(parsed, kind, 'query');
+        for (const query of [anywhere, inTitle, titleTerms]) {
+          const bare = withoutPhrases(query);
+          expect(deepestAndLast(bare)).toEqual({ last: 0, lowest: 0 });
+          // Only this server's own words are left: field names, operators, and parentheses.
+          let rest = bare.replaceAll('""', '');
+          for (const field of TEXT_FIELDS[kind].all) rest = rest.replaceAll(`${field}:`, '');
+          expect(rest.replace(/\b(?:AND NOT|AND|OR)\b|[() ]/g, '')).toBe('');
+          for (const [quoted] of query.matchAll(/"(?:\\.|[^"\\])*"/gs)) {
+            expect(quoted.slice(1, -1).replace(/\\["\\*?~:]/g, '')).not.toMatch(/["\\*?~:]/);
+          }
+        }
+      }),
+      RUNS,
+    );
+  });
+
+  it('is read back as exactly the terms that were parsed', () => {
+    fc.assert(
+      fc.property(callerText, target, (text, kind) => {
+        const parsed = parseQueryText(text);
+        if (!parsed) return;
+        const fields = TEXT_FIELDS[kind].all;
+        expect(readLucene(composeQuery(parsed, fields))).toEqual(expectedReading(parsed, fields));
+      }),
+      RUNS,
+    );
+  });
+
+  it('has at least one required term, and a letter or digit in every term', () => {
+    fc.assert(
+      fc.property(callerText, (text) => {
+        const parsed = parseQueryText(text);
+        if (!parsed) return;
+        expect(parsed.required.length).toBeGreaterThan(0);
+        for (const group of [...parsed.required, ...parsed.excluded]) {
+          expect(group.length).toBeGreaterThan(0);
+          for (const term of group) {
+            expect(term.text).toMatch(/[\p{L}\p{N}]/u);
+            expect(term.text).not.toMatch(/[\p{Cc}\p{Cs}<>"]/u);
+          }
+        }
+      }),
+      RUNS,
+    );
+  });
+
+  it('becomes a URL that decodes to the same query', () => {
+    fc.assert(
+      fc.property(callerText, (text) => {
+        const parsed = parseQueryText(text);
+        if (!parsed) return;
+        const query = composeQuery(parsed, ['bibjson.title']);
+        const url = searchUrl('articles', query, 'id.exact:asc', { page: 1, pageSize: 1 });
+        const path = new URL(url).pathname.split('/').at(-1);
+        expect(decodeURIComponent(path ?? '')).toBe(query);
+      }),
+      RUNS,
+    );
+  });
+});
+
+describe('plain words', () => {
+  it('are all required, in order, as written', () => {
+    const word = fc
+      .stringMatching(/^[b-z]{4,9}$/)
+      .filter((text) => !['from', 'with'].includes(text));
+    fc.assert(
+      fc.property(fc.array(word, { maxLength: 8, minLength: 1 }), (words) => {
+        expect(parseQueryText(words.join(' '))).toMatchObject({
+          excluded: [],
+          notices: [],
+          readAs: words.join(' AND '),
+        });
+      }),
+    );
+  });
+});
+
+describe('any text as one phrase', () => {
+  it('is read back as the same text, without what can not be sent', () => {
+    fc.assert(
+      fc.property(callerText, (text) => {
+        expect(readLucene(`f:${phrase(text)}`)).toEqual({
+          field: 'f',
+          phrase: text.replace(/[\p{Cc}\p{Cs}]/gu, ' '),
+        });
+      }),
+      RUNS,
+    );
+  });
+});

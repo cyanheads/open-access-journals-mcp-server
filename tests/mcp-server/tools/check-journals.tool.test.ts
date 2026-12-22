@@ -1,0 +1,880 @@
+/**
+ * @fileoverview `oajournals_check_journals` as a client meets it: what it
+ * accepts, what each kind of entry is told, what it says when sources fail, and
+ * the same data on both surfaces. Only the network and the clock are faked.
+ * @module tests/mcp-server/tools/check-journals.tool.test
+ */
+
+import { z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { checkJournalsTool } from '@/mcp-server/tools/definitions/check-journals.tool.js';
+import { disposeServices, initServices } from '@/services/init-services.js';
+import {
+  issnOf,
+  listedJournal,
+  type OwnRows,
+  readLookup,
+  refused,
+  serveSources,
+} from '../../fixtures/check/sources.js';
+import { useFakeClock } from '../../helpers/fake-clock.js';
+import { fixtureJson, type RawRecord } from '../../helpers/fixtures.js';
+import { hang, useUpstream } from '../../helpers/upstream.js';
+import { type Endpoint, htmlAnswer } from '../../services/files/support.js';
+
+const FIRST = '0000-0019';
+const SECOND = '0000-0027';
+const THIRD = '0000-0035';
+const FOURTH = '0000-0043';
+/** On record nowhere. */
+const UNKNOWN = '0000-0051';
+/** Its check digit is wrong. */
+const MISTYPED = '0000-0018';
+
+const clock = useFakeClock();
+const upstream = useUpstream();
+beforeEach(() => initServices({ now: clock.now }));
+afterEach(() => disposeServices());
+
+const serve = (rows?: OwnRows) => serveSources(upstream, rows);
+
+type Report = z.infer<typeof checkJournalsTool.output> & {
+  notice?: string;
+  processed: number;
+  submitted: number;
+};
+
+interface Failure {
+  code: number;
+  data?: { reason?: string; recovery?: { hint: string }; retryable?: boolean; retryAfter?: number };
+  message: string;
+}
+
+async function call(input: Record<string, unknown>, signal?: AbortSignal) {
+  // The input is typed as the schema reads it, and callers send what they like.
+  const sent = input as z.input<typeof checkJournalsTool.input>;
+  const result = await clock.settle(
+    runToolContract(checkJournalsTool, sent, signal ? { context: { signal } } : {}),
+  );
+  const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+  return { isError: result.isError === true, structured: result.structuredContent, text };
+}
+
+/** The report of a call that succeeds, once both of its surfaces are seen to agree. */
+async function check(journals: unknown, detail?: 'full' | 'summary'): Promise<Report> {
+  const { isError, structured, text } = await call({ journals, ...(detail && { detail }) });
+  if (isError) throw new Error(text);
+  const report = structured as unknown as Report;
+  expect(missingFromText(report, text)).toEqual([]);
+  return report;
+}
+
+async function checkOne(entry: unknown, detail?: 'full' | 'summary') {
+  const { results } = await check([entry], detail);
+  const [result] = results;
+  if (!result) throw new Error('The entry was deferred.');
+  return result;
+}
+
+/** The failure of a call, once its text is seen to hold what the client needs. */
+async function failure(input: Record<string, unknown>, signal?: AbortSignal): Promise<Failure> {
+  const { isError, structured, text } = await call(input, signal);
+  if (!isError) throw new Error('The call succeeded.');
+  const { error } = structured as unknown as { error: Failure };
+  expect(readBack(text)).toContain(error.message);
+  if (error.data?.reason) expect(text).toContain(error.data.reason);
+  if (error.data?.recovery) expect(readBack(text)).toContain(error.data.recovery.hint);
+  return error;
+}
+
+/** Markdown without its escapes, which is what the values were before they were written. */
+function readBack(markdown: string): string {
+  const entities: Record<string, string> = { amp: '&', gt: '>', lt: '<' };
+  return markdown.replace(
+    /\\([!-/:-@[-`{-~\n])|&(?:#(\d+)|(amp|gt|lt));/g,
+    (_match, escaped?: string, code?: string, name?: string) =>
+      escaped ?? (code ? String.fromCodePoint(Number(code)) : (entities[name ?? ''] ?? '')),
+  );
+}
+
+/** Every value in an object, under its path. `[]` stands for any place in a list. */
+function leavesOf(value: unknown, path: string): [path: string, value: unknown][] {
+  if (Array.isArray(value)) return value.flatMap((item) => leavesOf(item, `${path}[]`));
+  if (typeof value !== 'object' || value === null) return [[path, value]];
+  return Object.entries(value).flatMap(([key, held]) => leavesOf(held, `${path}.${key}`));
+}
+
+/** The words that stand for a yes or no, by where it is in a result. */
+const FLAGS: Readonly<Record<string, (word: 'no' | 'yes') => string>> = {
+  'result.candidates[].listed_now': (word) => `listed now: ${word}`,
+  'result.journal.author_keeps_copyright': (word) => `Authors keep copyright:** ${word}`,
+  'result.journal.fees.apc': (word) => `APC ${word}`,
+  'result.journal.fees.other_charges': (word) => `other charges ${word}`,
+  'result.journal.fees.waiver': (word) => `waiver policy ${word}`,
+  'result.journal.policy.plagiarism_screening': (word) => `Plagiarism screening:** ${word}`,
+  'result.journal.preserved': (word) => `Preserved:** ${word}`,
+  'result.title_matches': (word) => `Title matches:** ${word}`,
+};
+
+/** What `structuredContent` holds and the text does not, each value looked for where it belongs. */
+function missingFromText(report: Report, text: string): string[] {
+  const [head = '', ...rest] = text.split(/^### /m).map(readBack);
+  const part = (heading: string) => rest.find((section) => section.startsWith(heading)) ?? '';
+  const missing: string[] = [];
+  const look = (section: string, path: string, value: unknown) => {
+    const flag = FLAGS[path];
+    const wanted = typeof value === 'boolean' ? flag?.(value ? 'yes' : 'no') : String(value);
+    const found =
+      wanted !== undefined &&
+      (typeof value === 'number'
+        ? new RegExp(`(?<![\\d.-])${wanted.replace('.', '\\.')}(?![\\d-])`).test(section)
+        : section.includes(wanted));
+    if (!found) missing.push(`${path}: ${value}`);
+  };
+
+  for (const { input_index, ...result } of report.results) {
+    const section = part(`Input ${input_index}: ${result.status}`);
+    for (const [path, value] of leavesOf(result, 'result')) look(section, path, value);
+  }
+  for (const { input, input_index, reason } of report.deferred) {
+    const line = part('Not processed')
+      .split('\n')
+      .find((item) => item.includes(`Input ${input_index}:`));
+    for (const [path, value] of leavesOf({ input, reason }, 'deferred')) {
+      look(line ?? '', path, value);
+    }
+  }
+  for (const { checked, ...source } of report.sources) {
+    const line = part('Sources')
+      .split('\n')
+      .find((item) => item.includes(source.name));
+    for (const [path, value] of leavesOf(source, 'source')) look(line ?? '', path, value);
+    if (line?.includes('could not be read') === checked) missing.push(`${source.name}: ${checked}`);
+  }
+  for (const [status, count] of Object.entries(report.counts)) {
+    look(head, `counts.${status}`, `${status} ${count}`);
+  }
+  const whole = readBack(text);
+  look(whole, 'submitted', `Submitted:** ${report.submitted}`);
+  look(whole, 'processed', `Processed:** ${report.processed}`);
+  if (report.notice) look(whole, 'notice', report.notice);
+  return missing;
+}
+
+const ANNALS = 'Placeholder Annals';
+const LETTERS = 'Placeholder Letters';
+const REVIEWS = 'Placeholder Reviews';
+
+/** Seventy entries of four ISSNs each, more than one request holds. None is on record. */
+const strangers = Array.from({ length: 70 }, (_, entry) => ({
+  issns: [0, 1, 2, 3].map((i) => issnOf(1_000 + entry * 4 + i)),
+}));
+
+describe('what an entry can look like', () => {
+  it.each<readonly [string, unknown, readonly { issns?: string[]; title?: string }[]]>([
+    ['a bare ISSN', [FIRST], [{ issns: [FIRST] }]],
+    ['a bare title', [ANNALS], [{ title: ANNALS }]],
+    [
+      'a bare title that holds a comma',
+      ['Placeholders, Annals of'],
+      [{ title: 'Placeholders, Annals of' }],
+    ],
+    ['a bare pair of ISSNs', [`${FIRST}, ${SECOND}`], [{ issns: [FIRST, SECOND] }]],
+    ['a bare ISSN with a wrong check digit', [MISTYPED], [{ issns: [MISTYPED] }]],
+    ['a lone string', ANNALS, [{ title: ANNALS }]],
+    ['a lone ISSN', FIRST, [{ issns: [FIRST] }]],
+    ['a lone entry', { issns: [FIRST], title: ANNALS }, [{ issns: [FIRST], title: ANNALS }]],
+    [
+      'an entry written as JSON text',
+      [JSON.stringify({ issns: [FIRST], title: ANNALS })],
+      [{ issns: [FIRST], title: ANNALS }],
+    ],
+    [
+      'the whole list written as JSON text',
+      JSON.stringify([{ issns: [FIRST] }, ANNALS]),
+      [{ issns: [FIRST] }, { title: ANNALS }],
+    ],
+    ['issn for issns', [{ issn: FIRST, title: ANNALS }], [{ issns: [FIRST], title: ANNALS }]],
+    ['issn with a list', [{ issn: [FIRST, SECOND] }], [{ issns: [FIRST, SECOND] }]],
+    ['issns as one string', [{ issns: `${FIRST},${SECOND}` }], [{ issns: [FIRST, SECOND] }]],
+    ['a blank title', [{ issns: [FIRST], title: '  ' }], [{ issns: [FIRST] }]],
+    ['blank ISSNs', [{ issns: ['', ' '], title: ANNALS }], [{ title: ANNALS }]],
+    ['entries of every kind', [FIRST, { title: ANNALS }], [{ issns: [FIRST] }, { title: ANNALS }]],
+  ])('%s', async (_kind, journals, inputs) => {
+    serve();
+    const { results, submitted } = await check(journals);
+    expect(results.map(({ input }) => input)).toEqual(inputs);
+    expect(submitted).toBe(inputs.length);
+  });
+
+  it.each([
+    'ISSN 0000-006X',
+    'eISSN: 0000-006x',
+    '0000006X',
+    ' 0000-006x ',
+    '0000–006X',
+    '0000—006x',
+  ])('an ISSN written as %j', async (written) => {
+    serve({ listed: [listedJournal(ANNALS, { eissn: '0000-006X' })] });
+    expect(await checkOne({ issns: [written] })).toMatchObject({
+      matched_by: 'issn',
+      status: 'listed',
+    });
+  });
+
+  it.each<readonly [string, Record<string, unknown>, RegExp]>([
+    ['a misspelled key', { journals: [{ issns: [FIRST], tilte: ANNALS }] }, /tilte/],
+    ['both issn and issns', { journals: [{ issn: FIRST, issns: [SECOND] }] }, /issn/],
+    [
+      'five ISSNs',
+      { journals: [{ issns: [FIRST, SECOND, THIRD, FOURTH, UNKNOWN] }] },
+      /journals.*issns/,
+    ],
+    ['a title of 501 characters', { journals: ['x'.repeat(501)] }, /journals.*title/],
+    ['no entries', { journals: [] }, /journals/],
+    ['a blank instead of entries', { journals: ' ' }, /journals/],
+    ['nothing at all', {}, /journals/],
+    ['1,001 entries', { journals: Array(1_001).fill(FIRST) }, /journals/],
+    ['an unknown detail', { detail: 'everything', journals: [FIRST] }, /detail/],
+  ])('is not %s', async (_what, input, named) => {
+    serve();
+    const { code, message } = await failure(input);
+    expect(code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(message).toMatch(named);
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('has room for four ISSNs and a title of 500 characters', async () => {
+    serve();
+    const entry = { issns: [FIRST, SECOND, THIRD, FOURTH], title: 'x'.repeat(500) };
+    expect((await checkOne(entry)).input).toEqual(entry);
+  });
+});
+
+describe('what an entry is told', () => {
+  it('listed under its print ISSN, with a withdrawal and a false claim under the other', async () => {
+    serve({
+      claims: [[ANNALS, SECOND]],
+      listed: [listedJournal(ANNALS, { eissn: SECOND, pissn: FIRST })],
+      withdrawn: [[ANNALS, SECOND, '3-May-2020', 'Ceased publishing']],
+    });
+    const { counts, notice, results } = await check([{ issns: [FIRST] }]);
+    expect(results).toMatchObject([
+      {
+        false_claim: { matched_by: 'issn', title: ANNALS },
+        guidance:
+          "Listed now. DOAJ's log also records a past withdrawal, kept in withdrawals with its date and reason. DOAJ's false-claims list includes past claims. This journal is listed now.",
+        journal: { issns: { electronic: SECOND, print: FIRST }, title: ANNALS },
+        matched_by: 'issn',
+        status: 'listed',
+        withdrawals: [{ date: '2020-05-03', issns: [SECOND], reason: 'Ceased publishing' }],
+      },
+    ]);
+    expect(results[0]).not.toHaveProperty('unmatched_issns');
+    expect(results[0]).not.toHaveProperty('title_matches');
+    expect(counts).toEqual({
+      ambiguous: 0,
+      continued: 0,
+      invalid_input: 0,
+      listed: 1,
+      not_listed: 0,
+      removed_no_reason: 0,
+      title_unmatched: 0,
+      undetermined: 0,
+      withdrawn: 0,
+    });
+    expect(notice).toBeUndefined();
+  });
+
+  it('listed, by its title alone', async () => {
+    serve({
+      journalFile: [{ 'Journal ISSN (print version)': FIRST, 'Journal title': ANNALS }],
+      listed: [listedJournal(ANNALS, { pissn: FIRST })],
+    });
+    expect(await checkOne('the placeholder ANNALS')).toMatchObject({
+      guidance: 'Matched by title only. Pass an ISSN to confirm this is the journal you mean.',
+      journal: { title: ANNALS },
+      matched_by: 'title',
+      status: 'listed',
+      title_matches: true,
+    });
+  });
+
+  it('continued by one journal, or by several', async () => {
+    serve({
+      listed: [
+        listedJournal(ANNALS, { eissn: FIRST, replaces: [THIRD, FOURTH] }),
+        listedJournal(LETTERS, { eissn: SECOND, replaces: [FOURTH] }),
+      ],
+    });
+    const { counts, results } = await check([THIRD, FOURTH]);
+    const guidance =
+      'The journal given is not listed itself. A listed journal records it as a predecessor: journal holds that successor, or candidates when there are several.';
+    expect(results).toMatchObject([
+      {
+        guidance,
+        journal: { title: ANNALS },
+        matched_by: 'predecessor_issn',
+        status: 'continued',
+      },
+      { guidance, matched_by: 'predecessor_issn', status: 'continued' },
+    ]);
+    expect(results[0]).not.toHaveProperty('candidates');
+    expect(results[1]).not.toHaveProperty('journal');
+    expect(results[1]?.candidates?.map(({ title }) => title).toSorted()).toEqual([ANNALS, LETTERS]);
+    expect(counts.continued).toBe(2);
+  });
+
+  it('withdrawn, with the date and the reason', async () => {
+    serve({
+      added: [[ANNALS, FIRST, '3-May-2015']],
+      withdrawn: [[ANNALS, FIRST, '4-May-2025', 'Website URL no longer works']],
+    });
+    expect(await checkOne({ issns: [FIRST], title: ANNALS })).toMatchObject({
+      added_on: '2015-05-03',
+      guidance:
+        'Read the reason before drawing a conclusion: some concern publishing practice, others a closed journal, a dead website, or a missed reapplication deadline.',
+      matched_by: 'issn',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2025-05-04', reason: 'Website URL no longer works' }],
+    });
+  });
+
+  it('listed, under an ISSN that disagrees with the title given', async () => {
+    serve({
+      journalFile: [{ 'Journal ISSN (print version)': SECOND, 'Journal title': LETTERS }],
+      listed: [listedJournal(ANNALS, { pissn: FIRST }), listedJournal(LETTERS, { pissn: SECOND })],
+    });
+    expect(await checkOne({ issns: [FIRST], title: LETTERS })).toMatchObject({
+      candidates: [{ issns: [SECOND], listed_now: true, title: LETTERS }],
+      guidance:
+        'DOAJ lists this journal under a different title from the one given. Check that it is the journal you mean.',
+      journal: { title: ANNALS },
+      matched_by: 'issn',
+      status: 'listed',
+      title_matches: false,
+    });
+  });
+
+  it('needs a closer look, when only its title is listed', async () => {
+    serve({
+      journalFile: [{ 'Journal ISSN (print version)': SECOND, 'Journal title': LETTERS }],
+      listed: [listedJournal(LETTERS, { pissn: SECOND })],
+    });
+    const result = await checkOne({ issns: [UNKNOWN], title: LETTERS });
+    expect(result).toMatchObject({
+      candidates: [{ issns: [SECOND], title: LETTERS }],
+      status: 'ambiguous',
+    });
+    expect(result).not.toHaveProperty('journal');
+    expect(result).not.toHaveProperty('matched_by');
+  });
+
+  it('the same for each time it is given, from one lookup', async () => {
+    const { asked } = serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    const { counts, processed, results, submitted } = await check([
+      FIRST,
+      { issns: [FIRST] },
+      '00000019',
+      UNKNOWN,
+      UNKNOWN,
+    ]);
+    expect(asked('issns')).toEqual([[FIRST, UNKNOWN]]);
+    expect(asked('predecessors')).toEqual([[UNKNOWN]]);
+    expect(results.map(({ input_index, status }) => [input_index, status])).toEqual([
+      [0, 'listed'],
+      [1, 'listed'],
+      [2, 'listed'],
+      [3, 'not_listed'],
+      [4, 'not_listed'],
+    ]);
+    expect(counts).toMatchObject({ listed: 3, not_listed: 2 });
+    expect({ processed, submitted }).toEqual({ processed: 5, submitted: 5 });
+  });
+
+  it('answered on its valid ISSN, with the others named', async () => {
+    serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    expect(await checkOne({ issns: [MISTYPED, FIRST, 'n/a', UNKNOWN] })).toMatchObject({
+      invalid_issns: [MISTYPED, 'n/a'],
+      status: 'listed',
+      unmatched_issns: [UNKNOWN],
+    });
+  });
+
+  it('answered on its title, when no ISSN is valid', async () => {
+    serve({ withdrawn: [[ANNALS, FIRST, '4-May-2025', 'Ceased publishing']] });
+    expect(await checkOne({ issns: [MISTYPED], title: ANNALS })).toMatchObject({
+      invalid_issns: [MISTYPED],
+      matched_by: 'title',
+      status: 'withdrawn',
+    });
+  });
+
+  it('invalid, when there is nothing to go by, and in its own place', async () => {
+    serve();
+    const { counts, results } = await check([UNKNOWN, '', {}, { issns: [MISTYPED] }]);
+    const guidance =
+      'Give a title, or an ISSN of eight characters whose last is a valid check digit.';
+    expect(results.slice(1)).toEqual([
+      { guidance, input: {}, input_index: 1, status: 'invalid_input' },
+      { guidance, input: {}, input_index: 2, status: 'invalid_input' },
+      {
+        guidance,
+        input: { issns: [MISTYPED] },
+        input_index: 3,
+        invalid_issns: [MISTYPED],
+        status: 'invalid_input',
+      },
+    ]);
+    expect(counts).toMatchObject({ invalid_input: 3, not_listed: 1 });
+  });
+});
+
+/** A record with a value in every field a result can show. Some hold what Markdown would act on. */
+const COMPLETE: RawRecord = {
+  ...listedJournal(
+    'Placeholder *Annals* [new series]',
+    {
+      alternative_title: 'Annali_di_Prova\nSerie <nuova> & altro',
+      apc: {
+        has_apc: true,
+        max: [
+          { currency: 'USD', price: 1234.5 },
+          { currency: 'IDR', price: 2_500_000 },
+        ],
+        url: 'https://example.org/apc?a=1&b=2',
+      },
+      copyright: { author_retains: false, url: 'https://example.org/copyright' },
+      deposit_policy: { service: ['Open Policy Finder'], url: 'https://example.org/deposit' },
+      discontinued_date: '2026-10-09',
+      editorial: {
+        board_url: 'https://example.org/board',
+        review_process: ['Double anonymous peer review', 'Open peer review'],
+        review_url: 'https://example.org/review',
+      },
+      eissn: SECOND,
+      institution: { country: 'NO', name: 'Placeholder Institute' },
+      is_replaced_by: ['0000-0078'],
+      keywords: ['placeholders', 'specimens'],
+      labels: ['s2o'],
+      language: ['EN', 'PT'],
+      license: [{ type: 'CC BY' }, { type: 'CC BY-NC' }],
+      oa_start: 2009,
+      other_charges: { has_other_charges: true, url: 'https://example.org/charges' },
+      pid_scheme: { scheme: ['DOI', 'ARK'] },
+      pissn: FIRST,
+      plagiarism: { detection: true, url: 'https://example.org/plagiarism' },
+      preservation: {
+        has_preservation: true,
+        national_library: ['National Library of Nowhere'],
+        service: ['CLOCKSS', 'Portico'],
+        url: 'https://example.org/preservation',
+      },
+      publication_time_weeks: 17,
+      publisher: { country: 'SE', name: 'Placeholder | Press' },
+      ref: {
+        aims_scope: 'https://example.org/aims',
+        author_instructions: 'https://example.org/authors',
+        journal: 'https://example.org/',
+        license_terms: 'https://example.org/license',
+        oa_statement: 'https://example.org/open-access',
+      },
+      replaces: ['0000-0086'],
+      subject: [{ term: 'Botany' }, { term: 'Zoology' }],
+      waiver: { has_waiver: false, url: 'https://example.org/waiver' },
+    },
+    '2018-07-06T05:04:03Z',
+  ),
+  admin: { last_full_review: '2024-03-02' },
+};
+
+const COMPLETE_IN_FILE = {
+  'Journal ISSN (print version)': FIRST,
+  'Journal title': 'Placeholder *Annals* [new series]',
+  'Most Recent Article Added': '2026-10-11T12:13:14Z',
+  'Number of Article Records': '321',
+  'URL in DOAJ': `https://doaj.org/toc/${COMPLETE.id}`,
+};
+
+describe('the full detail', () => {
+  it('adds the policies, with article counts from the journal file', async () => {
+    serve({ journalFile: [COMPLETE_IN_FILE], listed: [COMPLETE] });
+    const { journal } = await checkOne(FIRST, 'full');
+    expect(journal?.policy).toMatchObject({
+      article_records: { count: 321, latest_added: '2026-10-11', snapshot_date: '2026-11-21' },
+      labels: ['s2o'],
+      open_access_since: 2009,
+      urls: { author_instructions: 'https://example.org/authors' },
+    });
+  });
+
+  it('leaves the article counts out when the journal file does not hold the journal', async () => {
+    serve({ listed: [COMPLETE] });
+    const { journal } = await checkOne(FIRST, 'full');
+    expect(journal?.policy?.open_access_since).toBe(2009);
+    expect(journal?.policy).not.toHaveProperty('article_records');
+  });
+
+  it('is asked for, and a blank asks for the summary', async () => {
+    serve({ listed: [COMPLETE] });
+    expect((await checkOne(FIRST)).journal).not.toHaveProperty('policy');
+    const { structured } = await call({ detail: '', journals: [FIRST] });
+    expect(structured).toMatchObject({ results: [{ journal: { title: COMPLETE.bibjson.title } }] });
+    expect(JSON.stringify(structured)).not.toContain('open_access_since');
+  });
+});
+
+describe('a value the record lacks', () => {
+  it('is absent, and never a no or a zero', async () => {
+    serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    const { structured, text } = await call({ detail: 'full', journals: [FIRST] });
+    const [result] = (structured as unknown as Report).results;
+    expect(result?.journal).toMatchObject({
+      fees: { apc_prices: [] },
+      issns: { print: FIRST },
+      policy: { keywords: [], urls: {} },
+      title: ANNALS,
+    });
+    const absent = ['publisher', 'country', 'preserved', 'author_keeps_copyright', 'homepage'];
+    for (const field of absent) expect(result?.journal).not.toHaveProperty(field);
+    expect(result?.journal?.fees).toEqual({ apc_prices: [] });
+    for (const label of ['Publisher', 'Preserved', 'Plagiarism screening', 'Article records']) {
+      expect(text).toContain(`${label}:** not recorded`);
+    }
+    expect(text).toContain(
+      'APC not recorded; other charges not recorded; waiver policy not recorded',
+    );
+  });
+});
+
+describe('a file that cannot be read', () => {
+  const rows: OwnRows = {
+    added: [
+      [ANNALS, FIRST, '3-May-2015'],
+      [LETTERS, SECOND, '3-May-2015'],
+    ],
+  };
+  /** Each would be called absent, or gone without a reason, if a missing source were taken for an empty one. */
+  const journals = [
+    UNKNOWN,
+    { issns: [FIRST] },
+    { issns: [UNKNOWN], title: LETTERS },
+    { title: ANNALS },
+    { title: REVIEWS },
+  ];
+  const ABSENT = { not_listed: 0, removed_no_reason: 0, title_unmatched: 0 };
+
+  it.each<readonly [Endpoint, string]>([
+    ['withdrawn-current', 'withdrawal_log'],
+    ['withdrawn-archived', 'withdrawal_log'],
+    ['removed-2016', 'withdrawal_log'],
+    ['added-current', 'added_log'],
+    ['added-archived', 'added_log'],
+  ])('%s leaves every entry undetermined', async (file, source) => {
+    const { files } = serve(rows);
+    files[file] = refused;
+    const { counts, deferred, notice, results, sources } = await check(journals);
+    expect(counts).toMatchObject({ ...ABSENT, undetermined: 5 });
+    expect(deferred).toEqual([]);
+    expect(notice).toBe(
+      `${source} could not be read. Results left undetermined: 5. Repeat the call for those in a minute.`,
+    );
+    for (const { guidance, unchecked } of results) {
+      expect(unchecked).toEqual([source]);
+      expect(guidance).toBe(
+        `Not found as listed, but ${source} could not be read, so an earlier listing or a withdrawal is not ruled out. Call oajournals_check_journals again in a minute.`,
+      );
+    }
+    expect(sources.filter(({ checked }) => !checked)).toEqual([
+      { checked: false, name: source, url: expect.stringContaining('docs.google.com') },
+    ]);
+  });
+
+  it.each<readonly [Endpoint]>([['csv-link'], ['csv-file']])(
+    '%s also puts off the entries with a title alone',
+    async (file) => {
+      const { files } = serve(rows);
+      files[file] = refused;
+      const { counts, deferred, notice, processed, sources, submitted } = await check(journals);
+      expect(counts).toMatchObject({ ...ABSENT, undetermined: 3 });
+      expect(deferred).toEqual([
+        { input: { title: ANNALS }, input_index: 3, reason: 'title_index_unavailable' },
+        { input: { title: REVIEWS }, input_index: 4, reason: 'title_index_unavailable' },
+      ]);
+      expect({ processed, submitted }).toEqual({ processed: 3, submitted: 5 });
+      expect(notice).toBe(
+        'Entries not processed: 2. Pass the inputs in deferred to oajournals_check_journals again. journal_snapshot could not be read. Results left undetermined: 3. Repeat the call for those in a minute.',
+      );
+      expect(sources.find(({ name }) => name === 'journal_snapshot')?.checked).toBe(false);
+    },
+  );
+
+  it('false-claims leaves the statuses as they are, and says that claims were not checked', async () => {
+    const { files } = serve({ ...rows, claims: [[ANNALS, FIRST]] });
+    files['false-claims'] = htmlAnswer;
+    const { counts, notice, results, sources } = await check(journals);
+    expect(counts).toMatchObject({
+      ambiguous: 1,
+      not_listed: 1,
+      removed_no_reason: 2,
+      title_unmatched: 1,
+      undetermined: 0,
+    });
+    expect(notice).toBe(
+      'The false-claims list could not be read, so false claims were not checked.',
+    );
+    for (const result of results) {
+      expect(result).not.toHaveProperty('false_claim');
+      expect(result).not.toHaveProperty('unchecked');
+    }
+    expect(sources.filter(({ checked }) => !checked).map(({ name }) => name)).toEqual([
+      'false_claims_list',
+    ]);
+  });
+
+  it('joins the notices when several are missing', async () => {
+    const { files } = serve(rows);
+    files['csv-link'] = refused;
+    files['false-claims'] = refused;
+    expect((await check(journals)).notice).toBe(
+      'Entries not processed: 2. Pass the inputs in deferred to oajournals_check_journals again. journal_snapshot could not be read. Results left undetermined: 3. Repeat the call for those in a minute. The false-claims list could not be read, so false claims were not checked.',
+    );
+  });
+});
+
+describe('a live lookup that fails', () => {
+  it('for predecessors leaves undetermined what no listed journal answers', async () => {
+    const { live } = serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    live.predecessors = refused;
+    const { notice, results } = await check([FIRST, UNKNOWN]);
+    expect(results).toMatchObject([
+      { status: 'listed' },
+      { status: 'undetermined', unchecked: ['predecessors'] },
+    ]);
+    expect(results[0]).not.toHaveProperty('unchecked');
+    expect(notice).toBe(
+      'predecessors could not be read. Results left undetermined: 1. Repeat the call for those in a minute.',
+    );
+  });
+
+  it('is named even when it leaves no result undetermined', async () => {
+    const { files } = serve({
+      listed: [listedJournal(ANNALS, { pissn: FIRST }), listedJournal(LETTERS, { pissn: UNKNOWN })],
+    });
+    files['csv-link'] = refused;
+    const { counts, notice } = await check([FIRST, UNKNOWN], 'full');
+    expect(counts).toMatchObject({ listed: 2, undetermined: 0 });
+    expect(notice).toBe(
+      'journal_snapshot could not be read. No result is undetermined because of it, and unchecked marks those it could have added to.',
+    );
+  });
+
+  it('in part puts off the entries it leaves open, and answers the others', async () => {
+    const { asked, index, live } = serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    const last = strangers.at(-1)?.issns[3] ?? '';
+    live.issns = (request) =>
+      readLookup(request).issns.includes(last) ? refused(request) : index.respond(request);
+    const journals = [{ issns: [FIRST] }, ...strangers];
+    const { counts, deferred, notice, processed, results } = await check(journals);
+
+    const lost = asked('issns').find((issns) => issns.includes(last)) ?? [];
+    const open = journals.flatMap((input, input_index) =>
+      input.issns.some((issn) => lost.includes(issn))
+        ? { input, input_index, reason: 'deadline' }
+        : [],
+    );
+    expect(open.length).toBeGreaterThan(0);
+    expect(deferred).toEqual(open);
+    expect(results[0]?.status).toBe('listed');
+    expect(counts).toMatchObject({ listed: 1, not_listed: journals.length - 1 - open.length });
+    expect(processed).toBe(journals.length - open.length);
+    expect(notice).toBe(
+      `Entries not processed: ${open.length}. Pass the inputs in deferred to oajournals_check_journals again.`,
+    );
+  });
+
+  const { refused_query: refusedQuery } =
+    fixtureJson<Record<string, { body: unknown; status: number }>>('index-api/errors.json');
+
+  it.each<readonly [string, () => Response, Partial<Failure>, string]>([
+    [
+      'rate_limited',
+      () => new Response('', { headers: { 'retry-after': '90' }, status: 429 }),
+      { code: JsonRpcErrorCode.RateLimited, message: expect.stringMatching(/\b90 seconds\b/) },
+      'Wait the number of seconds this error states, then repeat the same call.',
+    ],
+    [
+      'upstream_unavailable',
+      () => new Response('', { status: 503 }),
+      { code: JsonRpcErrorCode.ServiceUnavailable },
+      'DOAJ did not answer, or its answer could not be used. Repeat the same call in a minute.',
+    ],
+    [
+      'upstream_rejected',
+      () => Response.json(refusedQuery?.body, { status: refusedQuery?.status ?? 0 }),
+      { code: JsonRpcErrorCode.ServiceUnavailable },
+      'Repeat the call once. If it fails again, send fewer journals in one call.',
+    ],
+  ])('in every part fails the call as %s', async (reason, answer, expected, hint) => {
+    const { asked, live } = serve();
+    live.issns = answer;
+    const error = await failure({ journals: strangers });
+    expect(error).toMatchObject({
+      ...expected,
+      data: { reason, recovery: { hint }, retryable: true },
+    });
+    expect(error.data?.retryAfter).toBe(reason === 'rate_limited' ? 90 : undefined);
+    expect(asked('predecessors')).toEqual([]);
+  });
+
+  it('is not taken for an answer when a renamed field finds nothing', async () => {
+    const { live } = serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    live.issns = () => Response.json({ results: [], total: 0 });
+    expect(await failure({ journals: [FIRST, UNKNOWN] })).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'upstream_unavailable' },
+    });
+  });
+
+  it('stops when the caller leaves', async () => {
+    const { asked, live } = serve();
+    const caller = new AbortController();
+    live.issns = (request) => {
+      const answer = hang(request);
+      caller.abort(new DOMException('The caller left.', 'AbortError'));
+      return answer;
+    };
+    const error = await failure({ journals: [FIRST] }, caller.signal);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.RequestCancelled,
+      message: expect.stringContaining('The caller left.'),
+    });
+    expect(asked('issns')).toHaveLength(1);
+    expect(asked('predecessors')).toEqual([]);
+    expect(clock.elapsedMs()).toBe(0);
+  });
+});
+
+describe('the most entries one call takes', () => {
+  it('answers 1,000 in a summary', async () => {
+    serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    const { counts, deferred, processed, submitted } = await check(Array(1_000).fill(FIRST));
+    expect({ deferred, listed: counts.listed, processed, submitted }).toEqual({
+      deferred: [],
+      listed: 1_000,
+      processed: 1_000,
+      submitted: 1_000,
+    });
+  });
+
+  it('answers 375 with the full detail, and hands back the next', async () => {
+    const { asked } = serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
+    const { deferred, notice, processed, results, submitted } = await check(
+      [...Array(375).fill(FIRST), { issns: [UNKNOWN], title: LETTERS }],
+      'full',
+    );
+    expect(deferred).toEqual([
+      { input: { issns: [UNKNOWN], title: LETTERS }, input_index: 375, reason: 'over_cap' },
+    ]);
+    expect(results).toHaveLength(375);
+    expect({ processed, submitted }).toEqual({ processed: 375, submitted: 376 });
+    expect(notice).toBe(
+      'Entries not processed: 1. Pass the inputs in deferred to oajournals_check_journals again.',
+    );
+    expect(asked('issns')).toEqual([[FIRST]]);
+  });
+});
+
+/** The path of every value a schema allows, written as {@link leavesOf} writes them. */
+function leavesOfSchema(schema: z.core.JSONSchema.BaseSchema, path = ''): string[] {
+  if (schema.type === 'array' && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+    return leavesOfSchema(schema.items as z.core.JSONSchema.BaseSchema, `${path}[]`);
+  }
+  if (!schema.properties) return [path];
+  return Object.entries(schema.properties).flatMap(([key, held]) =>
+    leavesOfSchema(held as z.core.JSONSchema.BaseSchema, path ? `${path}.${key}` : key),
+  );
+}
+
+describe('a batch that fills every field', () => {
+  const rows: OwnRows = {
+    added: [
+      [ANNALS, THIRD, '3-May-2015'],
+      [REVIEWS, FOURTH, '3-May-2016'],
+    ],
+    claims: [['Placeholder *Annals*', FIRST]],
+    journalFile: [
+      COMPLETE_IN_FILE,
+      {
+        'Alternative title': 'Lettere_di_Prova',
+        'Journal ISSN (print version)': '0000-0094',
+        'Journal title': LETTERS,
+      },
+    ],
+    listed: [
+      COMPLETE,
+      listedJournal(LETTERS, {
+        alternative_title: 'Lettere_di_Prova',
+        pissn: '0000-0094',
+        publisher: { name: 'Placeholder & Daughters' },
+      }),
+    ],
+    withdrawn: [
+      ['Placeholder *Annals*', SECOND, '4-May-2020', 'Ceased publishing'],
+      ['Placeholder *Annals*', SECOND, '5/6/2020', '  Not *open* access; <moved> '],
+      ['Placeholder Proceedings', '0000-0108', '4-May-2021', 'Ceased publishing'],
+      ['Placeholder Proceedings', '0000-0116', '4-May-2019', 'Ceased publishing'],
+    ],
+  };
+
+  it('says the same on both surfaces', async () => {
+    const { files } = serve(rows);
+    const complete = await check(
+      [
+        { issns: [FIRST, UNKNOWN, MISTYPED], title: LETTERS },
+        { issns: [FOURTH] },
+        { title: 'Placeholder Proceedings' },
+        { title: 'Placeholder' },
+        {},
+      ],
+      'full',
+    );
+    expect(complete.results.map(({ status }) => status)).toEqual([
+      'listed',
+      'removed_no_reason',
+      'ambiguous',
+      'title_unmatched',
+      'invalid_input',
+    ]);
+
+    // Some fields are set only when a source is missing, so that takes a second call.
+    disposeServices();
+    initServices({ now: clock.now });
+    files['csv-link'] = refused;
+    const partial = await check([UNKNOWN, { issns: [MISTYPED], title: ANNALS }]);
+
+    const filled = new Set(
+      [complete, partial].flatMap((report) =>
+        Object.entries(report).flatMap(([key, held]) => leavesOf(held, key).map(([path]) => path)),
+      ),
+    );
+    const declared = [
+      ...leavesOfSchema(z.toJSONSchema(checkJournalsTool.output)),
+      ...Object.keys(checkJournalsTool.enrichment ?? {}),
+    ];
+    expect(declared.length).toBeGreaterThan(80);
+    expect(declared.filter((path) => !filled.has(path))).toEqual([]);
+  });
+
+  it('would notice a value missing from the text', async () => {
+    serve(rows);
+    const { structured, text } = await call({ detail: 'full', journals: [FIRST] });
+    const report = structured as unknown as Report;
+    const without = (value: string) => missingFromText(report, text.replaceAll(value, ''));
+    expect(without('CLOCKSS')).toEqual(['result.journal.policy.preservation_services[]: CLOCKSS']);
+    expect(without('1234.5')).toEqual(['result.journal.fees.apc_prices[].amount: 1234.5']);
+    expect(without('waiver policy no')).toEqual(['result.journal.fees.waiver: false']);
+  });
+});

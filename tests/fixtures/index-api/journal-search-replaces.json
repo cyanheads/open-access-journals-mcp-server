@@ -1,0 +1,74 @@
+{
+  "total": 2,
+  "page": 1,
+  "pageSize": 50,
+  "timestamp": "2026-12-22T12:42:31.507261Z",
+  "query": "bibjson.replaces.exact:(\"2039-926X\" OR \"2300-3235\")",
+  "results": [
+    {
+      "last_updated": "2026-09-17T10:42:18Z",
+      "bibjson": {
+        "editorial": { "review_process": ["Double anonymous peer review"] },
+        "copyright": { "author_retains": true },
+        "keywords": ["philosophy", "aesthetics", "art and theatre theory"],
+        "plagiarism": { "detection": false },
+        "replaces": ["2039-926X"],
+        "subject": [
+          { "code": "B1-5802", "scheme": "LCC", "term": "Philosophy (General)" },
+          { "code": "BJ1-1725", "scheme": "LCC", "term": "Ethics" }
+        ],
+        "eissn": "2039-9251",
+        "language": ["EN", "IT", "ES"],
+        "title": "Itinera",
+        "institution": { "country": "IT", "name": "University of Milano, Italy" },
+        "preservation": { "has_preservation": true, "service": ["PKP PN"] },
+        "license": [{ "type": "CC BY-SA" }],
+        "ref": { "journal": "https://riviste.unimi.it/index.php/itinera" },
+        "oa_start": 2011,
+        "apc": { "has_apc": false },
+        "other_charges": { "has_other_charges": false },
+        "publication_time_weeks": 14,
+        "publisher": { "country": "IT", "name": "Milano University Press" },
+        "waiver": { "has_waiver": false }
+      },
+      "admin": { "ticked": true, "last_full_review": "2024-02-17" },
+      "id": "79a5db5723494393984bd6e3573b972a",
+      "created_date": "2020-05-26T14:39:18Z"
+    },
+    {
+      "last_updated": "2026-12-11T21:58:25Z",
+      "bibjson": {
+        "editorial": { "review_process": ["Double anonymous peer review"] },
+        "copyright": { "author_retains": false },
+        "keywords": ["veterinary sciences", "animal infectious diseases"],
+        "plagiarism": { "detection": true },
+        "replaces": ["2300-3235"],
+        "subject": [{ "code": "SF600-1100", "scheme": "LCC", "term": "Veterinary medicine" }],
+        "eissn": "2450-8608",
+        "language": ["EN"],
+        "title": "Journal of Veterinary Research",
+        "institution": {
+          "country": "PL",
+          "name": "National Veterinary Research Institute in Pulawy"
+        },
+        "preservation": { "has_preservation": true, "service": ["Portico"] },
+        "license": [{ "type": "CC BY" }],
+        "ref": { "journal": "https://reference-global.com/journal/JVETRES" },
+        "oa_start": 2012,
+        "apc": {
+          "has_apc": true,
+          "max": [{ "price": 750, "currency": "EUR" }, { "price": 3000, "currency": "PLN" }]
+        },
+        "other_charges": { "has_other_charges": false },
+        "publication_time_weeks": 18,
+        "publisher": { "country": "PL", "name": "Paradigm Publishing Services" },
+        "waiver": { "has_waiver": false }
+      },
+      "admin": { "ticked": true },
+      "id": "cc7b896f0aad481a80226fba4f8e03f5",
+      "created_date": "2016-09-25T08:54:56Z"
+    }
+  ],
+  "last": "https://doaj.org/api/v4/search/journals/bibjson.replaces.exact:(%222039-926X%22%20OR%20%222300-3235%22)?page=1&pageSize=50&sort=id.exact:asc",
+  "sort": "id.exact:asc"
+}
