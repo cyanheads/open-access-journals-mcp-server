@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "open-access-journals-mcp-server",
   "version": "0.1.1",
-  "description": "Vet open-access journals, find venues by fees and policy, track withdrawals, search DOAJ articles via MCP. STDIO or Streamable HTTP.",
+  "description": "Check journals against the Directory of Open Access Journals (DOAJ), find where to publish by topic and fees, see which journals were withdrawn and why, search open-access articles via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads"
   },
@@ -36,7 +36,7 @@
     "oajournals_clamp_limits": {
       "type": "string",
       "title": "Clamp result counts",
-      "description": "true (default) applies a count above its cap as the cap, with a notice. false rejects counts above the cap.",
+      "description": "What to do when limit or sample is above a tool's maximum. true (default) applies the maximum, with a notice; false rejects the call.",
       "required": false,
       "default": "true"
     }

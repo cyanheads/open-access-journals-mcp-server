@@ -13,7 +13,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Apply a count above its cap as the cap, with a notice. False advertises each cap as a strict maximum and rejects larger values.',
+      "What to do when limit or sample is above a tool's maximum. True applies the maximum, with a notice; false states the maximum in the schema and rejects the call.",
     ),
 });
 
