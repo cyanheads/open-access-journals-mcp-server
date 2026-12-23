@@ -2,7 +2,7 @@
   "name": "@cyanheads/open-access-journals-mcp-server",
   "version": "0.1.1",
   "mcpName": "io.github.cyanheads/open-access-journals-mcp-server",
-  "description": "Vet open-access journals, find venues by fees and policy, track withdrawals, search DOAJ articles via MCP. STDIO or Streamable HTTP.",
+  "description": "Check journals against the Directory of Open Access Journals (DOAJ), find where to publish by topic and fees, see which journals were withdrawn and why, search open-access articles via MCP. STDIO or Streamable HTTP.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -57,6 +57,7 @@
     "article-processing-charges",
     "research-integrity",
     "bibliometrics",
+    "literature-search",
     "typescript",
     "bun",
     "stdio",
@@ -93,6 +94,7 @@
   },
   "dependencies": {
     "@cyanheads/mcp-ts-core": "^0.13.27",
+    "entities": "^9.0.0",
     "pino-pretty": "^13.2.0",
     "zod": "^4.6.7"
   },
