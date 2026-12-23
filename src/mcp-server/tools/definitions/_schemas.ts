@@ -154,9 +154,9 @@ export const policyFilterShape = {
     'true: the journal has a fee-waiver policy, for example for authors from low-income countries. false: it has none.',
   ),
   publisher: namesInput().describe(
-    'Publisher names, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, so University Press finds every publisher with those words together.',
+    'Publisher names, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, so University Press finds every publisher with those words together. & and "and" find each other.',
   ),
   added_since: blankAsUnset(z.iso.date().optional()).describe(
-    'Earliest date the journal was added to DOAJ, as YYYY-MM-DD.',
+    'Earliest date the journal was added to DOAJ, as YYYY-MM-DD. Can miss a journal that came back after a withdrawal, which can keep its first date.',
   ),
 } satisfies { [Name in keyof PolicyFilterInput]-?: z.ZodType<PolicyFilterInput[Name]> };

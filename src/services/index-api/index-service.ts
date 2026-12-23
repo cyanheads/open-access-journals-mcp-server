@@ -29,6 +29,7 @@ import { canonicalIssns } from '@/services/journals/identifiers.js';
 import {
   CONTROL_ISSNS,
   CONTROL_PREDECESSOR_ISSNS,
+  ISSN_FIELD,
   type KeyQuery,
   LOOKUP_SORT,
   lookupQuery,
@@ -38,8 +39,8 @@ import { recordDois, recordIssns } from './mappers.js';
 import {
   advance,
   continuedQuery,
+  isSendable,
   longestInput,
-  longestUrlChars,
   MAX_URL_CHARS,
   PAGE_SIZE,
   type PageRequest,
@@ -404,7 +405,7 @@ class LiveIndexService implements IndexService {
       {
         always: clauses.length > 0 ? [] : CONTROL_ISSNS,
         clauses,
-        field: 'index.issn.exact',
+        field: ISSN_FIELD,
         keyInput: 'issns',
         keysOf: recordIssns,
         sideRead,
@@ -812,7 +813,7 @@ function unavailable(message: string): McpError {
 }
 
 function assertSendable(plan: SearchPlan): void {
-  if (longestUrlChars(plan) > MAX_URL_CHARS) throw queryTooLong(longestInput(plan.query));
+  if (!isSendable(plan)) throw queryTooLong(longestInput(plan.query));
 }
 
 function queryTooLong(input: string | undefined): McpError {

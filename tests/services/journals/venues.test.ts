@@ -16,6 +16,7 @@ const [ONE, TWO, THREE, FOUR] = ['0000-0019', '0000-0027', '0000-0035', '0000-00
 const ENDS_IN_X = '0000-006X';
 
 const article = (title: string, issns: string[], date: { month?: number; year?: number } = {}) => ({
+  added_on: '2026-01-01',
   author_count: 0,
   authors: [],
   full_text: [],

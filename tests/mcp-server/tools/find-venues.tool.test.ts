@@ -12,6 +12,7 @@ import { findVenuesTool } from '@/mcp-server/tools/definitions/find-venues.tool.
 import { searchJournalsTool } from '@/mcp-server/tools/definitions/search-journals.tool.js';
 import { getVenueSamples } from '@/services/init-services.js';
 import { issnOf } from '../../fixtures/check/sources.js';
+import { FIFTY_INSTITUTIONS } from '../../fixtures/search/institution-names.js';
 import { describeLiveTool, expectSharedFailure } from '../../fixtures/search/live-tool-suite.js';
 import {
   charging,
@@ -153,6 +154,16 @@ describe('a venue', () => {
     ]);
     expect(fieldsOf(rows[0])).toMatchObject(SPARSE_JOURNAL_TEXT);
     expect(rows[0]).toContain('year not recorded: not recorded · DOI not recorded');
+  });
+});
+
+describe('the articles shown for a venue', () => {
+  it('have their titles as plain text, on both surfaces', async () => {
+    const title = 'Reef Prawn <i>Penaeus</i> at 10<sup>5</sup> &amp;#956;m';
+    serve({ articles: [paper(title, '2026-02', ONE)], journals: [journal('Reef Notes', ONE)] });
+    const answer = await find();
+    expect(examplesOf(answer)).toEqual(['Reef Prawn Penaeus at 10^5 μm']);
+    expect(answer.rows[0]).toContain('year 2026: Reef Prawn Penaeus at 10^5 μm · DOI');
   });
 });
 
@@ -455,6 +466,70 @@ describe('the sample', () => {
   });
 });
 
+describe('the spellings of a publisher', () => {
+  const NOTICE =
+    "Each publisher was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.";
+  const published = (issn: string, name: string) => ({
+    article: paperIn({ issns: [issn], publisher: name }, `in ${name}`, '2026-01'),
+    journal: journal(`of ${name}`, issn, { publisher: { name } }),
+  });
+  const PAIR = [published(ONE, 'Science & Technology'), published(TWO, 'Science and Technology')];
+  const RECORDS = {
+    articles: PAIR.map(({ article }) => article),
+    journals: PAIR.map(({ journal: record }) => record),
+  };
+  /** Whether each request asked for `&` where "and" was given, by what it searched. */
+  const askedForBoth = ({ seen }: SimulatedDirectory) =>
+    Object.fromEntries(
+      seen.map(({ query, target }) => [target, query.includes('"Science & Technology')]),
+    );
+
+  it('are asked for in the articles and in the journals', async () => {
+    const index = serve(RECORDS);
+    const answer = await find({ publisher: 'Science and Technology' });
+    expect(titlesOf(answer)).toHaveLength(2);
+    expect(answer.data.filters_applied).toEqual({ publisher: ['Science and Technology'] });
+    expect(answer.data).not.toHaveProperty('notice');
+    expect(askedForBoth(index)).toEqual({ articles: true, journals: true });
+  });
+
+  it('give way in both when fifty real names leave no room, with a sample of its own', async () => {
+    const index = serve(RECORDS);
+    const long = [...FIFTY_INSTITUTIONS.slice(0, 45), 'Science and Technology'];
+    const answer = await find({ publisher: long });
+    expect(titlesOf(answer)).toEqual(['of Science and Technology']);
+    expect(answer.data).toMatchObject({ journals_seen: 1, matching_total: 1, notice: NOTICE });
+    expect(askedForBoth(index)).toEqual({ articles: false, journals: false });
+    // The kept sample of the narrower query is not handed to the wider one.
+    const { data } = await find({ publisher: 'Science and Technology' });
+    expect(data).toMatchObject({ matching_total: 2, total: 2 });
+  });
+
+  it.each([
+    ['the journals beside 20 ISSNs', 'reef', 300, 399],
+    ['the articles beside a long topic', `reef ${'OR lagoon '.repeat(13)}`, 200, 214],
+  ])('give way in both at the length that only %s can not hold', async (_, topic, filler, turn) => {
+    const outcomes: boolean[] = [];
+    const index = serve(RECORDS);
+    for (let more = turn - 20; more <= turn + 20; more += 4) {
+      index.seen.length = 0;
+      const names = Array.from(
+        { length: 3 },
+        (_name, at) => `Science and Technology ${at} ${'x'.repeat(at === 0 ? more : filler)}`,
+      );
+      const answer = await find({ publisher: [...names, 'Science and Technology'], topic });
+      const { articles, journals } = askedForBoth(index);
+      expect(journals).toBe(articles);
+      expect(answer.data.notice === NOTICE).toBe(!articles);
+      expect(titlesOf(answer)).toHaveLength(articles ? 2 : 1);
+      outcomes.push(articles === true);
+    }
+    expect(outcomes[0]).toBe(true);
+    expect(outcomes.at(-1)).toBe(false);
+    expect(outcomes.toSorted((a, b) => Number(b) - Number(a))).toEqual(outcomes);
+  });
+});
+
 describe('pages', () => {
   const TWELVE = Array.from({ length: 12 }, (_, index) => issnOf(index + 1));
   /** The first journal has twelve articles, the last has one. */
@@ -562,8 +637,8 @@ describe('pages', () => {
 });
 
 describe('notices', () => {
-  const NO_ARTICLE =
-    'No article matches every word. Drop a word, or join alternatives and plurals with OR.';
+  const FEWER = 'Drop a word, or join alternatives and plurals with OR.';
+  const NO_ARTICLE = `No article matches every word. ${FEWER}`;
   const FOUND = [paper('one', '2026-02', ONE), paper('two', '2026-01', TWO)];
   const STOPPED = [ONE, TWO].map((issn) =>
     journal(`stopped ${issn}`, issn, { discontinued_date: '2019-01-31' }),
@@ -571,15 +646,15 @@ describe('notices', () => {
 
   it.each<[input: ToolInput, notice: string]>([
     [{ topic: 'kelp' }, NO_ARTICLE],
-    [{ published_since: '2026-06-01' }, `${NO_ARTICLE} An earlier published_since can help too.`],
+    [{ published_since: '2026-06-01' }, `${FEWER} An earlier published_since can help too.`],
     [{ topic: 'kelp', waiver: true }, NO_ARTICLE],
     [
       { country: 'BR', language: 'pt', waiver: true },
-      `${NO_ARTICLE} Only articles whose journal meets country and language were counted, so relaxing one can help too.`,
+      `${FEWER} Only articles whose journal meets country and language were counted, so relaxing one can help too.`,
     ],
     [
       { country: 'BR', published_since: '2026-06-01' },
-      `${NO_ARTICLE} An earlier published_since can help too. Only articles whose journal meets country were counted, so relaxing it can help too.`,
+      `${FEWER} An earlier published_since can help too. Only articles whose journal meets country were counted, so relaxing it can help too.`,
     ],
     [
       { fees: 'none', waiver: true },

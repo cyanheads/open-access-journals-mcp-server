@@ -1,18 +1,24 @@
 /**
  * @fileoverview `oajournals_search_journals` as a client meets it: which
- * journals come back and in what order, what `max_apc` keeps, what each empty or
- * partial answer says, and the same data on both surfaces. Only the network and
- * the clock are faked.
+ * journals come back and in what order, what `max_apc` keeps, what the full
+ * detail adds and waits for, what each empty or partial answer says, and the
+ * same data on both surfaces. Only the network and the clock are faked.
  * @module tests/mcp-server/tools/search-journals.tool.test
  */
 
+import type { AnyToolDefinition, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
+import { checkJournalsTool } from '@/mcp-server/tools/definitions/check-journals.tool.js';
 import { findVenuesTool } from '@/mcp-server/tools/definitions/find-venues.tool.js';
 import { searchJournalsTool } from '@/mcp-server/tools/definitions/search-journals.tool.js';
+import { CONTROL_SUCCESSOR, PLOS_ONE } from '../../fixtures/index-controls.js';
+import { FIFTY_INSTITUTIONS } from '../../fixtures/search/institution-names.js';
 import { describeLiveTool } from '../../fixtures/search/live-tool-suite.js';
 import {
   charging,
+  filedUnder,
   onDay,
   RICH_JOURNAL,
   RICH_JOURNAL_ROW,
@@ -24,7 +30,16 @@ import { fieldsOf, type ToolInput, useSearchTools } from '../../fixtures/search/
 import { NO_APC_KEPT } from '../../fixtures/texts.js';
 import type { RawRecord, SearchAnswer } from '../../helpers/fixtures.js';
 import { type SimulatedDirectory, sparseRecord } from '../../helpers/simulated-index.js';
-import { movedTo, readCursor } from '../../helpers/tool-call.js';
+import { answerOf, movedTo, readCursor, textOf } from '../../helpers/tool-call.js';
+import { hang, hostRoute } from '../../helpers/upstream.js';
+import {
+  csvFileAnswer,
+  type Answer as FileAnswer,
+  htmlAnswer,
+  journalCsv,
+  redirectAnswer,
+  storageUrl,
+} from '../../services/files/support.js';
 
 const tools = useSearchTools();
 const search = (input: ToolInput) => tools.ask(searchJournalsTool, input);
@@ -60,6 +75,7 @@ describe('what every live search promises', () => {
       'added_since',
       'sort',
       'limit',
+      'detail',
     ],
     other: { input: { topic: 'reef' }, tool: findVenuesTool },
     textInput: 'query',
@@ -505,9 +521,427 @@ describe('notices', () => {
     );
   });
 
+  it('say what was ignored in the query and in publisher', async () => {
+    serve([sparseRecord(1, { publisher: { name: 'Univ Press' }, title: 'Nurs' })]);
+    const { data } = await search({ publisher: 'Univ*', query: 'nurs* -vivax OR nurs' });
+    expect(data.query_read_as).toBe('nurs AND (-vivax OR nurs)');
+    expect(data.notice).toBe(
+      'Wildcards (* and ?) are not supported and were ignored. Join the variants with OR, as in antibiotic OR antibiotics. A hyphen before a word does not exclude it. Write NOT in capitals instead, as in malaria NOT vivax. Wildcards (* and ?) in publisher were ignored. Only whole words match there.',
+    );
+  });
+
+  it('say that the other spellings of publishers did not fit', async () => {
+    serve([
+      sparseRecord(1, { publisher: { name: 'Science & Art' } }),
+      sparseRecord(2, { publisher: { name: 'Science and Art' } }),
+    ]);
+    const few = await search({ publisher: 'Science and Art' });
+    expect(few.data.total).toBe(2);
+    expect(few.data).not.toHaveProperty('notice');
+    const { data } = await search({
+      publisher: [...FIFTY_INSTITUTIONS.slice(0, 49), 'Science and Art'],
+    });
+    expect(data).toMatchObject({
+      notice:
+        "Each publisher was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+      total: 1,
+    });
+  });
+
   it('are left out when there is nothing to say', async () => {
     serve([sparseRecord(1)]);
     expect((await search({ query: 'record' })).data).not.toHaveProperty('notice');
+  });
+});
+
+describe('the full detail', () => {
+  const TIDAL: RawRecord = {
+    ...RICH_JOURNAL,
+    bibjson: {
+      ...RICH_JOURNAL.bibjson,
+      deposit_policy: { service: ['Open Policy Finder'], url: 'https://tidal.example.org/deposit' },
+      oa_start: 2009,
+      plagiarism: { detection: true },
+      preservation: { has_preservation: false, national_library: ['National Library of Nowhere'] },
+      ref: {
+        author_instructions: 'https://tidal.example.org/authors',
+        journal: 'https://tidal.example.org/',
+      },
+    },
+  };
+  const TIDAL_POLICY = {
+    deposit_policy_directories: ['Open Policy Finder'],
+    keywords: ['reef'],
+    national_libraries: ['National Library of Nowhere'],
+    open_access_since: 2009,
+    plagiarism_screening: true,
+    urls: {
+      author_instructions: 'https://tidal.example.org/authors',
+      deposit_policy: 'https://tidal.example.org/deposit',
+    },
+  };
+  const FROM_FILE = {
+    article_records: { count: 321, latest_added: '2026-10-11', snapshot_date: '2026-11-21' },
+    record_updated: { date: '2025-09-08', snapshot_date: '2026-11-21' },
+  };
+  const NO_FILE =
+    'The journal file could not be read, so policy lacks article_records and record_updated. Repeat the call in a minute to get them.';
+  /** Refuses in the way that is not worth another attempt. */
+  const refused = () => new Response('', { status: 403 });
+
+  /** Serves a journal file that holds these journals and no other. */
+  const serveFile = (...journals: readonly RawRecord[]) => {
+    const files = tools.serveFiles();
+    files.answers['csv-file'] = csvFileAnswer(
+      journalCsv(
+        journals.map(({ bibjson, id }) => ({
+          'Journal EISSN (online version)': String(bibjson.eissn),
+          'Last updated Date': '2025-09-08T07:06:05Z',
+          'Most Recent Article Added': '2026-10-11T12:13:14Z',
+          'Number of Article Records': '321',
+          'URL in DOAJ': `https://doaj.org/toc/${id}`,
+        })),
+      ),
+    );
+    return files;
+  };
+  const delayed =
+    (ms: number, answer: FileAnswer): FileAnswer =>
+    async (request) => {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return answer(request);
+    };
+  const policiesOf = ({ data }: Awaited<ReturnType<typeof search>>) =>
+    data.journals.map(({ policy }) => policy);
+
+  it('adds the policies to each row, with what the journal file holds about it', async () => {
+    serve([TIDAL, SPARSE_JOURNAL]);
+    serveFile(TIDAL);
+    const { data, rows } = await search({ detail: 'full', sort: 'id' });
+    // The file doesn't hold the sparse one, which is no reason for a notice.
+    expect(data).not.toHaveProperty('notice');
+    expect(data.journals).toHaveLength(2);
+    expect(data.journals).toEqual(
+      expect.arrayContaining([
+        { ...RICH_JOURNAL_ROW, policy: { ...TIDAL_POLICY, ...FROM_FILE } },
+        { ...SPARSE_JOURNAL_ROW, policy: { keywords: [], urls: {} } },
+      ]),
+    );
+    const texts = Object.fromEntries(
+      rows.map((row, index) => [data.journals[index]?.title, fieldsOf(row)]),
+    );
+    expect(texts['Tidal Letters']).toMatchObject({
+      'Article records': '321, latest added 2026-10-11, in the journal file of 2026-11-21',
+      'Record last edited': '2025-09-08, in the journal file of 2026-11-21',
+    });
+    expect(texts['Reef Notes']).toMatchObject({
+      ...SPARSE_JOURNAL_TEXT,
+      'Article records': 'not recorded',
+      'Record last edited': 'not recorded',
+    });
+  });
+
+  it('says the same of a journal as a check does, on both surfaces', async () => {
+    serve([PLOS_ONE, CONTROL_SUCCESSOR, TIDAL]);
+    const files = tools.serveFiles();
+    tools.upstream.route(hostRoute('docs.google.com', (request) => files.fetch(request)));
+    const call = async (tool: AnyToolDefinition, input: ToolInput) => {
+      const sent = input as z.input<AnyToolDefinition['input']>;
+      return tools.clock.settle(runToolContract(tool, sent));
+    };
+    const found = await call(searchJournalsTool, { detail: 'full', max_apc: 9_000 });
+    const checked = await call(checkJournalsTool, {
+      detail: 'full',
+      journals: ['0000-0027', '1932-6203'],
+    });
+
+    const { journals } = answerOf<z.infer<typeof searchJournalsTool.output>>(found);
+    const { results } = answerOf<z.infer<typeof checkJournalsTool.output>>(checked);
+    expect(journals.map(({ title }) => title)).toEqual(['Tidal Letters', 'PLoS ONE']);
+    expect(journals).toEqual(results.map(({ journal }) => journal));
+    expect(journals[1]?.policy).toMatchObject({
+      article_records: { count: 376_587, latest_added: '2026-11-21', snapshot_date: '2026-11-21' },
+      record_updated: { date: '2026-02-24', snapshot_date: '2026-11-21' },
+    });
+
+    const [rows] = found.content;
+    const blocks = rows?.type === 'text' ? rows.text.split(/\n(?=- \*\*)/) : [];
+    expect(blocks).toHaveLength(2);
+    for (const block of blocks) expect(textOf(checked)).toContain(block);
+  });
+
+  it.each([{}, { detail: 'summary' }, { detail: '' }, { detail: '  ' }])(
+    'is left out by %j, and so is the journal file',
+    async (input) => {
+      serve([TIDAL]);
+      // No file is served, so a request for one would fail this test.
+      const { data } = await search(input);
+      expect(data.journals).toEqual([RICH_JOURNAL_ROW]);
+      expect(tools.upstream.calls).toHaveLength(1);
+    },
+  );
+
+  it.each(['everything', 'FULL', true, 1])('can not be %j', async (detail) => {
+    const { code } = await tools.askFailing(searchJournalsTool, { detail });
+    expect(code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(tools.upstream.calls).toHaveLength(0);
+  });
+
+  it.each([
+    [{}, 25, undefined],
+    [{ limit: 50 }, 50, undefined],
+    [{ limit: 80 }, 50, 'Requested limit 80; applied 50, the most one call takes.'],
+  ])('keeps the page size: %j gives %i', async (input, count, notice) => {
+    const journals = list(60, (seed) => sparseRecord(seed, { eissn: '0000-0027' }));
+    serve(journals);
+    serveFile(...journals);
+    const answer = await search({ ...input, detail: 'full' });
+    expect(answer.data.notice).toBe(notice);
+    expect(policiesOf(answer)).toEqual(
+      Array.from({ length: count }, () => ({ ...FROM_FILE, keywords: [], urls: {} })),
+    );
+  });
+
+  describe('and the journal file', () => {
+    it('is read beside the live search, which waits for nothing', async () => {
+      const [liveAsked, fileAsked] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const files = serveFile(TIDAL);
+      const { 'csv-file': file, 'csv-link': link } = files.answers;
+      // Each side answers only once the other has been asked, so neither can go first.
+      files.answers['csv-link'] = (request) => {
+        fileAsked.resolve();
+        return link(request);
+      };
+      files.answers['csv-file'] = async (request) => {
+        await liveAsked.promise;
+        return file(request);
+      };
+      tools.serve({ journals: [TIDAL] }, async (request, index) => {
+        liveAsked.resolve();
+        await fileAsked.promise;
+        return index.respond(request);
+      });
+      expect(policiesOf(await search({ detail: 'full' }))).toEqual([
+        { ...TIDAL_POLICY, ...FROM_FILE },
+      ]);
+      expect(tools.clock.elapsedMs()).toBeLessThan(1_000);
+    });
+
+    it('is waited for on a first load of 19 seconds', async () => {
+      serve([TIDAL]);
+      const files = serveFile(TIDAL);
+      files.answers['csv-file'] = delayed(19_000, files.answers['csv-file']);
+      const answer = await search({ detail: 'full' });
+      expect(policiesOf(answer)).toEqual([{ ...TIDAL_POLICY, ...FROM_FILE }]);
+      expect(answer.data).not.toHaveProperty('notice');
+    });
+
+    it('is given up after 20 seconds, and is there for the next call', async () => {
+      serve([TIDAL]);
+      const files = serveFile(TIDAL);
+      files.answers['csv-file'] = delayed(21_000, files.answers['csv-file']);
+      const early = await search({ detail: 'full' });
+      expect(tools.clock.elapsedMs()).toBe(20_000);
+      expect(early.data.journals).toEqual([{ ...RICH_JOURNAL_ROW, policy: TIDAL_POLICY }]);
+      expect(early.data.notice).toBe(NO_FILE);
+      expect(early.text).toContain(NO_FILE);
+
+      const late = await search({ detail: 'full' });
+      expect(policiesOf(late)).toEqual([{ ...TIDAL_POLICY, ...FROM_FILE }]);
+      expect(late.data).not.toHaveProperty('notice');
+      expect(files.requested()).toEqual(['csv-link', 'csv-file']);
+    });
+
+    it.each([
+      { arrivesMs: 4_000, date: '2026-12-21', what: 'the new copy when it comes in time' },
+      { arrivesMs: 6_000, date: '2026-11-21', what: 'the copy held when it does not' },
+    ])('is due for a re-check after a day, and gives $what', async ({ arrivesMs, date }) => {
+      serve([TIDAL]);
+      const files = serveFile(TIDAL);
+      await search({ detail: 'full' });
+      await tools.clock.advance(25 * 3_600_000);
+      const next = redirectAnswer(storageUrl('doaj_journalcsv_20261221_2320_utf8.csv'));
+      files.answers['csv-link'] = delayed(arrivesMs, next);
+      const askedAt = tools.clock.elapsedMs();
+      const answer = await search({ detail: 'full' });
+      expect(policiesOf(answer)).toMatchObject([
+        { article_records: { snapshot_date: date }, record_updated: { snapshot_date: date } },
+      ]);
+      expect(answer.data).not.toHaveProperty('notice');
+      expect(tools.clock.elapsedMs() - askedAt).toBe(Math.min(arrivesMs, 5_000));
+    });
+
+    it.each<[what: string, answer: FileAnswer]>([
+      ['is refused', refused],
+      ['is a web page', htmlAnswer],
+    ])('costs no row when it %s, and says what is missing', async (_, answer) => {
+      serve([TIDAL, SPARSE_JOURNAL]);
+      const summary = await search({});
+      const files = serveFile(TIDAL);
+      files.answers['csv-link'] = answer;
+      for (const call of [1, 2]) {
+        const { data } = await search({ detail: 'full' });
+        expect(data.journals.map(({ policy: _policy, ...row }) => row)).toEqual(
+          summary.data.journals,
+        );
+        expect(data.journals.map(({ policy }) => policy)).toEqual(
+          expect.arrayContaining([TIDAL_POLICY, { keywords: [], urls: {} }]),
+        );
+        expect(data).toMatchObject({ notice: NO_FILE, total: 2 });
+        // The second call comes before the next attempt is due, and starts none.
+        expect(files.requested(), `after call ${call}`).toEqual(['csv-link']);
+      }
+      expect(tools.clock.elapsedMs()).toBeLessThan(2_000);
+    });
+
+    it('is not mentioned beside a page without journals', async () => {
+      const index = serve(list(3, (seed) => sparseRecord(seed)));
+      serveFile(TIDAL).answers['csv-link'] = refused;
+      const none = await search({ detail: 'full', query: 'kelp' });
+      expect(none.data).toMatchObject({ journals: [], notice: BROAD_RECORDS });
+
+      const { data: first } = await search({ detail: 'full', limit: 2 });
+      expect(first.notice).toBe(NO_FILE);
+      index.journals.splice(0);
+      const { data: last } = await search({ cursor: first.next_cursor, detail: 'full', limit: 2 });
+      expect(last).toMatchObject({
+        journals: [],
+        notice: 'No further journal matches.',
+        total: 3,
+      });
+    });
+
+    it('is mentioned after what was changed in the inputs', async () => {
+      serve([TIDAL]);
+      serveFile(TIDAL).answers['csv-link'] = refused;
+      const { data } = await search({ detail: 'full', limit: 90, max_apc: 5_000 });
+      expect(data.journals).toHaveLength(1);
+      expect(data.notice).toBe(
+        `Requested limit 90; applied 50, the most one call takes. ${NO_APC_KEPT} ${NO_FILE}`,
+      );
+    });
+
+    it('is waited for once, however many inputs need it', async () => {
+      const journal = filedUnder(TIDAL, 'Q', 'QH1-278.5');
+      serve([journal]);
+      const files = serveFile(TIDAL);
+      files.answers['csv-file'] = delayed(300_000, files.answers['csv-file']);
+      const { data } = await search({ detail: 'full', subject: 'QH1-278.5' });
+      expect(tools.clock.elapsedMs()).toBeLessThan(21_000);
+      expect(data.journals).toEqual([{ ...RICH_JOURNAL_ROW, policy: TIDAL_POLICY }]);
+      expect(data.notice).toBe(
+        `Subject QH1-278.5 was sent unchecked, because the subject list has not loaded. A mistyped code finds nothing. ${NO_FILE}`,
+      );
+    });
+
+    it('gives a named subject and the full detail from one read', async () => {
+      serve([filedUnder(PLOS_ONE, 'Q')]);
+      const files = tools.serveFiles();
+      const answer = await search({ detail: 'full', subject: 'science' });
+      expect(policiesOf(answer)).toMatchObject([{ record_updated: { date: '2026-02-24' } }]);
+      expect(answer.data.filters_applied).toEqual({ subject: ['Science'] });
+      expect(files.requested()).toEqual(['csv-link', 'csv-file']);
+    });
+  });
+
+  it('fails with the live search, without waiting for the file', async () => {
+    tools.serve({}, refused);
+    const files = serveFile(TIDAL);
+    files.answers['csv-file'] = delayed(19_000, files.answers['csv-file']);
+    const { data } = await tools.askFailing(searchJournalsTool, { detail: 'full' });
+    expect(data.reason).toBe('upstream_unavailable');
+    expect(tools.clock.elapsedMs()).toBeLessThan(1_000);
+  });
+
+  it('starts no search and no file for a cursor it can not use', async () => {
+    const { data } = await tools.askFailing(searchJournalsTool, { cursor: '7', detail: 'full' });
+    expect(data.reason).toBe('invalid_cursor');
+    expect(tools.upstream.calls).toHaveLength(0);
+  });
+
+  describe('when the caller leaves', () => {
+    const GONE = { code: JsonRpcErrorCode.RequestCancelled, message: 'The client went away.' };
+    /** Leaves two seconds after the first live request. */
+    const leaving = (
+      answer: (request: Request, index: SimulatedDirectory) => Response | Promise<Response>,
+    ) => {
+      const caller = new AbortController();
+      tools.serve({ journals: [TIDAL] }, (request, index) => {
+        setTimeout(() => caller.abort(new Error(GONE.message)), 2_000);
+        return answer(request, index);
+      });
+      return caller.signal;
+    };
+
+    it('ends the wait for the file, whose load goes on for others', async () => {
+      const files = serveFile(TIDAL);
+      files.answers['csv-file'] = delayed(9_000, files.answers['csv-file']);
+      const signal = leaving((request, index) => index.respond(request));
+      const failure = await tools.askFailing(searchJournalsTool, { detail: 'full' }, signal);
+      expect(failure).toMatchObject(GONE);
+      expect(tools.clock.elapsedMs()).toBe(2_000);
+
+      expect(policiesOf(await search({ detail: 'full' }))).toEqual([
+        { ...TIDAL_POLICY, ...FROM_FILE },
+      ]);
+      expect(files.requested()).toEqual(['csv-link', 'csv-file']);
+    });
+
+    it('ends the live search, with the file there', async () => {
+      serveFile(TIDAL);
+      let sent: Request | undefined;
+      const signal = leaving((request) => {
+        sent = request;
+        return hang(request);
+      });
+      const failure = await tools.askFailing(searchJournalsTool, { detail: 'full' }, signal);
+      expect(failure).toMatchObject(GONE);
+      expect(tools.clock.elapsedMs()).toBe(2_000);
+      expect(sent?.signal.aborted).toBe(true);
+    });
+  });
+
+  describe('and a cursor', () => {
+    const THREE = [1, 2, 3].map((day) =>
+      sparseRecord(day, { publisher: { country: 'BR' } }, onDay(day)),
+    );
+    /** The second page of `country: 'BR', limit: 1`, from before the tool had this input. */
+    const ISSUED_BEFORE =
+      'eyJ2IjoxLCJxIjoiZm5aTkdvTjdrRWFDeDBMRyIsInAiOnsiYiI6IjIwMjUtMDEtMDNUMDA6MDA6MDBaIiwiayI6MSwicyI6MH0sIm4iOjN9';
+
+    it.each([
+      ['summary', 'full'],
+      ['full', 'summary'],
+      [undefined, 'full'],
+      ['full', undefined],
+    ])('go on from %s to %s', async (before, then) => {
+      serve(THREE);
+      serveFile(TIDAL);
+      const input = { country: 'BR', limit: 1 };
+      const { data: first } = await search({ ...input, detail: before });
+      const next = await search({ ...input, cursor: first.next_cursor, detail: then });
+      expect(titlesOf(next)).toEqual(['Record 2']);
+      expect(next.data.journals[0] && 'policy' in next.data.journals[0]).toBe(then === 'full');
+    });
+
+    it.each([undefined, 'summary', 'full'])('issued earlier goes on with %s', async (detail) => {
+      serve(THREE);
+      serveFile(TIDAL);
+      const next = await search({ country: 'BR', cursor: ISSUED_BEFORE, detail, limit: 1 });
+      expect(titlesOf(next)).toEqual(['Record 2']);
+      expect(next.data.total).toBe(3);
+    });
+
+    it('is still refused beside another changed input', async () => {
+      serve(THREE);
+      const { data } = await search({ country: 'BR', limit: 1 });
+      const failure = await tools.askFailing(searchJournalsTool, {
+        country: 'AR',
+        cursor: data.next_cursor,
+        detail: 'full',
+      });
+      expect(failure.data.reason).toBe('invalid_cursor');
+    });
   });
 });
 

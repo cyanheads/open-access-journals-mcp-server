@@ -6,6 +6,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { parentOf } from '@/services/files/subject-path.js';
 import { callDeadline } from '@/services/http/deadline.js';
 import { getClock, getFileStore } from '@/services/init-services.js';
 import { resolvePolicyFilters } from '@/services/journals/filters.js';
@@ -18,10 +19,10 @@ import {
   NO_VALUE,
   summarizeJournals,
 } from '@/services/journals/summary.js';
-import { resolveSubjects } from '@/services/journals/vocabulary.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
+import { writeNotice } from './_notices.js';
 import { blankAsUnset, listInput, policyFilterShape } from './_schemas.js';
 import { labeled, nextPage, recorded } from './_text.js';
 
@@ -248,11 +249,7 @@ export const summarizeJournalsTool = tool(NAME, {
     }
 
     const filters = resolvePolicyFilters(input, subjects);
-    const subjectPaths =
-      input.subject &&
-      resolveSubjects(input.subject, subjects).resolved.flatMap((subject) =>
-        subject.kind === 'listed' ? [subject.entry.path] : [],
-      );
+    const { subjectPaths } = filters;
     const { groups, overall } = summarizeJournals(rows.filter(filters.matches), {
       currency,
       groupBy,
@@ -270,7 +267,7 @@ export const summarizeJournalsTool = tool(NAME, {
       order_applied: ORDER_TEXT[sort],
       counting_rule: countingRule(groupBy, groupBy.includes('subject') ? subjectPaths : undefined),
     });
-    const notices = [
+    writeNotice(ctx, [
       page.notice,
       ...filters.notices,
       overall.journals === 0 &&
@@ -278,8 +275,7 @@ export const summarizeJournalsTool = tool(NAME, {
       !groupBy.includes('currency') &&
         overall.apc_journals < overall.apc &&
         `Journals that charge an APC but quote no price in ${currency}: ${overall.apc - overall.apc_journals} of ${overall.apc}. The median leaves them out. Group by currency to see the others.`,
-    ].filter((notice) => typeof notice === 'string');
-    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    ]);
 
     ctx.log.info('Summarized journals', { groupBy, groups: groups.length });
     return {
@@ -304,7 +300,7 @@ export const summarizeJournalsTool = tool(NAME, {
         : ['No groups.']),
       '',
       labeled('Overall', figuresText(overall)),
-      ...nextPage(next_cursor).flatMap((line) => ['', line]),
+      ...nextPage(next_cursor),
     ];
     return [{ type: 'text', text: text.join('\n') }];
   },
@@ -317,9 +313,7 @@ function countingRule(
 ): string {
   const several = groupBy.filter((name) => MULTI_VALUED.has(name)).map((name) => PLURALS[name]);
   // A subject given together with the one above it is also that one's child group, and holds everything below it.
-  const direct = subjectPaths?.filter(
-    (path) => !subjectPaths.includes(path.slice(0, Math.max(0, path.lastIndexOf(': ')))),
-  );
+  const direct = subjectPaths?.filter((path) => !subjectPaths.includes(parentOf(path) ?? ''));
   return [
     several.length > 0
       ? `A journal with several ${several.join(' or ')} is counted once in each, so groups do not add up to overall.`

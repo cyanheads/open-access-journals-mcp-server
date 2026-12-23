@@ -1,28 +1,27 @@
 /**
- * @fileoverview The journal row that searches and checks return, and the policy
- * block of a full check: output schemas and Markdown. The rows themselves come
- * from `toJournalRow` and `toJournalPolicy`.
+ * @fileoverview The journal row, and the policy block that the full detail adds
+ * to it: output schemas, Markdown, and the `detail` input. The rows themselves
+ * come from `toJournalRow` and `describeJournal`.
  * @module mcp-server/tools/definitions/_journal-row
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
 import type { JournalPolicy, JournalRow } from '@/services/index-api/mappers.js';
+import {
+  type DescribedJournal,
+  type FullPolicy,
+  JOURNAL_DETAILS,
+} from '@/services/journals/describe-journal.js';
+import { blankAsUnset } from './_schemas.js';
 import { addressLink, link, NOT_RECORDED, nestedField, recorded, recordedList } from './_text.js';
 
-/** `T` without the `undefined` Zod infers beside `?`. */
-type Plain<T> = T extends readonly (infer Item)[]
-  ? Plain<Item>[]
-  : T extends object
-    ? { [K in keyof T]: Plain<Exclude<T[K], undefined>> }
-    : T;
+/** The `detail` input of the tools that return {@link describedJournalSchema}. */
+export const journalDetailInput = blankAsUnset(z.enum(JOURNAL_DETAILS).default('summary')).describe(
+  "summary: each journal's main facts, fees, and license. full: also its policies and their pages, keywords, archiving, article counts, and the date DOAJ last edited its record.",
+);
 
-/** True only for types with the same keys, each required or optional in both. */
-type Same<A, B> =
-  (<T>() => T extends Plain<A> ? 1 : 2) extends <T>() => T extends Plain<B> ? 1 : 2 ? true : false;
-
-/** `Output`, as long as the schema it was inferred from describes `Row` exactly. */
-type InStep<Output, Row> =
-  Same<Output, Row> extends true ? Output : 'The schema and the row type differ.';
+/** A schema for each field of a row, so that a field added to one side alone doesn't compile. */
+type FieldsOf<Row> = Record<keyof Row, z.ZodType>;
 
 export const journalRowSchema = z.object({
   title: z.string().describe('Journal title, as DOAJ records it.'),
@@ -34,7 +33,7 @@ export const journalRowSchema = z.object({
     .object({
       print: z.string().optional().describe('Print ISSN. Absent when DOAJ records none.'),
       electronic: z.string().optional().describe('Electronic ISSN. Absent when DOAJ records none.'),
-    })
+    } satisfies FieldsOf<JournalRow['issns']>)
     .describe('ISSNs on the DOAJ record. Many journals have only one of the two there.'),
   publisher: z.string().optional().describe("Publisher's name. Absent when DOAJ doesn't state it."),
   country: z
@@ -90,7 +89,7 @@ export const journalRowSchema = z.object({
         .describe(
           "Whether the journal has a fee-waiver policy. Absent when DOAJ doesn't state it.",
         ),
-    })
+    } satisfies FieldsOf<JournalRow['fees']>)
     .describe('What authors pay.'),
   review_process: z
     .array(z.string())
@@ -115,12 +114,16 @@ export const journalRowSchema = z.object({
     .describe(
       "Whether the journal deposits its content in a long-term archive or a national library. Absent when DOAJ doesn't state it.",
     ),
-  added_on: z.string().describe('Date DOAJ added the journal, YYYY-MM-DD.'),
+  added_on: z
+    .string()
+    .describe(
+      'Date DOAJ added the journal, YYYY-MM-DD. One that came back after a withdrawal can keep its first date.',
+    ),
   last_full_review: z
     .string()
     .optional()
     .describe(
-      'Date DOAJ last reviewed the journal in full, YYYY-MM-DD. Absent when none is on record.',
+      "Date DOAJ last reviewed the journal in full, YYYY-MM-DD. DOAJ filled in dates before 2026 from the record's last edit or the date it was added. Absent when none is on record.",
     ),
   discontinued_on: z
     .string()
@@ -134,10 +137,10 @@ export const journalRowSchema = z.object({
     .describe('ISSNs of the journals that continue this one. Absent when DOAJ records none.'),
   homepage: z.string().optional().describe("The journal's website. Absent when DOAJ has none."),
   record_url: z.string().describe("The journal's page on doaj.org, to cite as the source."),
-});
+} satisfies FieldsOf<JournalRow>);
 
 /** A journal row as `format()` receives it. */
-export type JournalRowOutput = InStep<z.infer<typeof journalRowSchema>, JournalRow>;
+export type JournalRowOutput = z.infer<typeof journalRowSchema>;
 
 /** The policy pages, with the name each has in text. */
 const POLICY_PAGES = {
@@ -170,6 +173,14 @@ const articleRecordsSchema = z.object({
   snapshot_date: z.string().describe('Date of the journal file the count comes from, YYYY-MM-DD.'),
 });
 
+/** Also from the journal file: the live record has only a date that bulk jobs reset. */
+const recordUpdatedSchema = z.object({
+  date: z.string().describe('Day of the last edit, YYYY-MM-DD.'),
+  snapshot_date: z
+    .string()
+    .describe('Date of the journal file the day comes from, YYYY-MM-DD. It shows no later edit.'),
+});
+
 export const journalPolicySchema = z.object({
   keywords: z
     .array(z.string())
@@ -181,7 +192,7 @@ export const journalPolicySchema = z.object({
         .string()
         .optional()
         .describe("The institution's country. Absent when DOAJ doesn't state it."),
-    })
+    } satisfies FieldsOf<NonNullable<JournalPolicy['institution']>>)
     .optional()
     .describe('Society or institution behind the journal. Absent when DOAJ records none.'),
   open_access_since: z
@@ -233,6 +244,11 @@ export const journalPolicySchema = z.object({
     .describe(
       "The journal's article records. Absent when the journal file could not be read or doesn't hold this journal.",
     ),
+  record_updated: recordUpdatedSchema
+    .optional()
+    .describe(
+      "When someone last edited the journal's record. Nobody edited it between that day and the date of the journal file. It doesn't say which field changed or that anyone confirmed the fees, and records are also edited in batches. Absent when the journal file could not be read, doesn't hold this journal, or gives no date.",
+    ),
   urls: z
     .object({
       apc: pageUrl('Page on the APC'),
@@ -248,15 +264,19 @@ export const journalPolicySchema = z.object({
       plagiarism: pageUrl('Page on plagiarism screening'),
       preservation: pageUrl('Page on long-term preservation'),
       deposit_policy: pageUrl('Page on self-archiving'),
-    })
+    } satisfies FieldsOf<JournalPolicy['urls']>)
     .describe("Links to the journal's policy pages."),
-});
+} satisfies FieldsOf<FullPolicy>);
 
-/** The policy block: the live record's policies and, where known, its article counts. */
-export type JournalPolicyOutput = InStep<
-  z.infer<typeof journalPolicySchema>,
-  JournalPolicy & { article_records?: z.infer<typeof articleRecordsSchema> }
->;
+/** The policy block: the live record's policies and, where known, what the journal file adds. */
+export type JournalPolicyOutput = z.infer<typeof journalPolicySchema>;
+
+/** A journal in either detail, for the tools that take {@link journalDetailInput}. */
+export const describedJournalSchema = journalRowSchema.extend({
+  policy: journalPolicySchema
+    .optional()
+    .describe("The journal's further policies. Present only with detail full."),
+} satisfies FieldsOf<Omit<DescribedJournal, keyof JournalRow>>);
 
 /** A list item for the journal, with its fields as nested items. A tool adds its own fields after them. */
 export function journalRowLines(row: JournalRowOutput): string[] {
@@ -306,9 +326,17 @@ export function journalRowLines(row: JournalRowOutput): string[] {
   ];
 }
 
+/** A list item for the journal, as {@link journalRowLines} starts it, with its policy block when it has one. */
+export function describedJournalLines({
+  policy,
+  ...row
+}: z.infer<typeof describedJournalSchema>): string[] {
+  return [...journalRowLines(row), ...(policy ? journalPolicyLines(policy) : [])];
+}
+
 /** Nested items that continue a journal's list item with its policy block. */
 export function journalPolicyLines(policy: JournalPolicyOutput): string[] {
-  const { article_records: articles, institution, urls } = policy;
+  const { article_records: articles, institution, record_updated: updated, urls } = policy;
   const pages = Object.entries(POLICY_PAGES) as [keyof typeof POLICY_PAGES, string][];
   const missing = pages.filter(([page]) => urls[page] === undefined).map(([, name]) => name);
   const links = pages.flatMap(([page, name]) => {
@@ -337,6 +365,12 @@ export function journalPolicyLines(policy: JournalPolicyOutput): string[] {
       'Article records',
       articles
         ? `${articles.count}, latest added ${recorded(articles.latest_added)}, in the journal file of ${recorded(articles.snapshot_date)}`
+        : recorded(undefined),
+    ),
+    nestedField(
+      'Record last edited',
+      updated
+        ? `${recorded(updated.date)}, in the journal file of ${recorded(updated.snapshot_date)}`
         : recorded(undefined),
     ),
     ...(links.length > 0 ? [nestedField('Policy pages', links.join(', '))] : []),

@@ -8,14 +8,12 @@ import { describe, expect, it } from 'vitest';
 import {
   type ArticleRowOptions,
   type AuthorCriteria,
-  type CodeNames,
   recordDois,
   toArticleRow,
   toJournalPolicy,
   toJournalRow,
 } from '@/services/index-api/mappers.js';
 import { ArticleRecordSchema, JournalRecordSchema } from '@/services/index-api/records.js';
-import { countryName, languageName } from '@/services/journals/vocabulary.js';
 import { fixtureRecord, type RawRecord } from '../../helpers/fixtures.js';
 import { sparseRecord } from '../../helpers/simulated-index.js';
 
@@ -25,11 +23,8 @@ const SUCCESSORS = 'index-api/journal-search-replaces.json';
 const ORCID_PAIR = 'index-api/article-search-orcid-two-forms.json';
 const TOPIC = 'index-api/article-search-topic-page.json';
 
-const names: CodeNames = { countryName, languageName };
-
-const journalRow = (record: RawRecord) => toJournalRow(JournalRecordSchema.parse(record), names);
-const journalPolicy = (record: RawRecord) =>
-  toJournalPolicy(JournalRecordSchema.parse(record), names);
+const journalRow = (record: RawRecord) => toJournalRow(JournalRecordSchema.parse(record));
+const journalPolicy = (record: RawRecord) => toJournalPolicy(JournalRecordSchema.parse(record));
 const articleRow = (record: RawRecord, options?: ArticleRowOptions) =>
   toArticleRow(ArticleRecordSchema.parse(record), options);
 
@@ -253,6 +248,7 @@ describe('an article row', () => {
         volume: '12',
       },
       month: 11,
+      added_on: '2026-12-03',
       record_url: 'https://doaj.org/article/a0000000000000000000000000000001',
       title: 'An Invented Study of Medical Teaching',
       year: 2026,
@@ -274,6 +270,7 @@ describe('an article row', () => {
       },
       keywords: ['Hyperspectral imaging', 'Plant diseases'],
       month: 2,
+      added_on: '2026-12-16',
       record_url: 'https://doaj.org/article/a0000000000000000000000000000003',
       title: 'An invented review of crop disease detection',
       year: 2027,
@@ -293,6 +290,7 @@ describe('an article row', () => {
       authors: [],
       full_text: [],
       journal: { issns: [] },
+      added_on: '2020-01-01',
       record_url: `https://doaj.org/article/${id}`,
     });
   });
@@ -383,6 +381,75 @@ describe('an article row', () => {
     ['only an end', { end_page: '752' }, '752'],
   ])('writes the pages of a record with %s', (_, pages, text) => {
     expect(articleRow(sparseRecord('pages', pages)).journal.pages).toBe(text);
+  });
+});
+
+describe('article text that holds markup', () => {
+  const MARKED = {
+    abstract: '<h4>Background</h4>Uptake at 10<sup>5</sup> &amp;#956;m.<p>Results</p>',
+    author: [
+      { affiliations: ['Texas A&amp;M University', '<p></p>'], name: 'Zo&euml; <b>Varga</b>' },
+      { name: '<br/>' },
+    ],
+    journal: {
+      issns: ['0000-0019'],
+      publisher: 'Recherche &amp; R',
+      title: 'Reef &amp; <i>Sea</i>',
+    },
+    keywords: ['<i>Penaeus</i>', '&nbsp;', 'R&amp;D'],
+    link: [{ type: 'fulltext', url: 'https://example.org/a?x=1&amp;y=<i>2</i>' }],
+    title: 'Prawn <br> (&lt;i&gt;Penaeus&lt;/i&gt;)',
+  };
+  const every = ['abstract', 'authors', 'keywords'] as const;
+
+  it('comes back as plain text, and on one line but for the abstract', () => {
+    const row = articleRow(sparseRecord('marked', MARKED), { include: every });
+    expect(row).toMatchObject({
+      abstract: 'Background\nUptake at 10^5 μm.\nResults',
+      authors: ['Zoë Varga'],
+      title: 'Prawn (Penaeus)',
+    });
+    expect(row.keywords).toEqual(['Penaeus', 'R&D']);
+  });
+
+  it('leaves what the cleaning empties absent, and still counts the author', () => {
+    const row = articleRow(sparseRecord('marked', MARKED), { include: every });
+    expect(row.author_details).toStrictEqual([
+      { affiliations: ['Texas A&M University'], name: 'Zoë Varga' },
+      {},
+    ]);
+    expect(row.author_count).toBe(2);
+    const emptied = { abstract: '<p></p>', keywords: ['<br/>'], title: '<!-- a -->' };
+    const bare = articleRow(sparseRecord('emptied', emptied), { include: every });
+    expect(bare).not.toHaveProperty('abstract');
+    expect(bare).not.toHaveProperty('keywords');
+    expect(bare).not.toHaveProperty('title');
+  });
+
+  it('leaves the journal, its publisher, and links as they were deposited', () => {
+    const row = articleRow(sparseRecord('marked', MARKED));
+    expect(row.journal).toMatchObject({
+      publisher: 'Recherche &amp; R',
+      title: 'Reef &amp; <i>Sea</i>',
+    });
+    expect(row.full_text).toEqual([{ url: 'https://example.org/a?x=1&amp;y=<i>2</i>' }]);
+  });
+
+  it('fills the ten names past those the cleaning empties', () => {
+    const author = [
+      { name: '<i></i>' },
+      ...Array.from({ length: 11 }, (_, index) => ({ name: `<b>Author</b> ${index + 1}` })),
+    ];
+    expect(articleRow(sparseRecord('names', { author })).authors).toEqual(
+      Array.from({ length: 10 }, (_, index) => `Author ${index + 1}`),
+    );
+  });
+
+  it('names the authors who match by their cleaned names, or by what stands in for one', () => {
+    const named = (matching: AuthorCriteria) =>
+      articleRow(sparseRecord('marked', MARKED), { matching }).matched_authors;
+    expect(named({ affiliations: ['Texas A&amp;M University'] })).toEqual(['Zoë Varga']);
+    expect(named({ name: 'br' })).toEqual(['(no name recorded)']);
   });
 });
 
@@ -507,5 +574,16 @@ describe('the authors who match a search', () => {
         }).matched_authors,
     );
     expect(rows).toEqual([['Marisol Quennell'], ['M. Quennell']]);
+  });
+
+  it('compares text as it was deposited, character references included, as the index does', () => {
+    const texan = {
+      affiliations: ['Texas A&amp;M University, College Station'],
+      name: 'Ilse Varga',
+    };
+    const named = (matching: AuthorCriteria) =>
+      articleRow(sparseRecord('deposited', { author: [texan] }), { matching }).matched_authors;
+    expect(named({ affiliations: ['Texas A&amp;M University'] })).toEqual(['Ilse Varga']);
+    expect(named({ affiliations: ['Texas amp'] })).toEqual([]);
   });
 });

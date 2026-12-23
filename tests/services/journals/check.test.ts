@@ -9,13 +9,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createFileStore, type FileStore } from '@/services/files/file-store.js';
 import { createIndexService, type IndexService } from '@/services/index-api/index-service.js';
 import {
-  type CheckDetail,
   type CheckEntry,
   type CheckReport,
   type CheckResult,
   checkJournals,
 } from '@/services/journals/check.js';
 import { HISTORY_SOURCES, type HistorySource } from '@/services/journals/check-decision.js';
+import type { JournalDetail } from '@/services/journals/describe-journal.js';
 import {
   FIRST,
   FOURTH,
@@ -54,11 +54,11 @@ const serve = (rows?: OwnRows): ServedSources => serveSources(upstream, rows);
 
 const check = (
   entries: readonly CheckEntry[],
-  detail: CheckDetail = 'summary',
+  detail: JournalDetail = 'summary',
 ): Promise<CheckReport> =>
   clock.settle(checkJournals(entries, detail, { files, index }, startCall()));
 
-async function checkOne(entry: CheckEntry, detail?: CheckDetail): Promise<CheckResult> {
+async function checkOne(entry: CheckEntry, detail?: JournalDetail): Promise<CheckResult> {
   const { results } = await check([entry], detail);
   const [result] = results;
   if (!result) throw new Error('The entry was deferred.');
@@ -618,6 +618,149 @@ describe('a title nothing has exactly', () => {
     expect(result).toMatchObject({ candidates_total: 0, status: 'title_unmatched' });
     expect(result).not.toHaveProperty('candidates');
   });
+
+  /** One title of three journals: one in the file, one withdrawn, and one only added. */
+  const SHARED: OwnRows = {
+    added: [
+      ['Placeholder Annals', THIRD, '3-May-2015'],
+      ['Placeholder Annals', FOURTH, '4-May-2016'],
+    ],
+    journalFile: [
+      {
+        'Added on Date': '2017-05-03T00:00:00Z',
+        'Journal EISSN (online version)': SECOND,
+        'Journal ISSN (print version)': FIRST,
+        'Journal title': 'Placeholder Annals',
+        Publisher: 'Placeholder Press',
+      },
+    ],
+    withdrawn: [
+      ['Placeholder Annals', THIRD, '3-May-2025', 'Ceased publishing'],
+      ['Placeholder Annals', '', '4-May-2024', 'Ceased publishing'],
+    ],
+  };
+  const JOURNALS = [
+    {
+      added_on: '2017-05-03',
+      issns: [FIRST, SECOND],
+      publisher: 'Placeholder Press',
+      title: 'Placeholder Annals',
+    },
+    {
+      added_on: '2015-05-03',
+      issns: [THIRD],
+      title: 'Placeholder Annals',
+      withdrawn_on: '2025-05-03',
+    },
+    { issns: [], title: 'Placeholder Annals', withdrawn_on: '2024-05-04' },
+    { added_on: '2016-05-04', issns: [FOURTH], title: 'Placeholder Annals' },
+  ];
+
+  it.each([
+    ['that holds every word', 'annals placeholder'],
+    ['that is shorter', 'Placeholder Annals (Online)'],
+    ['with other small words', 'Placeholder of the Annals'],
+  ])('comes with each journal of a title %s, under its own dates', async (_, title) => {
+    serve(SHARED);
+    const result = await checkOne({ title });
+    expect(result).toMatchObject({ candidates_total: 1, status: 'title_unmatched' });
+    expect(result.candidates).toEqual(JOURNALS);
+  });
+
+  it('comes with all journals of the five closest titles, and counts titles', async () => {
+    serve({
+      ...SHARED,
+      added: ['A', 'B', 'C', 'D', 'and Letters'].map(
+        (end, i) => [`Placeholder Annals ${end}`, issnOf(100 + i), '3-May-2015'] as const,
+      ),
+    });
+    const { candidates = [], candidates_total } = await checkOne({ title: 'annals placeholder' });
+    expect(candidates_total).toBe(6);
+    expect(candidates.map(({ title }) => title)).toEqual([
+      ...Array<string>(3).fill('Placeholder Annals'),
+      'Placeholder Annals A',
+      'Placeholder Annals B',
+      'Placeholder Annals C',
+      'Placeholder Annals D',
+    ]);
+  });
+
+  const LOOSER =
+    'No title on record holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in".';
+
+  it('says when no title holds every word, and only then', async () => {
+    serve(SHARED);
+    const { results } = await check(
+      ['Placeholder Annals (Online)', 'annals placeholder', 'Placeholder Letters (Online)'].map(
+        (title) => ({ title }),
+      ),
+    );
+    expect(results.map(({ candidates }) => candidates?.length)).toEqual([4, 4, undefined]);
+    expect(results.map(({ guidance }) => guidance?.includes(LOOSER))).toEqual([true, false, false]);
+  });
+
+  it('is shortened by its own punctuation, whatever else is asked with the same words', async () => {
+    serve(SHARED);
+    const titles = [
+      'Placeholder Annals Prova',
+      'Placeholder Annals: Prova',
+      'placeholder annals, PROVA',
+      'Placeholder Annals Prova',
+    ];
+    const { results } = await check(titles.map((title) => ({ title })));
+    expect(results.map(({ input }) => input.title)).toEqual(titles);
+    expect(results.map(({ candidates_total }) => candidates_total)).toEqual([0, 1, 1, 0]);
+  });
+
+  it('is not shortened to find a false claim', async () => {
+    serve({ ...SHARED, claims: [['Placeholder Annals', UNKNOWN]] });
+    const result = await checkOne({ title: 'Placeholder Annals (Online)' });
+    expect(result.candidates).toHaveLength(4);
+    expect(result).not.toHaveProperty('false_claim');
+    expect(result.guidance).not.toContain(UNKNOWN);
+    expect(result.guidance).not.toContain('false-claims');
+  });
+
+  it('keeps a false claim under the title given beside the shorter one', async () => {
+    serve({ ...SHARED, claims: [['Placeholder Annals (Online)', UNKNOWN]] });
+    const result = await checkOne({ title: 'Placeholder Annals (Online)' });
+    expect(result).toMatchObject({
+      candidates_total: 1,
+      false_claim: { issns: [UNKNOWN], matched_by: 'title' },
+    });
+    // The list's own title holds every word, so the guidance must not say that none on record does.
+    expect(result.guidance).toContain("No title in DOAJ's journal file or logs holds every word");
+    expect(result.guidance).not.toContain(LOOSER);
+    expect(result.guidance).toContain("DOAJ's false-claims list names this journal");
+  });
+
+  it('is left out of an answer about an ISSN', async () => {
+    serve(SHARED);
+    const title = 'Placeholder Annals (Online)';
+    const unlisted = await checkOne({ issns: [UNKNOWN], title });
+    expect(unlisted.status).toBe('not_listed');
+    expect(unlisted).not.toHaveProperty('candidates');
+    expect(unlisted).not.toHaveProperty('candidates_total');
+    // With no valid ISSN the title is all there is to go by.
+    expect(await checkOne({ issns: ['0000-0018'], title })).toMatchObject({
+      candidates: JOURNALS,
+      invalid_issns: ['0000-0018'],
+      status: 'title_unmatched',
+    });
+  });
+
+  it.each<HistorySource>(['added_log', 'withdrawal_log'])(
+    'is undetermined while %s is unread, without candidates',
+    async (source) => {
+      const { files } = serve(SHARED);
+      files[source === 'added_log' ? 'added-archived' : 'withdrawn-archived'] = refused;
+      const result = await checkOne({ title: 'Placeholder Annals (Online)' });
+      expect(result).toMatchObject({ status: 'undetermined', unchecked: [source] });
+      expect(result).not.toHaveProperty('candidates');
+      expect(result).not.toHaveProperty('candidates_total');
+      expect(result.guidance).not.toContain(LOOSER);
+    },
+  );
 });
 
 describe('a history source that cannot be read', () => {
@@ -818,11 +961,12 @@ describe('a live lookup answered in part', () => {
   });
 });
 
-describe('article counts, with the full detail', () => {
+describe('article counts and the last edit, with the full detail', () => {
   const journal = listedJournal('Placeholder Annals', { eissn: SECOND, pissn: FIRST });
   const inFile = (id: string) => ({
     'Journal ISSN (print version)': FIRST,
     'Journal title': 'Placeholder Annals',
+    'Last updated Date': '2025-09-08T07:06:05Z',
     'Most Recent Article Added': '2026-10-11T12:13:14Z',
     'Number of Article Records': '321',
     'URL in DOAJ': `https://doaj.org/toc/${id}`,
@@ -836,6 +980,10 @@ describe('article counts, with the full detail', () => {
       latest_added: '2026-10-11',
       snapshot_date: '2026-11-21',
     });
+    expect(shown?.policy?.record_updated).toEqual({
+      date: '2025-09-08',
+      snapshot_date: '2026-11-21',
+    });
   });
 
   it('are left out when the file has the ISSN for another record only', async () => {
@@ -843,6 +991,7 @@ describe('article counts, with the full detail', () => {
     const { journal: shown } = await checkOne({ issns: [SECOND] }, 'full');
     expect(shown?.policy).toBeDefined();
     expect(shown?.policy).not.toHaveProperty('article_records');
+    expect(shown?.policy).not.toHaveProperty('record_updated');
   });
 
   it('are not asked for in a summary', async () => {
@@ -856,6 +1005,7 @@ describe('article counts, with the full detail', () => {
     const result = await checkOne({ issns: [FIRST] }, 'full');
     expect(result.status).toBe('listed');
     expect(result.journal?.policy).not.toHaveProperty('article_records');
+    expect(result.journal?.policy).not.toHaveProperty('record_updated');
     expect(result.unchecked).toEqual(['journal_snapshot']);
   });
 });
@@ -876,7 +1026,10 @@ describe('the sources of a report', () => {
 });
 
 describe('a long list of titles', () => {
-  it('lets other calls run while it is compared with every title on record', async () => {
+  it.each<[what: string, titleOf: (i: number) => string]>([
+    ['is compared with every title on record', (i) => `placeholder ${i}`],
+    ['is cut at every one of its commas', (i) => `a${i},`.repeat(500).slice(0, 500)],
+  ])('lets other calls run while it %s', async (_, titleOf) => {
     serve({ added: [['Placeholder Annals', FIRST, '3-May-2015']] });
     let turns = 0;
     let watching = true;
@@ -887,7 +1040,7 @@ describe('a long list of titles', () => {
     count();
     const turnsFor = async (titles: number) => {
       const before = turns;
-      await check(Array.from({ length: titles }, (_, i) => ({ title: `placeholder ${i}` })));
+      await check(Array.from({ length: titles }, (_, i) => ({ title: titleOf(i) })));
       return turns - before;
     };
     await turnsFor(1);

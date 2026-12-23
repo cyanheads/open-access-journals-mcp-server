@@ -69,6 +69,7 @@ const FULL_POLICY: JournalPolicyOutput = {
   persistent_identifiers: ['DOI', 'ARK'],
   plagiarism_screening: false,
   preservation_services: ['CLOCKSS', 'PMC'],
+  record_updated: { date: '2025-09-08', snapshot_date: '2026-11-21' },
   replaces: ['1304-9399'],
   urls: {
     aims_scope: 'https://ujms.net/aims',
@@ -226,6 +227,7 @@ describe('a policy block', () => {
       'Policy pages':
         '[APC](<https://ujms.net/apc>), [other charges](<https://ujms.net/charges>), [fee waiver](<https://ujms.net/waiver>), [copyright](<https://ujms.net/copyright>), [review process](<https://ujms.net/review>), [editorial board](<https://ujms.net/board>), [aims and scope](<https://ujms.net/aims>), [author instructions](<https://ujms.net/authors>), [open access statement](<https://ujms.net/oa>), [license terms](<https://ujms.net/license>), [plagiarism policy](<https://ujms.net/plagiarism>), [preservation](<https://ujms.net/preservation>), [deposit policy](<https://ujms.net/deposit>)',
       'Preservation services': 'CLOCKSS | PMC',
+      'Record last edited': '2025-09-08, in the journal file of 2026-11-21',
       Replaces: '1304-9399',
     });
   });
@@ -243,6 +245,7 @@ describe('a policy block', () => {
       'Policy pages not recorded':
         'APC, other charges, fee waiver, copyright, review process, editorial board, aims and scope, author instructions, open access statement, license terms, plagiarism policy, preservation, deposit policy',
       'Preservation services': 'not recorded',
+      'Record last edited': 'not recorded',
     });
   });
 
@@ -323,8 +326,8 @@ describe('values that mean something in Markdown', () => {
       Publisher: HOSTILE,
       Subjects: HOSTILE,
     });
-    // 18 fields of the row and 13 of the policy, none of them split or swallowed.
-    expect(items.match(/<li>/g)).toHaveLength(18 + 13);
+    // 18 fields of the row and 14 of the policy, none of them split or swallowed.
+    expect(items.match(/<li>/g)).toHaveLength(18 + 14);
   });
 
   it('become no link but the addresses of the record itself', () => {

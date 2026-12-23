@@ -7,9 +7,14 @@
 
 import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { SnapshotRow, SubjectEntry, SubjectIndex } from '@/services/files/snapshot-types.js';
-import { phrase, type QueryClause } from '@/services/index-api/query-text.js';
-import { normalizeIssn, normalizeOrcid } from './identifiers.js';
-import { foldPhrase } from './title-key.js';
+import { isWithin } from '@/services/files/subject-path.js';
+import { ISSN_FIELD } from '@/services/index-api/batches.js';
+import { dropWildcards, repairText, repairWords } from '@/services/index-api/caller-text.js';
+import type { AuthorCriteria } from '@/services/index-api/mappers.js';
+import { withSpellings } from '@/services/index-api/name-spellings.js';
+import { isSearchable, phrase, type QueryClause } from '@/services/index-api/query-text.js';
+import { issnsIn, normalizeIssn, normalizeOrcid } from './identifiers.js';
+import { containsPhrases } from './title-key.js';
 import {
   type CodedName,
   countryCode,
@@ -51,6 +56,8 @@ export interface PolicyFilterInput {
 
 /** The article-filter inputs as parsed, without the text inputs and `dois`. */
 export interface ArticleFilterInput {
+  /** `YYYY-MM-DD`. Compared with the day an article was first added. */
+  added_since?: string | undefined;
   affiliation?: readonly string[] | undefined;
   author?: string | undefined;
   country?: readonly string[] | undefined;
@@ -69,14 +76,19 @@ export interface LiveFeeRow {
   fees: { apc?: boolean; apc_prices: readonly { amount: number; currency: string }[] };
 }
 
-export interface ArticleFilters {
+interface ResolvedFilters {
   applied: AppliedFilters;
   /** Joined with `AND`. Each `input` is the one to drop or change to relax its clause. */
   clauses: readonly QueryClause[];
   notices: readonly string[];
 }
 
-export interface PolicyFilters extends ArticleFilters {
+export interface ArticleFilters extends ResolvedFilters {
+  /** What one author has to meet. Absent when no filter is about an author. */
+  matching?: AuthorCriteria;
+}
+
+export interface PolicyFilters extends ResolvedFilters {
   /**
    * The filters that an article record can answer from its copy of the journal's
    * data, as conditions on articles. The copy can lag the journal, so articles
@@ -95,14 +107,21 @@ export interface PolicyFilters extends ArticleFilters {
    * without a `SubjectIndex`, because their codes name no path to compare.
    */
   matches(row: SnapshotRow): boolean;
+  /** Full paths of the subjects filtered by. Absent without a subject. */
+  subjectPaths?: readonly string[];
 }
 
-/** One filter in both of its meanings. */
-interface FilterTest {
-  applied: AppliedFilters;
+interface FilterClauses {
   /** The condition on an article's copy of the journal's data, where that has the field. */
   articleClause?: string;
   clause: string;
+}
+
+/** One filter in both of its meanings. */
+interface FilterTest extends FilterClauses {
+  applied: AppliedFilters;
+  /** The clauses with each name only as given, when they hold other spellings too. */
+  asGiven?: FilterClauses;
   matches(row: SnapshotRow): boolean;
 }
 
@@ -127,6 +146,11 @@ type PolicyFilterName = keyof PolicyFilterValues;
 
 /** The later bound of an open-ended date range; the index refuses `*`. */
 const LAST_DATE = '2100-01-01';
+
+/** Added on that day, in UTC, or after it. Journal and article records date it in the same field. */
+function addedSince(date: string): string {
+  return `created_date:[${date} TO ${LAST_DATE}]`;
+}
 
 const ARTICLE_COUNTRY = 'bibjson.journal.country.exact';
 
@@ -215,21 +239,22 @@ const POLICY_FILTERS: {
     matches: (row) => row.hasWaiver === waiver,
   }),
   publisher: (names) => {
-    const terms = searchable('publisher', names);
-    const phrases = names.map((name) => ` ${foldPhrase(name)} `);
-    return {
-      applied: { publisher: [...names] },
+    const spellings = withSpellings(names);
+    const holdsName = containsPhrases(spellings);
+    const clausesFor = (terms: readonly string[]): FilterClauses => ({
       articleClause: anyOf('bibjson.journal.publisher', terms),
       clause: anyOf('bibjson.publisher.name', terms),
-      matches: (row) => {
-        const publisher = ` ${foldPhrase(row.publisher ?? '')} `;
-        return phrases.some((phrase) => publisher.includes(phrase));
-      },
+    });
+    return {
+      applied: { publisher: [...names] },
+      ...clausesFor(spellings),
+      ...(spellings.length > names.length && { asGiven: clausesFor(names) }),
+      matches: (row) => holdsName(row.publisher ?? ''),
     };
   },
   added_since: (date) => ({
     applied: { added_since: date },
-    clause: `created_date:[${date} TO ${LAST_DATE}]`,
+    clause: addedSince(date),
     matches: (row) => row.addedAt.slice(0, 10) >= date,
   }),
 };
@@ -248,11 +273,13 @@ export function resolvePolicyFilters(
 ): PolicyFilters {
   const { country, language, subject } = resolveNames(input, subjects);
   const { apc_currency: currency, max_apc: amount } = input;
+  const publisher = input.publisher && readNames('publisher', input.publisher);
   const values: { [Name in PolicyFilterName]?: PolicyFilterValues[Name] | undefined } = {
     ...input,
     country,
     language,
     max_apc: amount === undefined ? undefined : { amount, currency },
+    publisher: publisher?.names,
     subject,
   };
 
@@ -263,9 +290,12 @@ export function resolvePolicyFilters(
     const value = values[name];
     if (value === undefined) return;
     const test = POLICY_FILTERS[name](value);
+    const { articleClause, asGiven, clause } = test;
     tests.push(test);
-    clauses.push({ clause: test.clause, input: name });
-    if (test.articleClause) articleClauses.push({ clause: test.articleClause, input: name });
+    clauses.push(queryClause(name, clause, asGiven?.clause));
+    if (articleClause) {
+      articleClauses.push(queryClause(name, articleClause, asGiven?.articleClause));
+    }
   };
   for (const name of Object.keys(POLICY_FILTERS) as PolicyFilterName[]) add(name);
 
@@ -275,6 +305,7 @@ export function resolvePolicyFilters(
       `Journals with no APC are included. Those that charge one but quote no price in ${currency} are left out.`,
     );
   }
+  if (publisher?.hasWildcard) notices.push(wildcardNotice(['publisher']));
   if (subject?.notice) notices.push(subject.notice);
 
   return {
@@ -286,6 +317,7 @@ export function resolvePolicyFilters(
     }),
     matches: (row) => tests.every((test) => test.matches(row)),
     notices,
+    ...(subject && { subjectPaths: subject.paths }),
   };
 }
 
@@ -306,11 +338,21 @@ export function resolveArticleFilters(
   const applied: AppliedFilters = {};
   const clauses: QueryClause[] = [];
   const notices: string[] = [];
+  const matching: AuthorCriteria = {};
+  const withWildcards: string[] = [];
 
   if (input.author !== undefined) {
-    const words = input.author.split(/[\s,;]+/).filter(hasWord);
+    const author = repairWords(input.author);
+    // Word by word, because one that a wildcard splits is a phrase to the index.
+    const words = author
+      .split(/[\s,;]+/)
+      .map((word) => dropWildcards(word).text)
+      .filter(isSearchable);
     if (words.length === 0) throw nothingToSearch('author', input.author);
-    applied.author = input.author;
+    const { dropped, text } = dropWildcards(author);
+    if (dropped) withWildcards.push('author');
+    applied.author = text;
+    matching.name = text;
     clauses.push({
       clause: `bibjson.author.name:(${words.map(phrase).join(' AND ')})`,
       input: 'author',
@@ -318,20 +360,30 @@ export function resolveArticleFilters(
   }
   if (orcid !== undefined) {
     applied.orcid = orcid;
+    matching.orcid = orcid;
     // Records hold the iD as an https or an http URL, and each form misses the other.
     const forms = [`https://orcid.org/${orcid}`, `http://orcid.org/${orcid}`];
     clauses.push({ clause: anyOf('bibjson.author.orcid_id.exact', forms), input: 'orcid' });
   }
   if (input.affiliation) {
-    applied.affiliation = [...input.affiliation];
-    clauses.push({
-      clause: anyOf('bibjson.author.affiliations', searchable('affiliation', input.affiliation)),
-      input: 'affiliation',
-    });
+    const { hasWildcard, names } = readNames('affiliation', input.affiliation);
+    if (hasWildcard) withWildcards.push('affiliation');
+    const spellings = withSpellings(names);
+    const clauseFor = (terms: readonly string[]) => anyOf('bibjson.author.affiliations', terms);
+    applied.affiliation = names;
+    matching.affiliations = spellings;
+    clauses.push(
+      queryClause(
+        'affiliation',
+        clauseFor(spellings),
+        spellings.length > names.length ? clauseFor(names) : undefined,
+      ),
+    );
   }
+  if (withWildcards.length > 0) notices.push(wildcardNotice(withWildcards));
   if (issns) {
     applied.issns = issns;
-    clauses.push({ clause: anyOf('index.issn.exact', issns), input: 'issns' });
+    clauses.push({ clause: anyOf(ISSN_FIELD, issns), input: 'issns' });
   }
   if (subject) {
     applied.subject = subject.terms;
@@ -356,7 +408,16 @@ export function resolveArticleFilters(
       input: from === undefined ? 'year_to' : 'year_from',
     });
   }
-  return { applied, clauses, notices };
+  if (input.added_since !== undefined) {
+    applied.added_since = input.added_since;
+    clauses.push({ clause: addedSince(input.added_since), input: 'added_since' });
+  }
+  return {
+    applied,
+    clauses,
+    ...(Object.keys(matching).length > 0 && { matching }),
+    notices,
+  };
 }
 
 /** Subjects as one group of codes and terms, and as the paths they cover. */
@@ -365,6 +426,8 @@ interface SubjectTest {
   matches(row: SnapshotRow): boolean;
   /** Set when a code went out without a list to check it against. */
   notice?: string;
+  /** Full paths of the resolved subjects. */
+  paths: string[];
   /** Resolved terms, and unchecked codes as sent. */
   terms: string[];
 }
@@ -405,13 +468,12 @@ function subjectTest(
       if (unchecked.length > 0) {
         throw new Error('Subjects resolved without a subject index cannot be matched to CSV rows.');
       }
-      return row.subjectPaths.some((filed) =>
-        paths.some((path) => filed === path || filed.startsWith(`${path}: `)),
-      );
+      return row.subjectPaths.some((filed) => paths.some((path) => isWithin(filed, path)));
     },
     ...(unchecked.length > 0 && {
       notice: `${noun} ${unchecked.join(', ')} ${verb} sent unchecked, because the subject list has not loaded. A mistyped code finds nothing.`,
     }),
+    paths,
     terms: [...entries.map(({ term }) => term), ...unchecked],
   };
 }
@@ -453,7 +515,12 @@ function describeUnknown({ filter, suggestions, value }: UnknownValue & { filter
 }
 
 function resolveIdentifiers(input: Pick<ArticleFilterInput, 'issns' | 'orcid'>) {
-  const issns = input.issns && resolveList(input.issns, normalizeIssn);
+  const issns =
+    input.issns &&
+    resolveList(
+      input.issns.flatMap((text) => issnsIn(text) ?? text),
+      normalizeIssn,
+    );
   const orcid = input.orcid === undefined ? undefined : normalizeOrcid(input.orcid);
   const problems: string[] = [];
   if (issns && issns.missed.length > 0) problems.push(`ISSN ${quoteEach(issns.missed)}`);
@@ -476,15 +543,20 @@ function nothingToSearch(input: string, value: string) {
   });
 }
 
-/** Phrases with something to search for. A phrase of punctuation alone would match nothing. */
-function searchable(input: string, phrases: readonly string[]): readonly string[] {
-  const empty = phrases.find((phrase) => !hasWord(phrase));
+/** Names repaired and without wildcards. One of punctuation alone is turned down, since it would match nothing. */
+function readNames(input: string, given: readonly string[]) {
+  const empty = given.find((name) => !isSearchable(name));
   if (empty !== undefined) throw nothingToSearch(input, empty);
-  return phrases;
+  const read = given.map((name) => dropWildcards(repairText(name)));
+  return { hasWildcard: read.some(({ dropped }) => dropped), names: read.map(({ text }) => text) };
 }
 
-function hasWord(text: string): boolean {
-  return /[\p{L}\p{N}]/u.test(text);
+function wildcardNotice(inputs: readonly string[]): string {
+  return `Wildcards (* and ?) in ${inputs.join(' and ')} were ignored. Only whole words match there.`;
+}
+
+function queryClause(input: string, clause: string, asGiven: string | undefined): QueryClause {
+  return { clause, input, ...(asGiven !== undefined && { asGiven }) };
 }
 
 /** Whether the highest APC quoted in `currency` is within `amount`. No APC always is. */

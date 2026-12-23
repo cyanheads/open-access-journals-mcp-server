@@ -209,6 +209,7 @@ export const RICH_ARTICLE = sparseRecord(
 export const RICH_ARTICLE_ROW = {
   author_count: 12,
   authors: TWELVE_AUTHORS.slice(0, 10),
+  added_on: '2026-11-20',
   doi: '10.5555/tidal.2026.0042',
   full_text: [
     { content_type: 'application/pdf', url: 'https://tidal.example.org/42.pdf' },
@@ -250,6 +251,7 @@ export const SPARSE_ARTICLE: RawRecord = {
 };
 
 export const SPARSE_ARTICLE_ROW = {
+  added_on: '2020-04-05',
   author_count: 0,
   authors: [],
   full_text: [],

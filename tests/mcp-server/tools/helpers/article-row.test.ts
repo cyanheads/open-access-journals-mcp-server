@@ -17,6 +17,7 @@ const RECORD = 'https://doaj.org/article/0123456789abcdef0123456789abcdef';
 const [html = ''] = toHtml([
   articleRowLines({
     abstract: ABSTRACT,
+    added_on: '2026-06-30',
     author_count: 2,
     author_details: [
       { affiliations: [HOSTILE, 'Skerry Marine Station'], name: HOSTILE, orcid: '1*2*3' },
@@ -57,6 +58,7 @@ describe('values that mean something in Markdown', () => {
     expect(links).toContain('javascript:alert(1)');
     expect(links).toContain('https://example.org/one\nline');
     expect(read).toEqual({
+      'Added on': '2026-06-30',
       'Authors, 2 in all': `${HOSTILE} | Ilse Varnholt`,
       'DOAJ record': RECORD,
       DOI: '10.5555/(sici)1<2::aid-a_b_c>3.0.co;2-#',

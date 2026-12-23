@@ -7,11 +7,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   advance,
+  asGiven,
   continuedQuery,
   longestInput,
   longestUrlChars,
   pageAt,
   planSearch,
+  planToFit,
   positionSchema,
   type SearchQuery,
   type SortName,
@@ -244,6 +246,94 @@ describe('measuring the longest URL of a search', () => {
       );
     // Three UTF-8 bytes, each sent as %XX.
     expect(lengthWith('稲') - lengthWith('r')).toBe(8);
+  });
+});
+
+describe('giving something up so that a search fits', () => {
+  /** A clause of names whose other spellings take `more` characters. */
+  const named = (chars: number, more: number) => ({
+    asGiven: `a:"${'x'.repeat(chars)}"`,
+    clause: `a:"${'x'.repeat(chars + more)}"`,
+    input: 'publisher',
+  });
+  const LIMIT = 4_097;
+  const words = (count: number) =>
+    textQuery(Array.from({ length: count }, (_, at) => `lagoon${at}`).join(' '));
+  const outcome = (query: SearchQuery, asked: SortName) => {
+    const { asGivenInput, plan, sort } = planToFit('journals', query, asked);
+    return { asGivenInput, fits: longestUrlChars(plan) <= LIMIT, sort };
+  };
+
+  it('gives up nothing while everything fits', () => {
+    const query = { ...words(3), clauses: [named(100, 200)] };
+    expect(outcome(query, 'best_match')).toEqual({ fits: true, sort: 'best_match' });
+    const { plan } = planToFit('journals', query, 'best_match');
+    expect(plan.indexQuery).toContain(`"${'x'.repeat(300)}"`);
+  });
+
+  it('gives up title matches first before the spellings', () => {
+    const query = { ...words(20), clauses: [named(100, 900)] };
+    expect(outcome(query, 'best_match')).toEqual({ fits: true, sort: 'added_newest' });
+  });
+
+  it('gives up the spellings before the names, in the order asked for', () => {
+    const query = { ...words(3), clauses: [named(100, 4_000)] };
+    expect(outcome(query, 'best_match')).toEqual({
+      asGivenInput: 'publisher',
+      fits: true,
+      sort: 'best_match',
+    });
+    const { plan } = planToFit('journals', query, 'best_match');
+    expect(plan.indexQuery).toMatch(/ AND a:"x{100}"$/);
+  });
+
+  it('gives up both for a search that fits no other way', () => {
+    const query = { ...words(27), clauses: [named(100, 4_000)] };
+    expect(outcome({ ...query, clauses: [] }, 'best_match').sort).toBe('added_newest');
+    expect(outcome(query, 'best_match')).toEqual({
+      asGivenInput: 'publisher',
+      fits: true,
+      sort: 'added_newest',
+    });
+  });
+
+  it.each<SortName>(['added_newest', 'fastest', 'id', 'newest'])(
+    'keeps sort %s, which no other is shorter than',
+    (sort) => {
+      expect(outcome({ clauses: [named(100, 4_000)] }, sort)).toEqual({
+        asGivenInput: 'publisher',
+        fits: true,
+        sort,
+      });
+    },
+  );
+
+  it('turns over at exactly 4,097 characters', () => {
+    const room = LIMIT - longestUrlChars(planSearch('journals', { clauses: [named(9, 0)] }, 'id'));
+    const spelled = (more: number) => outcome({ clauses: [named(9, more)] }, 'id');
+    expect(spelled(room)).toEqual({ fits: true, sort: 'id' });
+    expect(spelled(room + 1)).toEqual({ asGivenInput: 'publisher', fits: true, sort: 'id' });
+  });
+
+  it('ends with the names as given when nothing fits', () => {
+    const query = { ...words(3), clauses: [named(5_000, 100)] };
+    expect(outcome(query, 'best_match')).toEqual({
+      asGivenInput: 'publisher',
+      fits: false,
+      sort: 'added_newest',
+    });
+    const plain = { clauses: [{ clause: `a:"${'x'.repeat(5_000)}"`, input: 'country' }] };
+    expect(outcome(plain, 'id')).toEqual({ fits: false, sort: 'id' });
+  });
+
+  it('keeps every clause without other spellings', () => {
+    const other = { clause: 'b:true', input: 'waiver' };
+    const query = { clauses: [other, named(3, 9), other] };
+    expect(asGiven(query)).toEqual({
+      input: 'publisher',
+      query: { clauses: [other, { clause: 'a:"xxx"', input: 'publisher' }, other] },
+    });
+    expect(asGiven({ clauses: [other] })).toBeUndefined();
   });
 });
 

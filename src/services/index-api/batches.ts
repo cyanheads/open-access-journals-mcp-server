@@ -17,6 +17,9 @@ export const CONTROL_PREDECESSOR_ISSNS = ['1304-9399', '2333-7931'] as const;
 
 export const LOOKUP_SORT = 'id.exact:asc';
 
+/** Both ISSNs of a journal, on journal and article records alike. */
+export const ISSN_FIELD = 'index.issn.exact';
+
 export interface KeyQuery {
   /** Identifiers asked for in every batch. */
   always: readonly string[];

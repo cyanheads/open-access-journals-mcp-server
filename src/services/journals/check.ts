@@ -12,19 +12,18 @@ import {
   type ChangeKind,
   type ChangeLog,
   LOG_SHEETS,
+  newestFirst,
 } from '@/services/files/change-log.js';
 import { FALSE_CLAIMS_SHEET, type FalseClaimsList } from '@/services/files/false-claims.js';
 import { type FileStore, JOURNAL_CSV_URL, type SourceRead } from '@/services/files/file-store.js';
 import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
-import { findTitlesContaining, TitleIndex } from '@/services/files/title-index.js';
-import type { IndexCall, IndexService, KeyLookup } from '@/services/index-api/index-service.js';
 import {
-  type JournalPolicy,
-  type JournalRow,
-  recordIssns,
-  toJournalPolicy,
-  toJournalRow,
-} from '@/services/index-api/mappers.js';
+  findReducedTitles,
+  findTitlesContaining,
+  TitleIndex,
+} from '@/services/files/title-index.js';
+import type { IndexCall, IndexService, KeyLookup } from '@/services/index-api/index-service.js';
+import { recordIssns } from '@/services/index-api/mappers.js';
 import type { JournalRecord } from '@/services/index-api/records.js';
 import {
   type Candidate,
@@ -32,22 +31,26 @@ import {
   type Evidence,
   guidanceFor,
   type HistorySource,
+  type JournalStatus,
   type MatchedBy,
   needsPredecessors,
-  newestFirst,
   type RecordedRows,
-  titleCandidate,
+  titleCandidates,
   type Verdict,
 } from '@/services/journals/check-decision.js';
+import {
+  type DescribedJournal,
+  describeJournal,
+  type JournalDetail,
+} from '@/services/journals/describe-journal.js';
 import { normalizeIssn } from '@/services/journals/identifiers.js';
-import { titleKey } from '@/services/journals/title-key.js';
-import { countryName, languageName } from '@/services/journals/vocabulary.js';
-import type { JournalStatus } from '@/services/reference/topics.js';
+import { shorterTitleKeys, titleKey } from '@/services/journals/title-key.js';
 
 /** The most entries one call answers. A full result is about three times as long as a summary. */
-export const ENTRIES_PROCESSED = { full: 375, summary: 1_000 } as const;
-
-export type CheckDetail = keyof typeof ENTRIES_PROCESSED;
+export const ENTRIES_PROCESSED = {
+  full: 375,
+  summary: 1_000,
+} as const satisfies Record<JournalDetail, number>;
 
 /** Every source a check reads, by the name its results use. */
 export const CHECK_SOURCES = [
@@ -65,8 +68,8 @@ export type DeferReason = (typeof DEFER_REASONS)[number];
 
 /** Titles suggested when no journal has exactly the one given. */
 const SIMILAR_TITLES = 5;
-/** Entries answered before other calls get a turn. */
-const ANSWERS_PER_TURN = 20;
+/** Entries read, and later answered, before other calls get a turn. */
+const ENTRIES_PER_TURN = 20;
 
 const JOURNAL_SEARCH_URL = 'https://doaj.org/search/journals';
 
@@ -74,16 +77,6 @@ const JOURNAL_SEARCH_URL = 'https://doaj.org/search/journals';
 export interface CheckEntry {
   issns?: string[] | undefined;
   title?: string | undefined;
-}
-
-export interface ArticleRecords {
-  count: number;
-  latest_added?: string;
-  snapshot_date: string;
-}
-
-export interface CheckedJournal extends JournalRow {
-  policy?: JournalPolicy & { article_records?: ArticleRecords };
 }
 
 export interface CheckedWithdrawal {
@@ -112,7 +105,7 @@ interface Answer {
   candidates_total?: number;
   false_claim?: CheckedFalseClaim;
   guidance?: string;
-  journal?: CheckedJournal;
+  journal?: DescribedJournal;
   matched_by?: MatchedBy;
   status: JournalStatus;
   title_matches?: boolean;
@@ -154,6 +147,8 @@ interface Question {
   /** `titleKey` of the title. Absent when there is none, or nothing in it to compare. */
   givenTitle?: string;
   issns: readonly string[];
+  /** `shorterTitleKeys` of a title given without a valid ISSN. */
+  shorterKeys: readonly string[];
 }
 
 /** A question with what the files hold about it. */
@@ -189,12 +184,16 @@ type Outcome = { answer: Answer } | { deferred: DeferReason };
  */
 export async function checkJournals(
   entries: readonly CheckEntry[],
-  detail: CheckDetail,
+  detail: JournalDetail,
   { files, index }: { files: FileStore; index: IndexService },
   call: IndexCall,
 ): Promise<CheckReport> {
   const history = await readHistory(files, call);
-  const taken = entries.slice(0, ENTRIES_PROCESSED[detail]).map(readEntry);
+  const taken: ReadEntry[] = [];
+  for (const entry of entries.slice(0, ENTRIES_PROCESSED[detail])) {
+    if (taken.length % ENTRIES_PER_TURN === 0) await setImmediate();
+    taken.push(readEntry(entry));
+  }
 
   const outcomes = new Map<string, Outcome>();
   const cases = new Map<string, Case>();
@@ -210,20 +209,26 @@ export async function checkJournals(
 
   const wanted = [...cases.values()].flatMap(({ issns, titleIssns }) => [...issns, ...titleIssns]);
   const listed = readListed(await index.findJournalsByIssn(wanted, call));
-  const pending: { evidence: UndecidedEvidence; id: string; predecessors: readonly string[] }[] =
-    [];
+  const pending: {
+    evidence: UndecidedEvidence;
+    id: string;
+    predecessors: readonly string[];
+    shorterKeys: readonly string[];
+  }[] = [];
   for (const [id, opened] of cases) {
     const evidence = gather(opened, listed, history);
-    if (evidence) pending.push({ evidence, id, predecessors: predecessorIssns(evidence) });
-    else outcomes.set(id, { deferred: 'deadline' });
+    if (evidence) {
+      const { shorterKeys } = opened;
+      pending.push({ evidence, id, predecessors: predecessorIssns(evidence), shorterKeys });
+    } else outcomes.set(id, { deferred: 'deadline' });
   }
 
   const asked = pending.flatMap(({ predecessors }) => predecessors);
   const successors = await index.findSuccessors(asked, call);
   const unreadPredecessors = new Set(successors.unread);
-  for (const [position, { evidence, id, predecessors }] of pending.entries()) {
-    // A title nobody lists is compared with every title on record, so a long list takes seconds.
-    if (position % ANSWERS_PER_TURN === 0) await setImmediate();
+  for (const [position, { evidence, id, predecessors, shorterKeys }] of pending.entries()) {
+    // Titles nobody lists are searched for by word, and a thousand of common words take seconds.
+    if (position % ENTRIES_PER_TURN === 0) await setImmediate();
     const complete: Evidence = {
       ...evidence,
       successors: distinctJournals(recordsHolding(predecessors, successors)),
@@ -231,7 +236,7 @@ export async function checkJournals(
         ? ['predecessors', ...evidence.unread]
         : evidence.unread,
     };
-    outcomes.set(id, { answer: answer(complete, history, detail) });
+    outcomes.set(id, { answer: answer(complete, shorterKeys, history, detail) });
   }
 
   const results: CheckResult[] = [];
@@ -332,7 +337,14 @@ function currentSheet(change: ChangeKind): Pick<SourceCheck, 'url'> {
   return sheet ? { url: sheet.url } : {};
 }
 
-function readEntry({ issns = [], title = '' }: CheckEntry) {
+interface ReadEntry {
+  /** The same for entries that ask the same. */
+  id: string;
+  invalidIssns: string[];
+  question: Question;
+}
+
+function readEntry({ issns = [], title = '' }: CheckEntry): ReadEntry {
   const valid = new Set<string>();
   const invalidIssns: string[] = [];
   for (const given of issns) {
@@ -341,8 +353,11 @@ function readEntry({ issns = [], title = '' }: CheckEntry) {
     else invalidIssns.push(given);
   }
   const givenTitle = titleKey(title);
-  const question: Question = { issns: [...valid], ...(givenTitle && { givenTitle }) };
-  return { id: `${question.issns.join(' ')}\n${givenTitle}`, invalidIssns, question };
+  const shorterKeys = valid.size > 0 ? [] : shorterTitleKeys(title);
+  // Each shorter key begins the key of the title, so its length tells which one it is.
+  const id = [[...valid].join(' '), givenTitle, ...shorterKeys.map((key) => key.length)].join('\n');
+  const question = { issns: [...valid], shorterKeys, ...(givenTitle && { givenTitle }) };
+  return { id, invalidIssns, question };
 }
 
 interface KeyedRows<T> {
@@ -476,26 +491,32 @@ function distinctJournals(records: readonly JournalRecord[]): JournalRecord[] {
   return [...byIssns.values()];
 }
 
-function answer(evidence: Evidence, history: History, detail: CheckDetail): Answer {
+function answer(
+  evidence: Evidence,
+  shorterKeys: readonly string[],
+  history: History,
+  detail: JournalDetail,
+): Answer {
   const verdict = decide(evidence);
   const { givenTitle } = evidence;
   const { addedOn, journal, matchedBy, titleMatches, unmatchedIssns } = verdict;
   const { falseClaim, otherClaimIssns } = findFalseClaim(history.claims, evidence, verdict);
+  const similar =
+    verdict.finding === 'title_unknown' && givenTitle !== undefined
+      ? findSimilarTitles(givenTitle, shorterKeys, history)
+      : undefined;
   const guidance = guidanceFor(verdict, {
+    byShorterTitle: similar?.byShorterTitle,
     falseClaimBy: falseClaim?.matched_by,
     otherClaimIssns,
     titleGiven: givenTitle !== undefined,
   });
-  const similar =
-    verdict.finding === 'title_unknown' && givenTitle !== undefined
-      ? findSimilarTitles(givenTitle, history)
-      : undefined;
   const candidates = similar?.candidates ?? verdict.candidates;
-  // The verdict never waits for the journal file here, but the article counts come from it.
-  const lacksCounts = detail === 'full' && verdict.status === 'listed' && !history.snapshot;
+  // A listed verdict stands without the journal file, but part of the full detail comes from it.
+  const lacksFileFacts = detail === 'full' && verdict.status === 'listed' && !history.snapshot;
   const unchecked = new Set<HistorySource>([
     ...verdict.unchecked,
-    ...(lacksCounts ? (['journal_snapshot'] as const) : []),
+    ...(lacksFileFacts ? (['journal_snapshot'] as const) : []),
   ]);
   return {
     status: verdict.status,
@@ -559,41 +580,20 @@ function identifiedIssns(
   return issnsOf(forTitle);
 }
 
-function findSimilarTitles(givenTitle: string, history: History) {
-  const indexes = [history.snapshot?.titles, history.added?.titles, history.withdrawn?.titles];
-  const { keys, total } = findTitlesContaining(
-    givenTitle,
-    indexes.filter((titles) => titles !== undefined),
-    SIMILAR_TITLES,
-  );
-  const candidates = keys.flatMap((key) => titleCandidate(recorded(history, 'titles', [key])));
-  return { candidates, total };
-}
-
-function describeJournal(
-  record: JournalRecord,
-  snapshot: JournalSnapshot | undefined,
-  detail: CheckDetail,
-): CheckedJournal {
-  const names = { countryName, languageName };
-  const row = toJournalRow(record, names);
-  if (detail === 'summary') return row;
-  const articles = rowsUnder(snapshot?.issns, recordIssns(record)).find(
-    ({ recordId }) => recordId === record.id,
-  )?.articleRecords;
+/** Journals of the titles that hold every word given or, when none does, of a title it could stand for. */
+function findSimilarTitles(key: string, shorterKeys: readonly string[], history: History) {
+  const indexes = [
+    history.snapshot?.titles,
+    history.added?.titles,
+    history.withdrawn?.titles,
+  ].filter((titles) => titles !== undefined);
+  const holding = findTitlesContaining(key, indexes, SIMILAR_TITLES);
+  const { keys, total } =
+    holding.total > 0 ? holding : findReducedTitles({ key, shorterKeys }, indexes, SIMILAR_TITLES);
   return {
-    ...row,
-    policy: {
-      ...toJournalPolicy(record, names),
-      ...(snapshot &&
-        articles && {
-          article_records: {
-            count: articles.count,
-            ...(articles.latestAdded && { latest_added: articles.latestAdded.slice(0, 10) }),
-            snapshot_date: snapshot.date,
-          },
-        }),
-    },
+    byShorterTitle: holding.total === 0 && total > 0,
+    candidates: keys.flatMap((key) => titleCandidates(recorded(history, 'titles', [key]))),
+    total,
   };
 }
 

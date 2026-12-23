@@ -57,6 +57,7 @@ describe('the real file, sampled', () => {
       reviewProcess: ['Single anonymous peer review'],
       subjectPaths: ['Medicine', 'Science'],
       title: 'PLoS ONE',
+      updatedOn: '2026-02-24',
       weeksToPublication: 29,
     });
   });
@@ -188,6 +189,7 @@ describe('unreadable values', () => {
     'APC amount': '1200 USD',
     'Journal waiver policy (for developing country authors etc)': 'Yes',
     'Has other fees': 'Yes',
+    'Last updated Date': '2026-02-24T15:59:14Z',
     'Number of Article Records': '5',
     'Most Recent Article Added': '2026-11-21T05:35:11Z',
   };
@@ -212,6 +214,7 @@ describe('unreadable values', () => {
       (row) => row.hasWaiver !== undefined,
     ],
     ['Has other fees', 'Y', (row) => row.hasOtherCharges !== undefined],
+    ['Last updated Date', '24/02/2026', (row) => row.updatedOn !== undefined],
     ['Number of Article Records', '1,200', (row) => row.articleRecords !== undefined],
     [
       'Most Recent Article Added',
@@ -274,6 +277,14 @@ describe('a file that is turned down', () => {
     const bytes = Buffer.from(text.replace(',LCC Codes,', ',LCC,').replace(',APC,', ',Fees,'));
     expect(thrownBy(() => parseJournalCsv(bytes, CSV_NAME))).toMatchObject({
       message: expect.stringMatching(/: APC; LCC Codes\.$/),
+      reason: 'columns_missing',
+    });
+  });
+
+  it('lacks the column that dates the last edit', () => {
+    const text = sample('journals').toString('utf8').replace(',Last updated Date,', ',Updated,');
+    expect(thrownBy(() => parseJournalCsv(Buffer.from(text), CSV_NAME))).toMatchObject({
+      message: 'The journal CSV lacks columns this server reads: Last updated Date.',
       reason: 'columns_missing',
     });
   });

@@ -44,6 +44,18 @@ const PIECES = [
   '\ud800',
   '\udfff',
   '𝒳',
+  ...'“”„‟«»＂‘’´`′‛ʼ＇',
+  'soil*',
+  'wom?n',
+  '-vivax',
+  // Marks that combine, characters that show nothing, and ligatures.
+  '\u0301',
+  '\u0323',
+  '\u00ad',
+  '\u200b',
+  '\u2060',
+  '\ufeff',
+  '\ufb03',
 ];
 
 const pieces = fc.array(fc.constantFrom(...PIECES), { maxLength: 30 });
@@ -150,6 +162,44 @@ describe('any text as a query', () => {
         const url = searchUrl('articles', query, 'id.exact:asc', { page: 1, pageSize: 1 });
         const path = new URL(url).pathname.split('/').at(-1);
         expect(decodeURIComponent(path ?? '')).toBe(query);
+      }),
+      RUNS,
+    );
+  });
+});
+
+describe('two ways to write one text', () => {
+  it('are read alike when accents are composed in one and loose in the other', () => {
+    fc.assert(
+      fc.property(callerText, (text) => {
+        expect(parseQueryText(text.normalize('NFD'))).toEqual(
+          parseQueryText(text.normalize('NFC')),
+        );
+      }),
+      RUNS,
+    );
+  });
+
+  it('are read alike whatever quotes hold the phrases', () => {
+    const word = fc.constantFrom('rice', 'blast', 'OR', 'NOT', 'and', 'l’eau', '(', '5', 'título');
+    const phraseWords = fc.array(word, { maxLength: 4, minLength: 1 });
+    const pair = fc.constantFrom('“”', '„“', '„‟', '””', '«»', '»«', '＂＂', '“»');
+    const parts = fc.array(fc.oneof(word, fc.record({ pair, words: phraseWords })), {
+      maxLength: 8,
+    });
+    fc.assert(
+      fc.property(parts, (items) => {
+        const written = (quotesOf: (pair: string) => string) =>
+          items
+            .map((item) => {
+              if (typeof item === 'string') return item;
+              const [open, close] = quotesOf(item.pair);
+              return `${open}${item.words.join(' ')}${close}`;
+            })
+            .join(' ');
+        expect(parseQueryText(written((kind) => kind))).toEqual(
+          parseQueryText(written(() => '""')),
+        );
       }),
       RUNS,
     );

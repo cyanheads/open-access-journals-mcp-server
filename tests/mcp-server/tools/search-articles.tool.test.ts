@@ -10,6 +10,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
 import { searchArticlesTool } from '@/mcp-server/tools/definitions/search-articles.tool.js';
 import { searchJournalsTool } from '@/mcp-server/tools/definitions/search-journals.tool.js';
+import { FIFTY_INSTITUTIONS } from '../../fixtures/search/institution-names.js';
 import {
   describeLiveTool,
   expectFailure,
@@ -74,6 +75,7 @@ describe('what every live search promises', () => {
       'country',
       'year_from',
       'year_to',
+      'added_since',
       'dois',
       'include',
       'sort',
@@ -143,6 +145,32 @@ describe('an article', () => {
     const { data } = await search({ include, query: 'corals' });
     const extras = Object.entries(RICH_ARTICLE_EXTRAS).filter(([name]) => added.includes(name));
     expect(data.articles).toEqual([{ ...RICH_ARTICLE_ROW, ...Object.fromEntries(extras) }]);
+  });
+
+  it('comes as plain text on both surfaces, from a search and from a lookup', async () => {
+    serve([
+      sparseRecord('marked', {
+        abstract: '<h4>Background</h4>Uptake at 10<sup>5</sup> &amp;#956;m',
+        author: [{ affiliations: ['Texas A&amp;M University'], name: 'Zo&euml; Varga' }],
+        identifier: [{ id: '10.5555/marked', type: 'doi' }],
+        keywords: ['<i>Penaeus</i>'],
+        title: 'Kuruma Prawn (&lt;i&gt;Penaeus japonicus&lt;/i&gt;)',
+      }),
+    ]);
+    const plain = {
+      abstract: 'Background\nUptake at 10^5 μm',
+      author_details: [{ affiliations: ['Texas A&M University'], name: 'Zoë Varga' }],
+      authors: ['Zoë Varga'],
+      keywords: ['Penaeus'],
+      title: 'Kuruma Prawn (Penaeus japonicus)',
+    };
+    const found = await search({ include: EVERY_INCLUDE, query: 'prawn' });
+    const lookedUp = await search({ dois: ['10.5555/marked'], include: EVERY_INCLUDE });
+    for (const { data, rows, text } of [found, lookedUp]) {
+      expect(data.articles).toMatchObject([plain]);
+      expect(rows[0]).toMatch(/^- \*\*Kuruma Prawn \(Penaeus japonicus\)\*\*\n/);
+      expect(text).not.toMatch(/<\/?(?:h4|i|sup)>|&(?:amp|lt|euml|#956);/);
+    }
   });
 
   it('never shows how to reach an author', async () => {
@@ -336,18 +364,116 @@ describe('matched_authors', () => {
     expect(text).toBe('no single author');
   });
 
-  it('reads an ampersand as the index does, never as the word "and"', async () => {
-    const authors = [
-      { affiliations: ['Institute of Science and Technology'], name: 'Teodor Maskelund' },
-      { affiliations: ['Institute of Science & Technology'], name: 'Ilse Varnholt' },
-    ];
-    const { names } = await matched(authors, { affiliation: 'science & technology' });
-    expect(names).toEqual(['Ilse Varnholt']);
+  it.each(['science & technology', 'Science and Technology', 'science &amp; technology'])(
+    'names an author under every spelling that is searched for %s',
+    async (affiliation) => {
+      const authors = [
+        { affiliations: ['Institute of Science and Technology'], name: 'Teodor Maskelund' },
+        { affiliations: ['Institute of Science & Technology'], name: 'Ilse Varnholt' },
+        { affiliations: ['Institute of Science &amp; Technology'], name: 'Petra Saltmarsh' },
+        { affiliations: ['Institute of Science for Technology'], name: 'Oskar Lindqvane' },
+      ];
+      const { names } = await matched(authors, { affiliation });
+      expect(names).toEqual(['Teodor Maskelund', 'Ilse Varnholt', 'Petra Saltmarsh']);
+    },
+  );
+
+  it('compares text with accents and hidden characters as it was searched', async () => {
+    const author = { affiliations: ['Universit\u00e9 du Port'], name: "Se\u0301an O'Brien" };
+    const { names } = await matched([author], {
+      affiliation: 'Universite\u0301 du\u00ad Port',
+      author: 'O\u02bcBrien Se\u00adan',
+    });
+    expect(names).toEqual(["Se\u0301an O'Brien"]);
   });
 
   it('is absent when no author was asked for', async () => {
     const { names } = await matched([ilse], { query: 'record' });
     expect(names).toBeUndefined();
+  });
+});
+
+describe('text as it is sent', () => {
+  // The simulated index folds accents and apostrophes in every field, so the query is what shows.
+  it('is the same query for composed and decomposed accents', async () => {
+    serve([sparseRecord(1)]);
+    const text = {
+      affiliation: 'Universit\u00e9 de Montr\u00e9al',
+      author: 'M\u00fcller',
+      query: '\u00e9ducation',
+      title: 'th\u00e9orie',
+    };
+    const loose = Object.fromEntries(
+      Object.entries(text).map(([name, value]) => [name, value.normalize('NFD')]),
+    );
+    const [composed, decomposed] = [await search(text), await search(loose)];
+    expect(composed.data).toMatchObject({
+      filters_applied: { affiliation: [text.affiliation], author: text.author },
+      index_query:
+        '(bibjson.title:"\u00e9ducation" OR bibjson.abstract:"\u00e9ducation" OR bibjson.keywords:"\u00e9ducation") AND (bibjson.title:"th\u00e9orie") AND bibjson.author.name:("M\u00fcller") AND bibjson.author.affiliations:("Universit\u00e9 de Montr\u00e9al")',
+      query_read_as: '\u00e9ducation; title: th\u00e9orie',
+    });
+    expect(decomposed.data).toEqual({ ...composed.data, searched_at: expect.any(String) });
+  });
+
+  it('holds every spelling of an affiliation, and shows the one given', async () => {
+    serve([sparseRecord(1, { author: [{ affiliations: ['King’s College London'] }] })]);
+    const { data } = await search({ affiliation: "King's College London" });
+    expect(data).toMatchObject({
+      filters_applied: { affiliation: ["King's College London"] },
+      index_query:
+        'bibjson.author.affiliations:("King\'s College London" OR "King’s College London" OR "King s College London")',
+      total: 1,
+    });
+    expect(data).not.toHaveProperty('notice');
+  });
+});
+
+describe('a list of affiliations too long for every spelling', () => {
+  const NOTICE =
+    "Each affiliation was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.";
+  const AS_GIVEN = `bibjson.author.affiliations:(${FIFTY_INSTITUTIONS.map((name) => `"${name}"`).join(' OR ')})`;
+  const at = (seed: number, affiliation: string) =>
+    sparseRecord(seed, { author: [{ affiliations: [affiliation], name: `Author ${seed}` }] });
+  const RECORDS = [
+    at(1, 'University of Science and Technology of China'),
+    at(2, 'College of Physicians & Surgeons of Alberta'),
+    at(3, 'Imperial College London'),
+  ];
+
+  it('is searched as given, on every page, and says so', async () => {
+    const index = serve([...RECORDS, at(4, 'University of Science & Technology of China')]);
+    const input = { affiliation: FIFTY_INSTITUTIONS, limit: 1, sort: 'id' };
+    const pages = await tools.readAll(searchArticlesTool, input);
+    expect(pages.flatMap(titlesOf).toSorted()).toEqual(['Record 1', 'Record 2', 'Record 3']);
+    for (const { data } of pages) {
+      expect(data).toMatchObject({ index_query: AS_GIVEN, notice: NOTICE, total: 3 });
+    }
+    expect(index.seen.every(({ query }) => query.startsWith(AS_GIVEN))).toBe(true);
+  });
+
+  const SORT_NOTICE = 'The query is too long for sort best_match, so added_newest was applied.';
+  it.each<[count: number, notice: string | undefined, order: string]>([
+    [2, undefined, BEST_MATCH],
+    [10, SORT_NOTICE, 'Most recently added to DOAJ first.'],
+    [12, NOTICE, BEST_MATCH],
+    [30, `${SORT_NOTICE} ${NOTICE}`, 'Most recently added to DOAJ first.'],
+  ])('beside 14 words gives up what %i names need', async (count, notice, order) => {
+    const query = Array.from({ length: 14 }, (_, n) => `lagoon${n}`).join(' ');
+    const affiliation = FIFTY_INSTITUTIONS.slice(0, count);
+    const index = serve([
+      sparseRecord(1, { abstract: query, author: [{ affiliations: [...affiliation] }] }),
+    ]);
+    const { data } = await search({ affiliation, query });
+    expect(data).toMatchObject({ order_applied: order, total: 1 });
+    expect(data.notice).toBe(notice);
+    expect(index.seen).toHaveLength(order === BEST_MATCH ? 2 : 1);
+  });
+
+  it('keeps the notice of a sort that needs a query', async () => {
+    serve(RECORDS);
+    const { data } = await search({ affiliation: FIFTY_INSTITUTIONS, sort: 'best_match' });
+    expect(data.notice).toBe(`Sort best_match needs a query, so newest was applied. ${NOTICE}`);
   });
 });
 
@@ -483,6 +609,8 @@ describe('criteria', () => {
   it.each<[input: ToolInput]>([
     [{}],
     [{ year_from: 2020, year_to: 2021 }],
+    [{ added_since: '2026-06-01' }],
+    [{ added_since: '2026-06-01', year_from: 2020 }],
     [{ include: EVERY_INCLUDE, limit: 5, sort: 'id' }],
     [{ dois: ['', ' '], query: '  ' }],
   ])('are missing from %j', async (input) => {
@@ -515,7 +643,8 @@ describe('criteria', () => {
 });
 
 describe('notices', () => {
-  const WORDS = 'No article matches every word. Drop a word, or join variants with OR.';
+  const FEWER = 'Drop a word, or join variants with OR.';
+  const WORDS = `No article matches every word. ${FEWER}`;
   const NAME =
     'Names are stored as deposited, often with initials. Try the family name alone, or orcid.';
   const PLACE =
@@ -538,8 +667,10 @@ describe('notices', () => {
       'Call oajournals_search_journals with the same country to see which journals are listed there.',
     ],
     [{ country: 'BR', year_to: 1999 }, dropOneOf('country, year_to')],
-    [{ country: 'BR', query: 'kelp' }, `${WORDS} ${dropOneOf('query, country')}`],
-    [{ query: 'kelp', year_from: 2020 }, `${WORDS} ${dropOneOf('query, year_from')}`],
+    [{ country: 'BR', query: 'kelp' }, `${FEWER} ${dropOneOf('query, country')}`],
+    [{ query: 'kelp', title: 'moss' }, WORDS],
+    // The word is there, so only the year is in the way.
+    [{ query: 'record', year_from: 2099 }, `${FEWER} ${dropOneOf('query, year_from')}`],
     [
       {
         affiliation: 'atlantis',
@@ -548,7 +679,7 @@ describe('notices', () => {
         orcid: ORCID.nobody,
         query: 'kelp',
       },
-      `${WORDS} ${NAME} ${PLACE} ${ISSNS} ${IDS}`,
+      `${FEWER} ${NAME} ${PLACE} ${ISSNS} ${IDS}`,
     ],
     [
       { limit: 51, query: '(kelp) or moss', title: 'not (moss)' },
@@ -571,6 +702,21 @@ describe('notices', () => {
     );
     const both = await search({ country: 'BR', subject: 'Nursing' });
     expect(both.data.notice).toBe(dropOneOf('subject, country'));
+  });
+
+  it('say once that wildcards were ignored in the text, and once in the names', async () => {
+    serve([sparseRecord(1)]);
+    const { data } = await search({
+      affiliation: 'Hospital*',
+      author: 'garc*',
+      query: 'antibiotic*',
+      title: 'wom?n',
+    });
+    expect(data.query_read_as).toBe('antibiotic; title: "wom n"');
+    expect(data.filters_applied).toEqual({ affiliation: ['Hospital'], author: 'garc' });
+    expect(data.notice).toBe(
+      `Wildcards (* and ?) are not supported and were ignored. Join the variants with OR, as in antibiotic OR antibiotics. Wildcards (* and ?) in author and affiliation were ignored. Only whole words match there. ${FEWER} ${NAME} ${PLACE}`,
+    );
   });
 
   it('say that best_match became newest without a query', async () => {
@@ -601,8 +747,108 @@ describe('notices', () => {
     serve([]);
     const { data } = await search({ query: 'kelp', year_from: 2022, year_to: 2018 });
     expect(data.notice).toMatch(
-      /^year_from 2022 is after year_to 2018, so the two were swapped\. No article matches every word\. .+ No article meets every condition\. Drop one of: query, year_from, year_to\.$/,
+      /^year_from 2022 is after year_to 2018, so the two were swapped\. Drop a word, or join variants with OR\. No article meets every condition\. Drop one of: query, year_from, year_to\.$/,
     );
+  });
+});
+
+describe('added_since', () => {
+  const at = (title: string, createdDate: string, more: Record<string, unknown> = {}) =>
+    sparseRecord(
+      title,
+      { journal: { country: 'BR' }, keywords: ['reef'], title, ...more },
+      createdDate,
+    );
+  const BEFORE = at('before', '2026-05-31T23:19:42Z', { year: '2026' });
+  const FIRST = at('first', '2026-06-01T00:01:31Z', { year: '2024' });
+  const LATER = at('later', '2026-07-09T10:00:00Z', { year: '2026' });
+
+  it('keeps what was first added on that day or after it, and is reported', async () => {
+    serve([BEFORE, FIRST, LATER]);
+    const answer = await search({ added_since: '2026-06-01', query: 'reef', sort: 'id' });
+    expect(titlesOf(answer).toSorted()).toEqual(['first', 'later']);
+    expect(answer.data).toMatchObject({
+      filters_applied: { added_since: '2026-06-01' },
+      index_query:
+        '(bibjson.title:"reef" OR bibjson.abstract:"reef" OR bibjson.keywords:"reef") AND created_date:[2026-06-01 TO 2100-01-01]',
+      total: 2,
+    });
+    expect(answer.data).not.toHaveProperty('notice');
+  });
+
+  it('shows the day on every row, in the text too, and from a lookup', async () => {
+    serve([
+      at('first', '2026-06-01T00:01:31Z', { identifier: [{ id: '10.5555/a', type: 'doi' }] }),
+    ]);
+    for (const input of [{ query: 'reef' }, { dois: ['10.5555/a'] }]) {
+      const { data, rows } = await search(input);
+      expect(data.articles).toMatchObject([{ added_on: '2026-06-01' }]);
+      expect(fieldsOf(rows[0])['Added on']).toBe('2026-06-01');
+    }
+  });
+
+  it('holds beside the other filters', async () => {
+    serve([BEFORE, FIRST, LATER]);
+    const input = {
+      added_since: '2026-06-01',
+      country: 'BR',
+      title: 'first OR before',
+      year_to: 2025,
+    };
+    const answer = await search(input);
+    expect(titlesOf(answer)).toEqual(['first']);
+    expect(answer.data.filters_applied).toEqual({
+      added_since: '2026-06-01',
+      country: ['Brazil'],
+      year_to: 2025,
+    });
+  });
+
+  it.each(['added_newest', 'best_match', 'id', 'newest'])(
+    'reaches every match once by sort %s, several added in one instant',
+    async (sort) => {
+      const added = Array.from({ length: 13 }, (_, index) =>
+        at(index % 3 ? `Coast ${index}` : `Reef ${index}`, `2026-06-0${1 + (index % 4)}T00:00:00Z`),
+      );
+      serve([BEFORE, ...added]);
+      const input = { added_since: '2026-06-01', limit: 5, query: 'reef', sort };
+      const pages = await tools.readAll(searchArticlesTool, input);
+      expect(pages.flatMap(titlesOf).toSorted()).toEqual(
+        added.map(({ bibjson }) => bibjson.title).toSorted(),
+      );
+      const { next_cursor: cursor } = pages[0]?.data ?? {};
+      for (const other of [{ added_since: '2026-06-02' }, { added_since: '' }]) {
+        expectSharedFailure(await failing({ ...input, ...other, cursor }), 'invalid_cursor');
+      }
+    },
+  );
+
+  it('is unset when blank, and has to be a day of the calendar', async () => {
+    serve([BEFORE, FIRST]);
+    expect((await search({ added_since: ' ', query: 'reef' })).data).toMatchObject({
+      filters_applied: {},
+      total: 2,
+    });
+    for (const added_since of ['2026-02-30', 'June 2026', '2026-6-1']) {
+      const { code } = await failing({ added_since, query: 'reef' });
+      expect(code).toBe(JsonRpcErrorCode.InvalidParams);
+    }
+  });
+
+  it.each<[input: ToolInput, before: string]>([
+    [{ query: 'reef' }, ''],
+    [{ affiliation: 'atlantis', author: 'nemo', issns: '0000-0043', orcid: ORCID.nobody }, ''],
+    [{ country: 'BR', query: 'kelp', year_from: 2020 }, ''],
+    [
+      { country: 'BR', year_from: 2022, year_to: 2018 },
+      'year_from 2022 is after year_to 2018, so the two were swapped. ',
+    ],
+  ])('that finds nothing beside %j asks for no other change', async (input, before) => {
+    serve([BEFORE, FIRST, LATER]);
+    const { data, text } = await search({ ...input, added_since: '2027-01-01' });
+    const notice = `${before}No article that meets the other conditions was added to DOAJ on or after 2027-01-01. Leave out added_since to see earlier ones.`;
+    expect(data).toMatchObject({ articles: [], notice, total: 0 });
+    expect(text).toContain(notice);
   });
 });
 
@@ -800,6 +1046,7 @@ describe('looking up DOIs', () => {
     ['country', 'BR'],
     ['year_from', 2020],
     ['year_to', 2020],
+    ['added_since', '2026-06-01'],
     ['cursor', 'e30'],
   ])('can not be combined with %s', async (name, value) => {
     const failure = await failing({ dois: ['10.5555/alpha'], [name]: value });

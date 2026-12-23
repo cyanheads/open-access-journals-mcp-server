@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import type { IndexCall } from '@/services/index-api/index-service.js';
 import { type ArticleInclude, toArticleRow } from '@/services/index-api/mappers.js';
+import { PAGE_SIZE } from '@/services/index-api/paging.js';
 import {
   composeQuery,
   parseQueryText,
@@ -17,7 +18,7 @@ import {
 } from '@/services/index-api/query-text.js';
 import { getClock, getIndexService } from '@/services/init-services.js';
 import { resolveArticleFilters } from '@/services/journals/filters.js';
-import { normalizeOrcid, readDoi } from '@/services/journals/identifiers.js';
+import { readDoi } from '@/services/journals/identifiers.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { articleRowLines, articleRowSchema } from './_article-row.js';
 import { countLimit } from './_counts.js';
@@ -31,6 +32,7 @@ import {
   subjectsFor,
   WINDOW_NOTICE,
 } from './_live-search.js';
+import { writeNotice } from './_notices.js';
 import {
   blankAsUnset,
   listInput,
@@ -47,7 +49,7 @@ const SORTS = ['best_match', 'newest', 'added_newest', 'id'] as const;
 
 const INCLUDES = ['abstract', 'authors', 'keywords'] as const satisfies readonly ArticleInclude[];
 
-const limit = countLimit({ cap: 50, default: 10 });
+const limit = countLimit({ cap: PAGE_SIZE, default: 10 });
 
 /** Distinct DOIs one call looks up. The rest come back in `deferred_dois`. */
 const LOOKUP_CAP = 200;
@@ -60,7 +62,7 @@ const ORDER_TEXT: Record<(typeof SORTS)[number], string> = {
     'Latest publication month first, forthcoming issues included. Articles from the same month come in no fixed order, so pages can overlap or miss a few, and only the first 1,000 are reachable. Use sort id for a complete list.',
 };
 
-/** A search needs one of these. A year alone would match most of the index. */
+/** A search needs one of these. */
 const CRITERIA = [
   'query',
   'title',
@@ -72,10 +74,11 @@ const CRITERIA = [
   'country',
 ] as const;
 
-const YEARS = ['year_from', 'year_to'] as const;
+/** These narrow a search and are no search by themselves: one alone matches far too much. */
+const DATES = ['year_from', 'year_to', 'added_since'] as const;
 
 /** Conditions that a zero-hit answer can only suggest dropping. */
-const PLAIN_CONDITIONS: ReadonlySet<string> = new Set(['subject', 'country', ...YEARS]);
+const PLAIN_CONDITIONS: ReadonlySet<string> = new Set(['subject', 'country', ...DATES]);
 
 const yearInput = () =>
   numberInput(z.number().min(1000).max(2100).multipleOf(1, 'Expected a whole number.').optional());
@@ -83,12 +86,12 @@ const yearInput = () =>
 export const searchArticlesTool = tool(NAME, {
   title: 'Search articles or look up DOIs',
   description:
-    "Search articles in the Directory of Open Access Journals (DOAJ) by topic, title, author, ORCID iD, author affiliation, journal ISSN, subject, publisher country, and year, or look up a list of DOIs, with links to the free full text. Depositing articles is optional for journals, so a missing DOI does not mean the article is paywalled or its journal unlisted; check the journal's ISSN with oajournals_check_journals. Words are not stemmed: join variants with OR. A search states the exact query and time it ran, so it can be reported and repeated.",
+    "Search articles in the Directory of Open Access Journals (DOAJ) by topic, title, author, ORCID iD, author affiliation, journal ISSN, subject, publisher country, year, and date added, or look up a list of DOIs, with links to the free full text. Depositing articles is optional for journals, so a missing DOI does not mean the article is paywalled or its journal unlisted; check the journal's ISSN with oajournals_check_journals. Words are not stemmed: join variants with OR. A search states the exact query and time it ran, so it can be reported and repeated, and added_since finds what was added after it.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
     query: blankAsUnset(z.string().max(500).optional()).describe(
-      'Words to find in titles, abstracts, and keywords. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "sea level" flood OR flooding NOT tsunami. About 30 words fit, fewer beside long filters or in a non-Latin script.',
+      'Words to find in titles, abstracts, and keywords. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "sea level" flood OR flooding NOT tsunami. Tags that publishers left in the text are indexed as words, though results come without them: write CO2 OR "CO sub 2" to find both spellings, and expect a phrase to miss a text with a tag inside it, such as an italic species name. About 30 words fit, fewer beside long filters or in a non-Latin script.',
     ),
     title: blankAsUnset(z.string().max(500).optional()).describe(
       'Words to find in the article title alone, written as in query.',
@@ -100,7 +103,7 @@ export const searchArticlesTool = tool(NAME, {
       "An author's ORCID iD, bare or as an orcid.org URL. Few articles record one.",
     ),
     affiliation: namesInput(200).describe(
-      'Author affiliations, any of which may match: an institution, city, or country. Each is a phrase, words in order, any case. Accents count here, unlike in the other inputs, so give both spellings: ["Université de Montréal", "Universite de Montreal"]. Quotes, OR, and NOT have no meaning.',
+      'Author affiliations, any of which may match: an institution, city, or country. Each is a phrase, words in order, any case. Accents count here, unlike in the other inputs, so give both spellings: ["Université de Montréal", "Universite de Montreal"]. Either apostrophe finds both, and so do & and "and". Quotes, OR, and NOT have no meaning.',
     ),
     issns: namesInput(MAX_LIST_CHARS).describe(
       'ISSNs of the journals to search, any of which may match, such as 1932-6203. One ISSN per journal is enough.',
@@ -111,11 +114,14 @@ export const searchArticlesTool = tool(NAME, {
     ),
     year_from: yearInput().describe('Earliest publication year, that year included.'),
     year_to: yearInput().describe('Latest publication year, that year included.'),
+    added_since: blankAsUnset(z.iso.date().optional()).describe(
+      'Earliest date the article was first added to DOAJ, as YYYY-MM-DD, that day included. Days are UTC, as in searched_at. It narrows another filter and is not enough by itself. To update an earlier search, repeat its inputs with the date of its searched_at, and drop repeats by record_url. An article whose record was changed, or that came back with its journal after a withdrawal, keeps its first date, so it is not found again.',
+    ),
     dois: listInput(z.array(z.string().max(2_048)).max(1_000).optional()).describe(
       `DOIs to look up, bare or as doi.org URLs. Combine only with include: limit and sort do not apply, and every match is returned in the order given. One call looks up ${LOOKUP_CAP} distinct DOIs and names the rest in deferred_dois.`,
     ),
     include: listInput(z.array(z.enum(INCLUDES)).optional()).describe(
-      'More fields for each article. abstract and keywords: as deposited. authors: every author, with ORCID iD and affiliations.',
+      'More fields for each article. abstract and keywords: as plain text. authors: every author, with ORCID iD and affiliations.',
     ),
     sort: blankAsUnset(z.enum(SORTS).optional()).describe(
       'best_match: articles with every term of query in the title first; the default with query. newest: latest publication month first, up to 1,000 articles; the default without. added_newest: newest in DOAJ first. id: a fixed order that reaches every match, for complete lists.',
@@ -180,7 +186,7 @@ export const searchArticlesTool = tool(NAME, {
     {
       reason: 'missing_criteria',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No input says what to search for. Years alone do not count.',
+      when: 'No input says what to search for. Years and added_since alone do not count.',
       retryable: false,
       recovery:
         'Give at least one of query, title, author, orcid, affiliation, issns, subject, country, or dois.',
@@ -275,12 +281,13 @@ export const searchArticlesTool = tool(NAME, {
   ],
 
   async handler(input, ctx) {
-    const { affiliation, author, cursor, dois, include, issns, orcid, subject } = input;
+    const { added_since, affiliation, author, cursor, dois, include, issns, orcid, subject } =
+      input;
     const call = { ctx, deadline: callDeadline(ctx, getClock()) };
     const isGiven = (name: keyof typeof input) => input[name] !== undefined;
 
     if (dois) {
-      const others = [...CRITERIA, ...YEARS, 'cursor'] as const;
+      const others = [...CRITERIA, ...DATES, 'cursor'] as const;
       const conflicts = others.filter(isGiven);
       if (conflicts.length > 0) {
         throw ctx.fail(
@@ -295,7 +302,7 @@ export const searchArticlesTool = tool(NAME, {
         filters_applied: {},
         searched_at: ctx.timestamp,
       });
-      if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+      writeNotice(ctx, notices);
       ctx.log.info('Looked up DOIs', { given: dois.length, found: found.articles.length });
       return found;
     }
@@ -323,7 +330,7 @@ export const searchArticlesTool = tool(NAME, {
       ...filters.clauses,
     ];
     const {
-      notice: lengthNotice,
+      notices: lengthNotices,
       plan,
       sort,
     } = planInSort(
@@ -337,11 +344,7 @@ export const searchArticlesTool = tool(NAME, {
       { from: startFrom(cursor, hash, plan), limit: page.count },
       call,
     );
-    const matching =
-      (author ?? orcid ?? affiliation) === undefined
-        ? undefined
-        : { affiliations: affiliation, name: author, orcid: orcid && normalizeOrcid(orcid) };
-
+    const { matching } = filters;
     const readAs = [query?.readAs, title && `title: ${title.readAs}`].filter(Boolean).join('; ');
     ctx.enrich({
       total: found.total,
@@ -352,18 +355,24 @@ export const searchArticlesTool = tool(NAME, {
       index_query: plan.indexQuery,
     });
 
-    const isEmpty = found.total === 0;
-    const conditions = [...CRITERIA, ...YEARS].filter(isGiven);
+    // The rest of a search that is updated has to stay as it was, so no other change is suggested.
+    const noneAdded = found.total === 0 && added_since !== undefined;
+    const isEmpty = found.total === 0 && !noneAdded;
+    const conditions = [...CRITERIA, ...DATES].filter(isGiven);
     // Nothing can be said about rewording these, so the advice is to drop a condition.
     const plain = conditions.find((name) => PLAIN_CONDITIONS.has(name));
-    const notices = [
+    const onlyWords = conditions.every((name) => name === 'query' || name === 'title');
+    writeNotice(ctx, [
       page.notice,
       ...new Set([...(query?.notices ?? []), ...(title?.notices ?? [])]),
       ...filters.notices,
-      chosen.notice ?? lengthNotice,
-      isEmpty &&
-        (query ?? title) !== undefined &&
-        'No article matches every word. Drop a word, or join variants with OR.',
+      chosen.notice,
+      ...lengthNotices,
+      noneAdded &&
+        `No article that meets the other conditions was added to DOAJ on or after ${added_since}. Leave out added_since to see earlier ones.`,
+      // With another condition the words may well match, and that one be in the way.
+      isEmpty && onlyWords && 'No article matches every word.',
+      isEmpty && (query ?? title) !== undefined && 'Drop a word, or join variants with OR.',
       isEmpty &&
         author !== undefined &&
         'Names are stored as deposited, often with initials. Try the family name alone, or orcid.',
@@ -382,8 +391,7 @@ export const searchArticlesTool = tool(NAME, {
           ? `No article meets every condition. Drop one of: ${conditions.join(', ')}.`
           : `Call oajournals_search_journals with the same ${plain} to see which journals are listed there.`),
       found.stopped === 'window' && WINDOW_NOTICE,
-    ].filter((notice) => typeof notice === 'string');
-    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    ]);
 
     ctx.log.info('Searched articles', {
       returned: found.records.length,
@@ -407,7 +415,7 @@ export const searchArticlesTool = tool(NAME, {
       ...leftovers.flatMap(([label, dois]) =>
         dois ? ['', labeled(label, dois.length > 0 ? recordedList(dois) : 'none')] : [],
       ),
-      ...nextPage(next_cursor).flatMap((line) => ['', line]),
+      ...nextPage(next_cursor),
     ];
     return [{ type: 'text', text: text.join('\n') }];
   },
@@ -472,6 +480,6 @@ async function lookUp(
         `Entries that are not DOIs: ${invalid.size}, listed in invalid_dois. Search for those articles by title.`,
       deferred.length > 0 &&
         `DOIs not looked up: ${deferred.length}.${failure ? ` ${failure.message}` : ''} Pass deferred_dois as dois in another call.`,
-    ].filter((notice) => typeof notice === 'string'),
+    ],
   };
 }

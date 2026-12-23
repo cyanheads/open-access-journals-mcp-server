@@ -805,6 +805,8 @@ const ADVICE = {
     "Most log entries hold only one of a journal's ISSNs. To rule out the other, call oajournals_check_journals with the title.",
   titleUnmatched:
     "No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.",
+  shorterTitle:
+    'No title on record holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher and ISSNs before taking one for the journal you mean: unrelated journals share short titles.',
   issnsOfSeveral:
     'The ISSNs given belong to different listed journals, shown in candidates. Call oajournals_check_journals with one journal per entry.',
   titleListedElsewhere:
@@ -979,6 +981,19 @@ describe('guidance', () => {
       );
     });
   }
+
+  it('says that candidates come from a shorter title, before any false claim', () => {
+    const verdict = decide(withTitle({}));
+    expect(guidanceFor(verdict, { byShorterTitle: true, titleGiven: true })).toBe(
+      `${ADVICE.titleUnmatched} ${ADVICE.shorterTitle}`,
+    );
+    expect(
+      guidanceFor(verdict, { byShorterTitle: true, falseClaimBy: 'title', titleGiven: true }),
+    ).toBe(
+      // The false-claims list has a title that holds every word: the one given.
+      `${ADVICE.titleUnmatched} ${ADVICE.shorterTitle.replace('on record', "in DOAJ's journal file or logs")} ${ADVICE.onFalseList} ${ADVICE.falseClaimByTitle}`,
+    );
+  });
 
   it('names the ISSNs of a false claim by another journal with the title', () => {
     const told = guidanceFor(decide(withTitle({ sameTitle: [alpha] })), {

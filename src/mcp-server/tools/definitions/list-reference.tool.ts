@@ -17,6 +17,7 @@ import {
 } from '@/services/reference/topics.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
+import { writeNotice } from './_notices.js';
 import { blankAsUnset } from './_schemas.js';
 import { nextPage, recorded } from './_text.js';
 
@@ -146,14 +147,13 @@ export const listReferenceTool = tool(NAME, {
     const end = start + page.count;
 
     ctx.enrich({ total: matches.length, counts_as_of: countsAsOf });
-    const notices = [
+    writeNotice(ctx, [
       page.notice,
       countsAsOf === NOT_LOADED &&
         'Journal counts are missing, because the journal file has not loaded. Call again in a minute.',
       matches.length === 0 &&
         `Nothing in ${topic} contains those words. Call again with a shorter contains, or without it for the full list.`,
-    ].filter((notice) => typeof notice === 'string');
-    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    ]);
 
     ctx.log.info('Listed reference values', { topic, total: matches.length });
     return {
@@ -186,7 +186,7 @@ export const listReferenceTool = tool(NAME, {
       '**Notes**',
       '',
       ...notes.map((note) => `- ${recorded(note)}`),
-      ...nextPage(next_cursor).flatMap((line) => ['', line]),
+      ...nextPage(next_cursor),
     ];
     return [{ type: 'text', text: text.join('\n') }];
   },

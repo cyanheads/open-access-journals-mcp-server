@@ -37,6 +37,23 @@ export function isIssnShaped(text: string): boolean {
   return issnParts(text) !== null;
 }
 
+/**
+ * What stands between two ISSNs written as one text: a comma, semicolon, bar, or
+ * spaced slash anywhere, and a tight slash or a space only between two numbers,
+ * because an ISSN's own address holds slashes and its label can end in a space.
+ */
+const ISSN_SEPARATOR = /[,;|]|\s\/\s|(?<=[\dX])\s*\/\s*(?=\d)|(?<=-\d{3}[\dX])\s+(?=\d{4}-)/i;
+
+/**
+ * The ISSNs a text spells, as written: itself, or each part of a list of nothing
+ * but ISSNs. `undefined` when it holds anything else.
+ */
+export function issnsIn(text: string): string[] | undefined {
+  if (isIssnShaped(text)) return [text.trim()];
+  const parts = text.split(ISSN_SEPARATOR).map((part) => part.trim());
+  return parts.length > 1 && parts.every(isIssnShaped) ? parts : undefined;
+}
+
 /** `NNNN-NNNC` with an uppercase check digit. Rejects a wrong check digit. */
 export function normalizeIssn(text: string): string | undefined {
   const parts = issnParts(text);

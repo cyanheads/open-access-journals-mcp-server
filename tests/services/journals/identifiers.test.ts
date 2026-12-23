@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   isIssnShaped,
+  issnsIn,
   normalizeDoi,
   normalizeIssn,
   normalizeOrcid,
@@ -69,6 +70,46 @@ describe('isIssnShaped', () => {
 
   it.each(['1932', '2001 A Space Odyssey', '1932-62033', ''])('is false for %j', (text) => {
     expect(isIssnShaped(text)).toBe(false);
+  });
+});
+
+describe('issnsIn', () => {
+  it.each<[text: string, issns: string[]]>([
+    [' ISSN 1932-6203 ', ['ISSN 1932-6203']],
+    [
+      'https://portal.issn.org/resource/ISSN/1932-6203',
+      ['https://portal.issn.org/resource/ISSN/1932-6203'],
+    ],
+    ['1932-6203,2749-988X', ['1932-6203', '2749-988X']],
+    ['19326203/2749988x', ['19326203', '2749988x']],
+    ['1932-6203 (print) / 2749-988X (online)', ['1932-6203 (print)', '2749-988X (online)']],
+    ['ISSN: 1932-6203 / eISSN: 2749-988X', ['ISSN: 1932-6203', 'eISSN: 2749-988X']],
+    ['1932-6203 2749-988X | 2075-2180', ['1932-6203', '2749-988X', '2075-2180']],
+    // The check digit is for the caller to judge.
+    ['1932-6204; 2749-988X', ['1932-6204', '2749-988X']],
+  ])('reads %j', (text, issns) => {
+    expect(issnsIn(text)).toEqual(issns);
+  });
+
+  it.each([
+    'PLoS ONE',
+    'PLoS ONE / 1932-6203',
+    '1932-6203, PLoS ONE',
+    'Acta A/B',
+    '2001 / 2010',
+    ' , ',
+    '',
+  ])('turns down %j', (text) => {
+    expect(issnsIn(text)).toBeUndefined();
+  });
+
+  // As much text as the longest input takes. Work that grows with the square of the length runs into the timeout.
+  it.each([
+    ['spaces', `1932-6203${' '.repeat(25_000)}x`],
+    ['slashes', `1932-6203${' / '.repeat(8_000)}x`],
+    ['digits', '1'.repeat(25_000)],
+  ])('turns down a long run of %s in time', (_, text) => {
+    for (let count = 0; count < 50; count++) expect(issnsIn(text)).toBeUndefined();
   });
 });
 

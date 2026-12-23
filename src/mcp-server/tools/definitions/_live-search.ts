@@ -1,17 +1,16 @@
 /**
- * @fileoverview What the tools that search the live index share: the subject
- * list they wait for only when they need it, and, for the journal and article
+ * @fileoverview What the tools that search the live index share: the journal
+ * file they wait for only when they need it, and, for the journal and article
  * searches, the default sort, the wording of orders and limits, and the step
  * between a result page and its cursor.
  * @module mcp-server/tools/definitions/_live-search
  */
 
+import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
 import type { SubjectIndex } from '@/services/files/snapshot-types.js';
 import type { IndexCall, ResultPage } from '@/services/index-api/index-service.js';
 import {
-  longestUrlChars,
-  MAX_URL_CHARS,
-  planSearch,
+  planToFit,
   positionSchema,
   type SearchPlan,
   type SearchQuery,
@@ -44,37 +43,48 @@ export function chooseSort<Sort extends SortName>(
   };
 }
 
-/**
- * Plans the search. `best_match` states every term once more than the other
- * sorts, so a long query that only it can't send runs as `added_newest`, the
- * order it has within its two groups.
- */
+/** For names whose other spellings were given up so that the query fits. */
+export function asGivenNotice(input: string): string {
+  return `Each ${input} was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.`;
+}
+
+/** Plans the search, with a notice for each thing {@link planToFit} gave up. */
 export function planInSort<T extends SearchTarget, Sort extends SortName>(
   target: T,
   query: SearchQuery,
   sort: Sort,
-): { notice?: string; plan: SearchPlan<T>; sort: Sort | 'added_newest' } {
-  const plan = planSearch(target, query, sort);
-  if (sort !== 'best_match' || longestUrlChars(plan) <= MAX_URL_CHARS) return { plan, sort };
-  return {
-    notice: 'The query is too long for sort best_match, so added_newest was applied.',
-    plan: planSearch(target, query, 'added_newest'),
-    sort: 'added_newest',
-  };
+): { notices: string[]; plan: SearchPlan<T>; sort: Sort | 'added_newest' } {
+  const { asGivenInput, plan, sort: applied } = planToFit(target, query, sort);
+  const notices: string[] = [];
+  if (applied !== sort) {
+    notices.push('The query is too long for sort best_match, so added_newest was applied.');
+  }
+  if (asGivenInput !== undefined) notices.push(asGivenNotice(asGivenInput));
+  return { notices, plan, sort: applied };
 }
 
 /**
- * The list a subject filter is resolved against. It comes from a large file, so
- * nothing is loaded without a subject. `undefined` also when the file could not
- * be read in time; the filters then send subject codes unchecked.
+ * The journal file, or `undefined` when it could not be read in time. It is
+ * large, and nothing loads it before the first read, so read it only for an
+ * input that needs it. Rejects only when the caller leaves.
+ */
+export async function readJournalFile({
+  ctx,
+  deadline,
+}: IndexCall): Promise<JournalSnapshot | undefined> {
+  const file = await getFileStore().journals(ctx.signal, deadline.remainingMs());
+  return file.loaded ? file.data : undefined;
+}
+
+/**
+ * The list a subject filter is resolved against, from the journal file. Without
+ * it, the filters send subject codes unchecked.
  */
 export async function subjectsFor(
   subject: readonly string[] | undefined,
-  { ctx, deadline }: IndexCall,
+  call: IndexCall,
 ): Promise<SubjectIndex | undefined> {
-  if (!subject) return;
-  const file = await getFileStore().journals(ctx.signal, deadline.remainingMs());
-  return file.loaded ? file.data.subjects : undefined;
+  return subject && (await readJournalFile(call))?.subjects;
 }
 
 /** Where a search starts. Throws `invalid_cursor` for a cursor `plan` can't continue from. */

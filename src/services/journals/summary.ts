@@ -5,6 +5,7 @@
  */
 
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
+import { isWithin, LEVEL_SEPARATOR } from '@/services/files/subject-path.js';
 
 export const DIMENSIONS = [
   'country',
@@ -132,12 +133,11 @@ function rounded(value: number, digits: number): number {
  * itself is grouped under that parent.
  */
 function subjectValues(paths: readonly string[], parents: readonly string[] | undefined): string[] {
-  if (!parents) return paths.map((path) => path.split(': ', 1)[0] as string);
+  if (!parents) return paths.map((path) => path.split(LEVEL_SEPARATOR, 1)[0] as string);
   return parents.flatMap((parent) =>
     paths.flatMap((path) => {
-      if (path === parent) return parent;
-      if (!path.startsWith(`${parent}: `)) return [];
-      const end = path.indexOf(': ', parent.length + 2);
+      if (!isWithin(path, parent)) return [];
+      const end = path.indexOf(LEVEL_SEPARATOR, parent.length + LEVEL_SEPARATOR.length);
       return end < 0 ? path : path.slice(0, end);
     }),
   );

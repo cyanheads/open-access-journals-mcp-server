@@ -15,15 +15,19 @@ import {
   DEFER_REASONS,
   ENTRIES_PROCESSED,
 } from '@/services/journals/check.js';
-import { HISTORY_SOURCES, sourceNames } from '@/services/journals/check-decision.js';
-import { isIssnShaped } from '@/services/journals/identifiers.js';
-import { JOURNAL_STATUSES, type JournalStatus } from '@/services/reference/topics.js';
 import {
-  journalPolicyLines,
-  journalPolicySchema,
-  journalRowLines,
-  journalRowSchema,
+  HISTORY_SOURCES,
+  JOURNAL_STATUSES,
+  type JournalStatus,
+  sourceNames,
+} from '@/services/journals/check-decision.js';
+import { issnsIn } from '@/services/journals/identifiers.js';
+import {
+  describedJournalLines,
+  describedJournalSchema,
+  journalDetailInput,
 } from './_journal-row.js';
+import { writeNotice } from './_notices.js';
 import { blankAsUnset, listInput } from './_schemas.js';
 import { addressLink, labeled, link, recorded, recordedList } from './_text.js';
 
@@ -31,13 +35,6 @@ const NAME = 'oajournals_check_journals';
 
 const MAX_ENTRIES = 1_000;
 const MAX_ISSNS = 4;
-
-/** The ISSNs a string spells: itself, or each part of a comma-separated list of them. */
-function issnsIn(text: string): string[] | undefined {
-  if (isIssnShaped(text)) return [text.trim()];
-  const parts = text.split(',').map((part) => part.trim());
-  return parts.length > 1 && parts.every(isIssnShaped) ? parts : undefined;
-}
 
 /** Splits the strings that list several ISSNs. Any other stays whole, to be reported as it was sent. */
 function splitIssns(value: unknown): unknown {
@@ -110,14 +107,12 @@ const candidateSchema = z
       .describe('Second title. Absent when none is on record.'),
     issns: z
       .array(z.string())
-      .describe(
-        'ISSNs on record. For title_unmatched, those of every journal recorded under this title.',
-      ),
+      .describe('ISSNs on record. Empty when it is known only from a log entry without one.'),
     publisher: z
       .string()
       .optional()
       .describe(
-        "Publisher's name. Absent when only the logs hold the journal, because they don't name one, and for title_unmatched when journals of several publishers have this title.",
+        "Publisher's name. Absent when only the logs hold the journal, because they don't name one.",
       ),
     listed_now: z
       .boolean()
@@ -128,12 +123,14 @@ const candidateSchema = z
     added_on: z
       .string()
       .optional()
-      .describe('Date DOAJ last added it, YYYY-MM-DD. Absent when none is on record.'),
+      .describe(
+        'Date DOAJ last added it, YYYY-MM-DD. Absent when none is on record under this title.',
+      ),
     withdrawn_on: z
       .string()
       .optional()
       .describe(
-        'Date of its latest logged withdrawal, YYYY-MM-DD. Absent for a journal listed now, and when no dated one is logged.',
+        'Date of its latest withdrawal logged under this title, YYYY-MM-DD. Absent when listed_now is true, and when none with a date is logged. Where listed_now is absent, the journal can be listed again: check its ISSN.',
       ),
   })
   .describe('One journal.');
@@ -190,12 +187,7 @@ const resultSchema = z
       .describe(
         'What the status rests on. Present for listed, continued, withdrawn, and removed_no_reason.',
       ),
-    journal: journalRowSchema
-      .extend({
-        policy: journalPolicySchema
-          .optional()
-          .describe("The journal's further policies. Present only with detail full."),
-      })
+    journal: describedJournalSchema
       .optional()
       .describe(
         'The listed journal. For continued, the successor, or absent when candidates holds several. Absent for other statuses.',
@@ -220,13 +212,13 @@ const resultSchema = z
       .array(candidateSchema)
       .optional()
       .describe(
-        'Journals the entry might mean, all of them except for title_unmatched. Absent when there are none.',
+        'Journals the entry might mean. For title_unmatched, those recorded under the titles closest to the one given, five titles at most; otherwise all of them. Journals that share a title are separate candidates. Absent when there are none.',
       ),
     candidates_total: z
       .number()
       .optional()
       .describe(
-        'For title_unmatched: how many titles on record contain every word given. candidates holds the five closest.',
+        'For title_unmatched: how many titles on record contain every word given or, when none does, how many match in the looser way that guidance then describes. It counts titles, and one title can have several journals in candidates.',
       ),
     withdrawals: z
       .array(withdrawalSchema)
@@ -238,7 +230,7 @@ const resultSchema = z
       .string()
       .optional()
       .describe(
-        'Latest date DOAJ is known to have added the journal checked, YYYY-MM-DD. Absent when unknown, and when journal or candidates holds it.',
+        'Latest date DOAJ is known to have added the journal checked, YYYY-MM-DD. Absent when journal or candidates holds it, and when unknown, which for a withdrawn or removed journal usually means it was added before the logs began in March 2014.',
       ),
     false_claim: falseClaimSchema
       .optional()
@@ -270,7 +262,7 @@ const countsSchema = z.object(
 export const checkJournalsTool = tool(NAME, {
   title: 'Check journals against DOAJ',
   description:
-    "Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded, and flags journals on DOAJ's list of false claims. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its title too: DOAJ's records often hold only one of its ISSNs. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.",
+    "Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded. A match on DOAJ's list of false claims is flagged beside it. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its full title too: DOAJ's records often hold only one of its ISSNs, and abbreviated titles are not expanded. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -279,9 +271,7 @@ export const checkJournalsTool = tool(NAME, {
       .describe(
         `Journals to check, one entry for each, at most ${MAX_ENTRIES}. With detail full, one call processes ${ENTRIES_PROCESSED.full} and returns the rest in deferred.`,
       ),
-    detail: blankAsUnset(z.enum(['summary', 'full']).default('summary')).describe(
-      "summary: the journal's main facts, fees, and license. full: also its policies and their pages, keywords, archiving, and article counts.",
-    ),
+    detail: journalDetailInput,
   }),
 
   output: z.object({
@@ -385,14 +375,13 @@ export const checkJournalsTool = tool(NAME, {
     const claimsUnread = sources.some(
       ({ checked, name }) => name === 'false_claims_list' && !checked,
     );
-    const notices = [
+    writeNotice(ctx, [
       deferred.length > 0 &&
         `Entries not processed: ${deferred.length}. Pass the inputs in deferred to ${NAME} again.`,
       unread.length > 0 &&
         `${sourceNames(unread)} could not be read. ${counts.undetermined > 0 ? `Results left undetermined: ${counts.undetermined}. Repeat the call for those in a minute.` : 'No result is undetermined because of it, and unchecked marks those it could have added to.'}`,
       claimsUnread && 'The false-claims list could not be read, so false claims were not checked.',
-    ].filter((notice) => typeof notice === 'string');
-    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    ]);
 
     ctx.log.info('Checked journals', { ...counts, deferred: deferred.length });
     return { results, deferred, counts, sources };
@@ -450,14 +439,12 @@ function resultLines(result: CheckResultOutput): string[] {
     `### Input ${result.input_index}: ${result.status}${matched_by ? ` by ${matched_by}` : ''}`,
     '',
     ...items.flatMap(([label, text]) => (text ? `- ${labeled(label, text)}` : [])),
-    ...(journal
-      ? [...journalRowLines(journal), ...(journal.policy ? journalPolicyLines(journal.policy) : [])]
-      : []),
+    ...(journal ? describedJournalLines(journal) : []),
     ...nested('Withdrawals', result.withdrawals?.map(withdrawalText)),
     ...nested(
       result.candidates_total === undefined
         ? 'Candidates'
-        : `Similar titles, ${result.candidates_total} in all`,
+        : `Journals with a similar title (titles in all: ${result.candidates_total})`,
       result.candidates?.map(candidateText) ??
         (result.candidates_total === undefined ? undefined : []),
     ),

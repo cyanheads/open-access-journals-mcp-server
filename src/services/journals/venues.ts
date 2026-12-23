@@ -9,7 +9,7 @@
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import type { TtlCache } from '@/services/http/ttl-cache.js';
-import { packKeys } from '@/services/index-api/batches.js';
+import { ISSN_FIELD, packKeys } from '@/services/index-api/batches.js';
 import type { IndexCall, IndexService, KeyLookup } from '@/services/index-api/index-service.js';
 import {
   type ArticleRow,
@@ -17,13 +17,19 @@ import {
   toArticleRow,
   toJournalRow,
 } from '@/services/index-api/mappers.js';
-import { longestInput, planSearch, type SearchQuery } from '@/services/index-api/paging.js';
+import {
+  asGiven,
+  isSendable,
+  longestInput,
+  planSearch,
+  type SearchQuery,
+} from '@/services/index-api/paging.js';
 import type { QueryClause } from '@/services/index-api/query-text.js';
 import type { JournalRecord } from '@/services/index-api/records.js';
 import type { PolicyFilters } from './filters.js';
 import { normalizeIssn } from './identifiers.js';
+import { groupByIssn } from './issn-groups.js';
 import type { SampledJournal, VenueExample, VenueSample } from './venue-sample.js';
-import { countryName, languageName } from './vocabulary.js';
 
 /** Sampling ends this long into the call, so that the journal lookup keeps the rest. */
 const SAMPLING_BUDGET_MS = 30_000;
@@ -35,6 +41,9 @@ const SAMPLING_BUDGET_MS = 30_000;
  * of to shorten a filter.
  */
 const ISSNS_BESIDE_FILTERS = 20;
+
+/** The order `IndexService.sampleArticles` reads in. */
+const SAMPLE_SORT = 'newest';
 
 const EXAMPLES_KEPT = 2;
 
@@ -70,6 +79,8 @@ interface SampleRead extends VenueSample {
 }
 
 export interface VenueSearch extends Omit<SampleRead, 'journals'> {
+  /** Input whose names were searched only as given. Absent when every spelling was. */
+  asGivenInput?: string;
   /** Journals in the sample, before the filters. */
   journalsSeen: number;
   /** Every journal that fits, in order. */
@@ -87,9 +98,12 @@ export async function findVenues(
   services: VenueServices,
   call: IndexCall,
 ): Promise<VenueSearch> {
-  const clauses = [...filters.clauses, stillPublishing(services.now())];
+  const { articles, asGivenInput, clauses } = fitNames(topic, [
+    ...filters.clauses,
+    stillPublishing(services.now()),
+  ]);
   assertRoomForIssns(clauses);
-  const { journals, ...read } = await readSample(topic, sample, services, call);
+  const { journals, ...read } = await readSample(articles, sample, services, call);
   const { failure, found } = await services.index.findJournalsByIssn(
     journals.flatMap(({ issns }) => issns),
     call,
@@ -99,8 +113,25 @@ export async function findVenues(
   if (failure) throw failure;
   return {
     ...read,
+    ...(asGivenInput !== undefined && { asGivenInput }),
     journalsSeen: journals.length,
     venues: joinVenues(journals, found, filters.liveRowFits),
+  };
+}
+
+/**
+ * The article query and the journal conditions with every spelling of a name,
+ * or, when either has no room for them, both with the names as given. The two
+ * have to agree: a journal sampled for one spelling must not fail for another.
+ */
+function fitNames(topic: SearchQuery, clauses: readonly QueryClause[]) {
+  const given = asGiven({ clauses });
+  const fits = hasRoomForIssns(clauses) && isSendable(planSearch('articles', topic, SAMPLE_SORT));
+  if (fits || !given) return { articles: topic, clauses };
+  return {
+    articles: asGiven(topic)?.query ?? topic,
+    asGivenInput: given.input,
+    clauses: given.query.clauses,
   };
 }
 
@@ -110,7 +141,7 @@ async function readSample(
   { index, now, samples }: VenueServices,
   { ctx }: IndexCall,
 ): Promise<SampleRead> {
-  const key = `${sample} ${planSearch('articles', topic, 'newest').indexQuery}`;
+  const key = `${sample} ${planSearch('articles', topic, SAMPLE_SORT).indexQuery}`;
   const kept = samples.get(key);
   if (kept) return { ...kept, cached: true, cutShort: false };
   const deadline = callDeadline(ctx, now, SAMPLING_BUDGET_MS);
@@ -135,21 +166,25 @@ function stillPublishing(now: number): QueryClause {
 }
 
 function assertRoomForIssns(clauses: readonly QueryClause[]): void {
-  const batches = packKeys(
-    {
-      always: [],
-      clauses: clauses.map(({ clause }) => clause),
-      field: 'index.issn.exact',
-      target: 'journals',
-    },
-    Array.from({ length: ISSNS_BESIDE_FILTERS }, () => '0000-0000'),
-  );
-  if (batches?.length === 1) return;
+  if (hasRoomForIssns(clauses)) return;
   const input = longestInput({ clauses });
   throw validationError(
     `The filters are longer than DOAJ accepts. Their longest part comes from ${input}.`,
     { input, reason: 'query_too_long' },
   );
+}
+
+function hasRoomForIssns(clauses: readonly QueryClause[]): boolean {
+  const batches = packKeys(
+    {
+      always: [],
+      clauses: clauses.map(({ clause }) => clause),
+      field: ISSN_FIELD,
+      target: 'journals',
+    },
+    Array.from({ length: ISSNS_BESIDE_FILTERS }, () => '0000-0000'),
+  );
+  return batches?.length === 1;
 }
 
 /**
@@ -159,12 +194,14 @@ function assertRoomForIssns(clauses: readonly QueryClause[]): void {
  * @param articles newest first
  */
 export function groupByJournal(articles: readonly ArticleRow[]): SampledJournal[] {
-  const placed = articles.map((article, position) => ({
-    article,
-    issns: article.journal.issns.flatMap((issn) => normalizeIssn(issn) ?? []),
-    position,
-  }));
-  return linkedByIssn(placed).map((members) => ({
+  const placed = articles
+    .map((article, position) => ({
+      article,
+      issns: article.journal.issns.flatMap((issn) => normalizeIssn(issn) ?? []),
+      position,
+    }))
+    .filter(({ issns }) => issns.length > 0);
+  return groupByIssn(placed).map((members) => ({
     articles: members.length,
     examples: members.slice(0, EXAMPLES_KEPT).map(({ article, position }) => ({
       article: toExample(article),
@@ -200,13 +237,10 @@ export function joinVenues(
     }
   }
   const listed = [...records.values()]
-    .map(({ issns, record }) => ({
-      issns,
-      row: toJournalRow(record, { countryName, languageName }),
-    }))
+    .map(({ issns, record }) => ({ issns, row: toJournalRow(record) }))
     .filter(({ row }) => fits?.(row) ?? true);
 
-  return linkedByIssn<{ issns: readonly string[]; row?: JournalRow; share?: SampledJournal }>([
+  return groupByIssn<{ issns: readonly string[]; row?: JournalRow; share?: SampledJournal }>([
     ...journals.map((share) => ({ issns: share.issns, share })),
     ...listed,
   ])
@@ -245,35 +279,6 @@ function byStanding(a: Venue, b: Venue): number {
 
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/**
- * Splits items into those linked by shared ISSNs, directly or through other
- * items. Groups and their members keep the order of `items`. An item without an
- * ISSN is left out.
- */
-function linkedByIssn<T extends { issns: readonly string[] }>(items: readonly T[]): T[][] {
-  const parents = new Map<string, string>();
-  const rootOf = (issn: string) => {
-    let at = issn;
-    for (let up = parents.get(at); up !== undefined && up !== at; up = parents.get(at)) at = up;
-    return at;
-  };
-  for (const { issns } of items) {
-    const [first, ...others] = issns;
-    if (first === undefined) continue;
-    for (const issn of others) parents.set(rootOf(issn), rootOf(first));
-  }
-  const groups = new Map<string, T[]>();
-  for (const item of items) {
-    const [first] = item.issns;
-    if (first === undefined) continue;
-    const root = rootOf(first);
-    const group = groups.get(root);
-    if (group) group.push(item);
-    else groups.set(root, [item]);
-  }
-  return [...groups.values()];
 }
 
 function toExample({ doi, record_url, title, year }: ArticleRow): VenueExample {

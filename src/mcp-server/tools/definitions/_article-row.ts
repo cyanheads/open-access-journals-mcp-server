@@ -17,7 +17,10 @@ import {
 
 const authorDetailSchema = z
   .object({
-    name: z.string().optional().describe('Name as deposited. Absent when the record has none.'),
+    name: z
+      .string()
+      .optional()
+      .describe('Name in the form the publisher gave it. Absent when the record has none.'),
     orcid: z
       .string()
       .optional()
@@ -25,12 +28,19 @@ const authorDetailSchema = z
     affiliations: z
       .array(z.string())
       .optional()
-      .describe('Affiliations as deposited. Absent when the record has none.'),
+      .describe(
+        'Affiliations in the form the publisher gave them. Absent when the record has none.',
+      ),
   })
   .describe('One author.');
 
 export const articleRowSchema = z.object({
-  title: z.string().optional().describe('Article title. Absent on a few records.'),
+  title: z
+    .string()
+    .optional()
+    .describe(
+      'Article title as plain text. A power of a number reads 10^5, other superscripts stay in line, as in m2, and a MathML formula reads x^2 or 1/4. Absent on a few records.',
+    ),
   year: z.number().optional().describe('Publication year. Absent when none can be read.'),
   month: z
     .number()
@@ -40,7 +50,7 @@ export const articleRowSchema = z.object({
   authors: z
     .array(z.string())
     .describe(
-      `Names of the first ${LISTED_AUTHORS} authors, as deposited. include authors returns all of them.`,
+      `Names of the first ${LISTED_AUTHORS} authors, in the form the publisher gave them. include authors returns all of them.`,
     ),
   author_details: z
     .array(authorDetailSchema)
@@ -86,11 +96,18 @@ export const articleRowSchema = z.object({
         .describe('One link.'),
     )
     .describe('Links to the free full text. Empty when the record has none.'),
+  added_on: z
+    .string()
+    .describe(
+      'Date the article was first added to DOAJ, as YYYY-MM-DD in UTC. An article whose record was changed, or that came back with its journal after a withdrawal, keeps its first date.',
+    ),
   record_url: z.string().describe("The article's page on doaj.org, to cite as the source."),
   abstract: z
     .string()
     .optional()
-    .describe('Abstract. Absent unless include has abstract, or when the record has none.'),
+    .describe(
+      'Abstract as plain text, its paragraphs on lines of their own. A power of a number reads 10^5, other superscripts stay in line, as in m2, and a MathML formula reads x^2 or 1/4. Absent unless include has abstract, or when the record has none.',
+    ),
   keywords: z
     .array(z.string())
     .optional()
@@ -136,6 +153,7 @@ export function articleRowLines(row: ArticleRowOutput): string[] {
         )
         .join(', ') || NOT_RECORDED,
     ),
+    nestedField('Added on', recorded(row.added_on)),
     nestedField('DOAJ record', addressLink(row.record_url)),
     ...(row.keywords === undefined ? [] : [nestedField('Keywords', recordedList(row.keywords))]),
     ...(details === undefined ? [] : detailLines(details)),

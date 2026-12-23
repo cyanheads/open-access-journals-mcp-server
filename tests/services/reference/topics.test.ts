@@ -7,9 +7,9 @@
 import { Buffer } from 'node:buffer';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createFileStore, type FileStore } from '@/services/files/file-store.js';
+import { JOURNAL_STATUSES } from '@/services/journals/check-decision.js';
 import {
   entriesContaining,
-  JOURNAL_STATUSES,
   REFERENCE_TOPICS,
   type ReferenceEntry,
   type ReferenceList,

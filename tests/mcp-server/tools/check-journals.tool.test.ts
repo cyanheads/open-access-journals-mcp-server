@@ -192,6 +192,16 @@ describe('what an entry can look like', () => {
     ['issn for issns', [{ issn: FIRST, title: ANNALS }], [{ issns: [FIRST], title: ANNALS }]],
     ['issn with a list', [{ issn: [FIRST, SECOND] }], [{ issns: [FIRST, SECOND] }]],
     ['issns as one string', [{ issns: `${FIRST},${SECOND}` }], [{ issns: [FIRST, SECOND] }]],
+    [
+      "an ISSN's own address, slashes and all",
+      [`https://portal.issn.org/resource/ISSN/${FIRST}`],
+      [{ issns: [`https://portal.issn.org/resource/ISSN/${FIRST}`] }],
+    ],
+    [
+      'a bare title that holds a slash and an ISSN',
+      [`${ANNALS} / ${FIRST}`],
+      [{ title: `${ANNALS} / ${FIRST}` }],
+    ],
     ['a blank title', [{ issns: [FIRST], title: '  ' }], [{ issns: [FIRST] }]],
     ['blank ISSNs', [{ issns: ['', ' '], title: ANNALS }], [{ title: ANNALS }]],
     ['entries of every kind', [FIRST, { title: ANNALS }], [{ issns: [FIRST] }, { title: ANNALS }]],
@@ -200,6 +210,16 @@ describe('what an entry can look like', () => {
     const { results, submitted } = await check(journals);
     expect(results.map(({ input }) => input)).toEqual(inputs);
     expect(submitted).toBe(inputs.length);
+  });
+
+  it.each([' / ', '/', '; ', ' | ', ' '])('two ISSNs with %j between them', async (between) => {
+    serve();
+    const pair = `${FIRST}${between}${SECOND}`;
+    const { results } = await check([pair, { issns: [pair] }]);
+    expect(results.map(({ input }) => input)).toEqual([
+      { issns: [FIRST, SECOND] },
+      { issns: [FIRST, SECOND] },
+    ]);
   });
 
   it.each([
@@ -365,6 +385,44 @@ describe('what an entry is told', () => {
     expect(result).not.toHaveProperty('matched_by');
   });
 
+  it('unmatched, with every journal of the title that a longer one stands for', async () => {
+    serve({
+      journalFile: [
+        {
+          'Added on Date': '2021-08-16T00:00:00Z',
+          'Journal ISSN (print version)': FIRST,
+          'Journal title': ANNALS,
+          Publisher: 'Placeholder Press',
+        },
+      ],
+      withdrawn: [[ANNALS, SECOND, '1-February-2023', 'Ceased publishing']],
+    });
+    const { counts, results } = await check(['Placeholder Annals (Basel, Switzerland)', LETTERS]);
+    expect(results).toEqual([
+      {
+        candidates: [
+          { added_on: '2021-08-16', issns: [FIRST], publisher: 'Placeholder Press', title: ANNALS },
+          { issns: [SECOND], title: ANNALS, withdrawn_on: '2023-02-01' },
+        ],
+        candidates_total: 1,
+        guidance:
+          'No journal in DOAJ\'s records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title. No title on record holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher and ISSNs before taking one for the journal you mean: unrelated journals share short titles.',
+        input: { title: 'Placeholder Annals (Basel, Switzerland)' },
+        input_index: 0,
+        status: 'title_unmatched',
+      },
+      {
+        candidates_total: 0,
+        guidance:
+          "No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.",
+        input: { title: LETTERS },
+        input_index: 1,
+        status: 'title_unmatched',
+      },
+    ]);
+    expect(counts).toMatchObject({ title_unmatched: 2 });
+  });
+
   it('the same for each time it is given, from one lookup', async () => {
     const { asked } = serve({ listed: [listedJournal(ANNALS, { pissn: FIRST })] });
     const { counts, processed, results, submitted } = await check([
@@ -486,28 +544,42 @@ const COMPLETE: RawRecord = {
 const COMPLETE_IN_FILE = {
   'Journal ISSN (print version)': FIRST,
   'Journal title': 'Placeholder *Annals* [new series]',
+  'Last updated Date': '2025-09-08T07:06:05Z',
   'Most Recent Article Added': '2026-10-11T12:13:14Z',
   'Number of Article Records': '321',
   'URL in DOAJ': `https://doaj.org/toc/${COMPLETE.id}`,
 };
 
 describe('the full detail', () => {
-  it('adds the policies, with article counts from the journal file', async () => {
+  it('adds the policies, with article counts and the last edit from the journal file', async () => {
     serve({ journalFile: [COMPLETE_IN_FILE], listed: [COMPLETE] });
     const { journal } = await checkOne(FIRST, 'full');
     expect(journal?.policy).toMatchObject({
       article_records: { count: 321, latest_added: '2026-10-11', snapshot_date: '2026-11-21' },
       labels: ['s2o'],
       open_access_since: 2009,
+      record_updated: { date: '2025-09-08', snapshot_date: '2026-11-21' },
       urls: { author_instructions: 'https://example.org/authors' },
     });
   });
 
-  it('leaves the article counts out when the journal file does not hold the journal', async () => {
+  it('leaves out what the journal file would add when it does not hold the journal', async () => {
     serve({ listed: [COMPLETE] });
     const { journal } = await checkOne(FIRST, 'full');
     expect(journal?.policy?.open_access_since).toBe(2009);
     expect(journal?.policy).not.toHaveProperty('article_records');
+    expect(journal?.policy).not.toHaveProperty('record_updated');
+  });
+
+  it('dates the last edit of a record that has no review date', async () => {
+    serve();
+    const { journal } = await checkOne('1932-6203', 'full');
+    expect(journal).toMatchObject({
+      added_on: '2007-03-30',
+      policy: { record_updated: { date: '2026-02-24', snapshot_date: '2026-11-21' } },
+      title: 'PLoS ONE',
+    });
+    expect(journal).not.toHaveProperty('last_full_review');
   });
 
   it('is asked for, and a blank asks for the summary', async () => {
@@ -533,7 +605,13 @@ describe('a value the record lacks', () => {
     const absent = ['publisher', 'country', 'preserved', 'author_keeps_copyright', 'homepage'];
     for (const field of absent) expect(result?.journal).not.toHaveProperty(field);
     expect(result?.journal?.fees).toEqual({ apc_prices: [] });
-    for (const label of ['Publisher', 'Preserved', 'Plagiarism screening', 'Article records']) {
+    for (const label of [
+      'Publisher',
+      'Preserved',
+      'Plagiarism screening',
+      'Article records',
+      'Record last edited',
+    ]) {
       expect(text).toContain(`${label}:** not recorded`);
     }
     expect(text).toContain(

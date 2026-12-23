@@ -248,17 +248,37 @@ describe('each policy filter, live and over the CSV', () => {
       'publisher',
       {
         input: { publisher: ['University Press', 'Taylor & Francis'] },
-        clause: 'bibjson.publisher.name:("University Press" OR "Taylor & Francis")',
+        clause:
+          'bibjson.publisher.name:("University Press" OR "Taylor & Francis" OR "Taylor and Francis" OR "Taylor &amp; Francis")',
         passes: [
           { publisher: 'Oxford University Press' },
           { publisher: 'UNIVERSITY PRESS OF LIÈGE' },
           { publisher: 'Taylor & Francis Group' },
+          { publisher: 'Taylor and Francis' },
+          { publisher: 'Taylor &amp; Francis' },
         ],
         fails: [
           { publisher: 'Press University' },
           { publisher: 'University of Liège Press' },
           { publisher: 'University Pressing' },
           {},
+        ],
+      },
+    ],
+    [
+      'publisher with "and" and an apostrophe',
+      {
+        input: { publisher: ["Women and Children's Press"] },
+        clause:
+          'bibjson.publisher.name:("Women and Children\'s Press" OR "Women & Children\'s Press" OR "Women &amp; Children\'s Press" OR "Women and Children’s Press" OR "Women & Children’s Press" OR "Women &amp; Children’s Press" OR "Women and Children s Press" OR "Women & Children s Press" OR "Women &amp; Children s Press")',
+        passes: [
+          { publisher: 'Women & Children’s Press' },
+          { publisher: 'Women and Children´s Press' },
+          { publisher: 'Women &amp; Children‘s Press' },
+        ],
+        fails: [
+          { publisher: 'Women and Childrens Press' },
+          { publisher: 'Women et Children’s Press' },
         ],
       },
     ],
@@ -510,7 +530,7 @@ describe('text sent to the index', () => {
       'x\\") OR created_date\\:[1990-01-01 TO 2100-01-01]',
     ],
     ['a trailing backslash', 'x\\', 'x\\\\'],
-    ['wildcards', 'a*b?c~2', 'a\\*b\\?c\\~2'],
+    ['marks that are no wildcards', 'a*b? c~2', 'a\\*b\\? c\\~2'],
     ['a slash and parentheses', 'a/b (c)', 'a/b (c)'],
   ])('stays inside its quotes with %s', (_, text, sent) => {
     expect(policy({ publisher: [text] }).clauses[0]?.clause).toBe(
@@ -531,6 +551,144 @@ describe('text sent to the index', () => {
       data: { reason: 'invalid_query' },
       message: expect.stringContaining(input),
     });
+  });
+});
+
+describe('names written another way than the index holds them', () => {
+  it.each<[what: string, given: string, sent: string]>([
+    ['decomposed accents', 'Sa\u0303o Paulo', 'S\u00e3o Paulo'],
+    ['a soft hyphen', 'Insti\u00adtuto', 'Instituto'],
+    ['a ligature', 'Scienti\ufb01c Press', 'Scientific Press'],
+  ])('are repaired, and shown as they are sent: %s', (_, given, sent) => {
+    const journals = policy({ publisher: [given] });
+    expect(journals.clauses[0]?.clause).toBe(`bibjson.publisher.name:("${sent}")`);
+    expect(journals.articleClauses[0]?.clause).toBe(`bibjson.journal.publisher:("${sent}")`);
+    expect(journals.applied).toEqual({ publisher: [sent] });
+    expect(journals.matches(row({ publisher: sent }))).toBe(true);
+
+    const articles = article({ affiliation: [given] });
+    expect(articles.clauses[0]?.clause).toBe(`bibjson.author.affiliations:("${sent}")`);
+    expect(articles.applied).toEqual({ affiliation: [sent] });
+  });
+
+  it.each<[given: string, clause: string, applied: string]>([
+    ['Mu\u0308ller', '"M\u00fcller"', 'M\u00fcller'],
+    ['O\u00b4Brien, J\u00adane', '"O\'Brien" AND "Jane"', "O'Brien, Jane"],
+    ['O’Brien', '"O’Brien"', 'O’Brien'],
+  ])('are repaired in author too: %s', (given, clause, applied) => {
+    const filters = article({ author: given });
+    expect(filters.clauses[0]?.clause).toBe(`bibjson.author.name:(${clause})`);
+    expect(filters.applied).toEqual({ author: applied });
+    expect(filters.matching?.name).toBe(applied);
+  });
+});
+
+describe('the spellings of a name', () => {
+  const ALL =
+    '("Xi\'an Medical University" OR "Xi’an Medical University" OR "Xi an Medical University")';
+  const ALONE = '("Xi\'an Medical University")';
+  const NAMES = ["Xi'an Medical University"];
+
+  it('are all sent, with the names as given kept for when they do not fit', () => {
+    expect(article({ affiliation: NAMES })).toEqual({
+      applied: { affiliation: NAMES },
+      clauses: [
+        {
+          asGiven: `bibjson.author.affiliations:${ALONE}`,
+          clause: `bibjson.author.affiliations:${ALL}`,
+          input: 'affiliation',
+        },
+      ],
+      matching: {
+        affiliations: [
+          "Xi'an Medical University",
+          'Xi’an Medical University',
+          'Xi an Medical University',
+        ],
+      },
+      notices: [],
+    });
+    expect(policy({ publisher: NAMES })).toMatchObject({
+      applied: { publisher: NAMES },
+      articleClauses: [
+        {
+          asGiven: `bibjson.journal.publisher:${ALONE}`,
+          clause: `bibjson.journal.publisher:${ALL}`,
+        },
+      ],
+      clauses: [
+        { asGiven: `bibjson.publisher.name:${ALONE}`, clause: `bibjson.publisher.name:${ALL}` },
+      ],
+      notices: [],
+    });
+  });
+
+  it('are not kept apart for names that have no other', () => {
+    const plain = ['University of Washington', 'Paris'];
+    for (const { articleClauses = [], clauses } of [
+      article({ affiliation: plain }) as Partial<ReturnType<typeof policy>>,
+      policy({ publisher: plain }),
+    ]) {
+      expect([...(clauses ?? []), ...articleClauses].flatMap(Object.keys)).not.toContain('asGiven');
+    }
+  });
+
+  it('are looked for in one author, beside the name and the iD', () => {
+    const { matching } = article({
+      affiliation: ['A&M'],
+      author: 'Smith',
+      orcid: 'https://orcid.org/0000-0002-1825-0097',
+    });
+    expect(matching).toEqual({
+      affiliations: ['A&M', 'A and M', 'A &amp; M'],
+      name: 'Smith',
+      orcid: '0000-0002-1825-0097',
+    });
+    expect(article({ issns: ['1932-6203'], year_to: 2020 })).not.toHaveProperty('matching');
+  });
+});
+
+describe('wildcards in a name', () => {
+  const ignored = (inputs: string) =>
+    `Wildcards (* and ?) in ${inputs} were ignored. Only whole words match there.`;
+
+  it('are dropped from publisher, with a notice', () => {
+    const filters = policy({ publisher: ['Univ* Press', 'Elsevier'] });
+    expect(filters.clauses[0]?.clause).toBe('bibjson.publisher.name:("Univ Press" OR "Elsevier")');
+    expect(filters.applied).toEqual({ publisher: ['Univ Press', 'Elsevier'] });
+    expect(filters.notices).toEqual([ignored('publisher')]);
+  });
+
+  it('are dropped from author and affiliation, with one notice', () => {
+    const filters = article({ affiliation: ['Hospital*'], author: 'garc?a, J.' });
+    expect(filters.clauses.map(({ clause }) => clause)).toEqual([
+      // The index splits a word at the mark, so its parts stay in order.
+      'bibjson.author.name:("garc a" AND "J.")',
+      'bibjson.author.affiliations:("Hospital")',
+    ]);
+    expect(filters.applied).toEqual({ affiliation: ['Hospital'], author: 'garc a, J.' });
+    expect(filters.notices).toEqual([ignored('author and affiliation')]);
+    expect(article({ author: 'garc*' }).notices).toEqual([ignored('author')]);
+    expect(article({ affiliation: ['garc*'] }).notices).toEqual([ignored('affiliation')]);
+  });
+
+  it('come after the notice of max_apc and before that of a subject', () => {
+    const { notices } = resolvePolicyFilters(
+      { apc_currency: 'USD', max_apc: 5, publisher: ['Univ*'], subject: ['R'] },
+      undefined,
+    );
+    expect(notices.map((notice) => notice.split(' ')[0])).toEqual([
+      'Journals',
+      'Wildcards',
+      'Subject',
+    ]);
+  });
+
+  it('are not seen in marks that belong to the name', () => {
+    const names = ['Where to?', 'Lehrer*innen', 'A* Press'];
+    const filters = policy({ publisher: names });
+    expect(filters).toMatchObject({ applied: { publisher: names }, notices: [] });
+    expect(article({ affiliation: names, author: 'Li*' }).notices).toEqual([]);
   });
 });
 
@@ -567,6 +725,12 @@ describe('each article filter', () => {
       { issns: ['1932-6203', '2749-988X'] },
     ],
     [
+      'issns, print and electronic in one text',
+      { issns: ['1932-6203 (print) / 2749-988X (online)'] },
+      'index.issn.exact:("1932-6203" OR "2749-988X")',
+      { issns: ['1932-6203', '2749-988X'] },
+    ],
+    [
       'subject, by code',
       { subject: ['Nursing'] },
       'index.schema_codes_tree.exact:("LCC\\:RT1-120")',
@@ -592,6 +756,12 @@ describe('each article filter', () => {
     ],
     ['a first year alone', { year_from: 2020 }, 'bibjson.year:[2020 TO 2100]', { year_from: 2020 }],
     ['a last year alone', { year_to: 2020 }, 'bibjson.year:[1000 TO 2020]', { year_to: 2020 }],
+    [
+      'added_since, in the clause journals have',
+      { added_since: '2026-06-01' },
+      'created_date:[2026-06-01 TO 2100-01-01]',
+      { added_since: '2026-06-01' },
+    ],
   ])('%s', (_, input, clause, applied) => {
     const filters = article(input);
     expect(filters.clauses.map((part) => part.clause)).toEqual([clause]);

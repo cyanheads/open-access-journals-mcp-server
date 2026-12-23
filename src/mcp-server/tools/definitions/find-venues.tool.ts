@@ -8,6 +8,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
+import { WINDOW_ROWS } from '@/services/index-api/paging.js';
 import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
 import { getClock, getIndexService, getVenueSamples } from '@/services/init-services.js';
 import { resolvePolicyFilters } from '@/services/journals/filters.js';
@@ -16,7 +17,8 @@ import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js'
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
 import { journalRowLines, journalRowSchema } from './_journal-row.js';
-import { subjectsFor } from './_live-search.js';
+import { asGivenNotice, subjectsFor } from './_live-search.js';
+import { writeNotice } from './_notices.js';
 import { blankAsUnset, policyFilterShape } from './_schemas.js';
 import { addressLink, labeled, nextPage, recorded } from './_text.js';
 
@@ -26,15 +28,17 @@ const limit = countLimit({ cap: 650, default: 10 });
 const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
 
 /** The upstream shows no more than the newest 1,000 matches. */
-const SAMPLE_CAP = 1_000;
-const sample = countLimit({ cap: SAMPLE_CAP, default: 200 });
+const sample = countLimit({ cap: WINDOW_ROWS, default: 200 });
 
 /** `k` venues are behind this page. */
 const positionSchema = z.strictObject({ k: z.int().min(1) });
 
 const exampleSchema = z
   .object({
-    title: z.string().optional().describe('Article title. Absent when DOAJ has none.'),
+    title: z
+      .string()
+      .optional()
+      .describe('Article title as plain text. Absent when DOAJ has none.'),
     year: z.number().optional().describe('Year of publication. Absent when DOAJ has none.'),
     doi: z.string().optional().describe('DOI, without a resolver. Absent when DOAJ has none.'),
     record_url: z.string().describe("The article's page on doaj.org."),
@@ -66,14 +70,14 @@ export const findVenuesTool = tool(NAME, {
       .string()
       .max(500)
       .describe(
-        'Words the articles must hold in their title, abstract, or keywords, all of them, such as coral reef restoration. Put a phrase in quotes, join alternatives with OR, and exclude a word with NOT. There is no stemming, so join a plural with OR too. About 30 words fit, fewer beside long filters or in a non-Latin script.',
+        'Words the articles must hold in their title, abstract, or keywords, all of them, such as coral reef restoration. Put a phrase in quotes, join alternatives with OR, and exclude a word with NOT. There is no stemming, so join a plural with OR too. Tags that publishers left in the text are indexed as words: write CO2 OR "CO sub 2" to find both spellings. About 30 words fit, fewer beside long filters or in a non-Latin script.',
       ),
     ...policyFilterShape,
     published_since: blankAsUnset(z.iso.date().optional()).describe(
       'Earliest publication date of the articles to read, as YYYY-MM-DD. Articles are dated by month, so that whole month counts, and one with only a year counts as January.',
     ),
     sample: sample.schema.describe(
-      'Most articles to read, newest first. Only articles whose journal meets country, language, publisher, and subject are read. The other filters drop journals afterward, so with those a larger sample finds more. It takes longer.',
+      'Most articles to read, newest first. Only articles whose journal meets country, language, publisher, and subject are read. The other filters drop journals afterward, so with those a larger sample finds more. A larger sample takes longer.',
     ),
     limit: limit.schema.describe('Most journals to return.'),
     cursor: blankAsUnset(z.string().optional()).describe(
@@ -218,7 +222,7 @@ export const findVenuesTool = tool(NAME, {
     );
     const since = input.published_since && `${input.published_since.slice(0, 7)}-01`;
 
-    const { cached, cutShort, journalsSeen, matchingTotal, sampled, venues } = await findVenues(
+    const search = await findVenues(
       {
         filters,
         sample: reading.count,
@@ -235,6 +239,7 @@ export const findVenuesTool = tool(NAME, {
       { index: getIndexService(), now: getClock(), samples: getVenueSamples() },
       { ctx, deadline },
     );
+    const { asGivenInput, cached, cutShort, journalsSeen, matchingTotal, sampled, venues } = search;
     const end = start + page.count;
 
     ctx.enrich({
@@ -250,14 +255,19 @@ export const findVenuesTool = tool(NAME, {
     const filterNames = filters.clauses.map((clause) => clause.input).join(', ');
     const narrowing = filters.articleClauses.map((clause) => clause.input);
     const hasUnread = sampled < matchingTotal;
-    const canReadMore = reading.count < SAMPLE_CAP;
-    const notices = [
+    const canReadMore = reading.count < WINDOW_ROWS;
+    const wider = hasUnread ? `, or ${canReadMore ? 'raise sample' : 'narrow the topic'}` : '';
+    const nothingFits = journalsSeen > 0 && venues.length === 0;
+    const nothingPublishing = nothingFits && !filterNames;
+    writeNotice(ctx, [
       page.notice,
       reading.notice,
       ...topic.notices,
       ...filters.notices,
-      matchingTotal === 0 &&
-        'No article matches every word. Drop a word, or join alternatives and plurals with OR.',
+      asGivenInput !== undefined && asGivenNotice(asGivenInput),
+      // With another condition the words may well match, and that one be in the way.
+      matchingTotal === 0 && !since && narrowing.length === 0 && 'No article matches every word.',
+      matchingTotal === 0 && 'Drop a word, or join alternatives and plurals with OR.',
       matchingTotal === 0 && since && 'An earlier published_since can help too.',
       matchingTotal === 0 &&
         narrowing.length > 0 &&
@@ -265,17 +275,20 @@ export const findVenuesTool = tool(NAME, {
       sampled > 0 &&
         journalsSeen === 0 &&
         'None of the articles sampled records a journal ISSN, so no venue can be named.',
-      journalsSeen > 0 &&
-        venues.length === 0 &&
-        (filterNames
-          ? `No journal of the ${journalsSeen} found on this topic passes the filters. Relax one of: ${filterNames}${hasUnread ? `, or ${canReadMore ? 'raise sample' : 'narrow the topic'}` : ''}.`
-          : `DOAJ lists none of the journals in the sample as still publishing.${hasUnread ? ` ${canReadMore ? 'Raise sample to read older articles too.' : 'Narrow the topic: only its newest 1,000 articles can be read.'}` : ''}`),
+      nothingFits &&
+        filterNames &&
+        `No journal of the ${journalsSeen} found on this topic passes the filters. Relax one of: ${filterNames}${wider}.`,
+      nothingPublishing && 'DOAJ lists none of the journals in the sample as still publishing.',
+      nothingPublishing &&
+        hasUnread &&
+        (canReadMore
+          ? 'Raise sample to read older articles too.'
+          : 'Narrow the topic: only its newest 1,000 articles can be read.'),
       cutShort && `Read ${sampled} of the ${reading.count} articles requested before time ran out.`,
       input.cursor &&
         !cached &&
         'The sample was read again, so counts can differ from the earlier page.',
-    ].filter((notice) => typeof notice === 'string');
-    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    ]);
 
     ctx.log.info('Found venues', { cached, cutShort, journalsSeen, sampled, total: venues.length });
     return {
@@ -303,7 +316,7 @@ export const findVenuesTool = tool(NAME, {
             ),
           ])
         : ['No journals.']),
-      ...nextPage(next_cursor).flatMap((line) => ['', line]),
+      ...nextPage(next_cursor),
     ];
     return [{ type: 'text', text: text.join('\n') }];
   },

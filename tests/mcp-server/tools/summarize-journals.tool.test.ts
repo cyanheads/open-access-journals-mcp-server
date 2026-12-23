@@ -702,16 +702,34 @@ describe('both surfaces', () => {
   it('keep Markdown in a name as text', async () => {
     const name = '*Star* | [Press](https://example.org) <i>Ltd</i>';
     serve([{ Publisher: name }]);
-    const result = await call({ group_by: ['publisher'], publisher: ['*star* | [press]'] });
+    const result = await call({ group_by: ['publisher'], publisher: ['star | [press]'] });
     expect(result.structuredContent).toMatchObject({
-      filters_applied: { publisher: ['*star* | [press]'] },
+      filters_applied: { publisher: ['star | [press]'] },
       groups: [{ values: { publisher: name } }],
     });
     const text = textOf(result);
     expect(text).toContain(
       String.raw`- **publisher \*Star\* \| \[Press\](https://example.org) \<i>Ltd\</i>:** journals 1`,
     );
-    expect(text).toContain(String.raw`publisher = \*star\* \| \[press\]`);
+    expect(text).toContain(String.raw`publisher = star \| \[press\]`);
+  });
+
+  it('count a publisher under each spelling, and say that a wildcard was ignored', async () => {
+    serve(
+      ['Taylor & Francis', 'Taylor &amp; Francis Group', 'Taylor and Francis', 'Taylor'].map(
+        (Publisher) => ({ Publisher }),
+      ),
+    );
+    for (const publisher of ['taylor and francis', 'Taylor & Francis']) {
+      const { filters_applied, overall } = await summarize({ group_by: ['fees'], publisher });
+      expect(overall.journals).toBe(3);
+      expect(filters_applied).toEqual({ publisher: [publisher] });
+    }
+    const { notice, overall } = await summarize({ group_by: ['fees'], publisher: 'Tayl* ' });
+    expect(overall.journals).toBe(0);
+    expect(notice).toContain(
+      'Wildcards (* and ?) in publisher were ignored. Only whole words match there.',
+    );
   });
 });
 

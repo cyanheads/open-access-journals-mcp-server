@@ -5,20 +5,18 @@
  */
 
 import { canonicalIssns, normalizeDoi, normalizeOrcid } from '@/services/journals/identifiers.js';
+import { monthNumber } from '@/services/journals/month-name.js';
 import { highestPrices } from '@/services/journals/prices.js';
-import { foldPhrase } from '@/services/journals/title-key.js';
+import { containsPhrases, foldPhrase } from '@/services/journals/title-key.js';
+import { countryName, languageName } from '@/services/journals/vocabulary.js';
+import { plainText } from './markup.js';
 import type { ArticleAuthor, ArticleRecord, JournalRecord } from './records.js';
-
-/** Names for the codes in journal records, spelled as the tools' filters accept them. */
-export interface CodeNames {
-  countryName(code: string): string;
-  languageName(code: string): string;
-}
 
 export interface JournalRow {
   added_on: string;
   alternative_title?: string;
   author_keeps_copyright?: boolean;
+  /** Named as the country filter accepts it, as `languages` are for theirs. */
   country?: string;
   discontinued_on?: string;
   fees: {
@@ -73,6 +71,8 @@ export interface JournalPolicy {
 
 export interface ArticleRow {
   abstract?: string;
+  /** The day of the first deposit. A changed or a returned record keeps it. */
+  added_on: string;
   author_count: number;
   author_details?: { affiliations?: string[]; name?: string; orcid?: string }[];
   /** The first {@link LISTED_AUTHORS} names. */
@@ -97,9 +97,9 @@ export interface ArticleRow {
 
 export type ArticleInclude = 'abstract' | 'authors' | 'keywords';
 
-/** What a search asked of an author, in the words the caller gave. */
+/** What a search asks of one author. */
 export interface AuthorCriteria {
-  /** Any one of these phrases in one affiliation. */
+  /** Any one of these phrases in one affiliation. Holds every spelling of a name. */
   affiliations?: readonly string[] | undefined;
   /** Every word in the name, in any order. */
   name?: string | undefined;
@@ -118,7 +118,7 @@ function compact<T extends object>(fields: T): Partial<Compact<T>> {
   ) as Partial<Compact<T>>;
 }
 
-export function toJournalRow(record: JournalRecord, names: CodeNames): JournalRow {
+export function toJournalRow(record: JournalRecord): JournalRow {
   const { bibjson } = record;
   const { apc, publisher } = bibjson;
   return {
@@ -127,9 +127,9 @@ export function toJournalRow(record: JournalRecord, names: CodeNames): JournalRo
     issns: compact({ print: bibjson.pissn, electronic: bibjson.eissn }),
     ...compact({
       publisher: publisher?.name,
-      country: publisher?.country && names.countryName(publisher.country),
+      country: publisher?.country && countryName(publisher.country),
     }),
-    languages: bibjson.language.map((code) => names.languageName(code)),
+    languages: bibjson.language.map(languageName),
     subjects: bibjson.subject.flatMap(({ term }) => term ?? []),
     licenses: bibjson.license.flatMap(({ type }) => type ?? []),
     fees: {
@@ -168,14 +168,14 @@ function dateOf(instant: string): string {
 }
 
 /** The policy block of a full journal record, without the article counts, which come from the CSV. */
-export function toJournalPolicy({ bibjson }: JournalRecord, names: CodeNames): JournalPolicy {
+export function toJournalPolicy({ bibjson }: JournalRecord): JournalPolicy {
   const { institution, preservation, ref } = bibjson;
   return {
     keywords: bibjson.keywords,
     ...(institution?.name && {
       institution: {
         name: institution.name,
-        ...(institution.country && { country: names.countryName(institution.country) }),
+        ...(institution.country && { country: countryName(institution.country) }),
       },
     }),
     ...compact({
@@ -220,12 +220,12 @@ export function toArticleRow(
   const { author: authors, journal } = bibjson;
   return {
     ...compact({
-      title: bibjson.title,
+      title: textOf(bibjson.title),
       year: yearOf(bibjson.year),
       month: monthOf(bibjson.month),
     }),
     author_count: authors.length,
-    authors: authors.flatMap(({ name }) => name ?? []).slice(0, LISTED_AUTHORS),
+    authors: firstNames(authors),
     ...(include.includes('authors') && { author_details: authors.map(toAuthorDetail) }),
     ...(matching && { matched_authors: matchedAuthors(authors, matching) }),
     journal: {
@@ -242,12 +242,34 @@ export function toArticleRow(
     full_text: bibjson.link.flatMap(({ type, url, content_type }) =>
       type === 'fulltext' && url ? { url, ...compact({ content_type }) } : [],
     ),
+    added_on: dateOf(record.created_date),
     record_url: `https://doaj.org/article/${record.id}`,
     ...compact({
-      abstract: include.includes('abstract') ? bibjson.abstract : undefined,
-      keywords: include.includes('keywords') ? bibjson.keywords : undefined,
+      abstract: include.includes('abstract') ? textOf(bibjson.abstract, '\n') : undefined,
+      keywords: include.includes('keywords') ? linesOf(bibjson.keywords) : undefined,
     }),
   };
+}
+
+/** Deposited text as plain text. Markup can be all it holds, and it is then absent. */
+function textOf(deposited: string | undefined, lineBreak: '\n' | ' ' = ' '): string | undefined {
+  return (deposited && plainText(deposited, lineBreak)) || undefined;
+}
+
+function linesOf(deposited: readonly string[] | undefined): string[] | undefined {
+  const lines = deposited?.flatMap((text) => textOf(text) ?? []);
+  return lines?.length ? lines : undefined;
+}
+
+/** The first {@link LISTED_AUTHORS} names. Some papers list thousands, so the rest aren't read. */
+function firstNames(authors: readonly ArticleAuthor[]): string[] {
+  const names: string[] = [];
+  for (const author of authors) {
+    if (names.length === LISTED_AUTHORS) break;
+    const name = textOf(author.name);
+    if (name !== undefined) names.push(name);
+  }
+  return names;
 }
 
 /** Both ISSNs of a journal record, print first, in the form {@link canonicalIssns} gives. */
@@ -264,7 +286,11 @@ export function recordDois({ bibjson }: ArticleRecord): string[] {
 
 function toAuthorDetail(author: ArticleAuthor) {
   const { affiliations, name } = author;
-  return compact({ name, orcid: bareOrcid(author), affiliations });
+  return compact({
+    name: textOf(name),
+    orcid: bareOrcid(author),
+    affiliations: linesOf(affiliations),
+  });
 }
 
 /** The iD without the resolver address records put before it, or the text as it stands. */
@@ -277,25 +303,23 @@ const NAMELESS = '(no name recorded)';
 
 /**
  * Authors who satisfy every criterion given, by name, or by ORCID iD where the
- * record has no name. Compared as the index does: whole words, any case, no
- * accents. Empty when the matches are spread over several people.
+ * record has no name. The text is compared as deposited, as the index does:
+ * whole words, any case, no accents. Empty when the matches are spread over
+ * several people.
  */
 function matchedAuthors(
   authors: readonly ArticleAuthor[],
   { affiliations, name, orcid }: AuthorCriteria,
 ): string[] {
   const nameWords = name ? foldPhrase(name).split(' ') : [];
-  const phrases = affiliations?.map((text) => ` ${foldPhrase(text)} `);
+  const holdsAffiliation = affiliations && containsPhrases(affiliations);
   return authors.flatMap((author) => {
     const words = new Set(foldPhrase(author.name ?? '').split(' '));
     const fits =
       nameWords.every((word) => words.has(word)) &&
       (!orcid || normalizeOrcid(author.orcid_id ?? '') === orcid) &&
-      (!phrases ||
-        author.affiliations?.some((affiliation) =>
-          phrases.some((text) => ` ${foldPhrase(affiliation)} `.includes(text)),
-        ));
-    return fits ? (author.name ?? bareOrcid(author) ?? NAMELESS) : [];
+      (!holdsAffiliation || author.affiliations?.some(holdsAffiliation));
+    return fits ? (textOf(author.name) ?? bareOrcid(author) ?? NAMELESS) : [];
   });
 }
 
@@ -304,30 +328,11 @@ function yearOf(text: string | undefined): number | undefined {
   return year && /^\d{4}$/.test(year) ? Number(year) : undefined;
 }
 
-const MONTHS = [
-  'january',
-  'february',
-  'march',
-  'april',
-  'may',
-  'june',
-  'july',
-  'august',
-  'september',
-  'october',
-  'november',
-  'december',
-];
-
 /** 1–12 from a number or an English name, whole or cut short: `06`, `6`, `June`, `Sept.` */
-function monthOf(text: string | undefined): number | undefined {
-  const month = text?.trim().toLowerCase().replace(/\.$/, '');
-  if (!month) return;
-  const number = /^\d{1,2}$/.test(month)
-    ? Number(month)
-    : month.length >= 3
-      ? MONTHS.findIndex((name) => name.startsWith(month)) + 1
-      : 0;
+function monthOf(text = ''): number | undefined {
+  const month = text.trim().replace(/\.$/, '');
+  if (!/^\d{1,2}$/.test(month)) return monthNumber(month);
+  const number = Number(month);
   return number >= 1 && number <= 12 ? number : undefined;
 }
 

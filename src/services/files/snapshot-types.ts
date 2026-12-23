@@ -32,6 +32,8 @@ export interface SnapshotRow {
   /** Full subject paths, such as `Social Sciences: Commerce: Business`. */
   subjectPaths: readonly string[];
   title: string;
+  /** Day of the last manual edit, `YYYY-MM-DD`. The live index's `last_updated` also moves in jobs that rewrite every record. */
+  updatedOn?: string;
   weeksToPublication?: number;
 }
 

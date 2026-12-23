@@ -8,23 +8,29 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import { toJournalRow } from '@/services/index-api/mappers.js';
+import { PAGE_SIZE } from '@/services/index-api/paging.js';
 import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
 import { getClock, getIndexService } from '@/services/init-services.js';
+import { describeJournal } from '@/services/journals/describe-journal.js';
 import { resolvePolicyFilters } from '@/services/journals/filters.js';
-import { countryName, languageName } from '@/services/journals/vocabulary.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { countLimit } from './_counts.js';
 import { inputHash } from './_cursor.js';
-import { journalRowLines, journalRowSchema } from './_journal-row.js';
+import {
+  describedJournalLines,
+  describedJournalSchema,
+  journalDetailInput,
+} from './_journal-row.js';
 import {
   chooseSort,
   nextCursor,
   planInSort,
+  readJournalFile,
   SHARED_ORDERS,
   startFrom,
-  subjectsFor,
   WINDOW_NOTICE,
 } from './_live-search.js';
+import { writeNotice } from './_notices.js';
 import { blankAsUnset, policyFilterShape } from './_schemas.js';
 import { labeled, nextPage, recorded } from './_text.js';
 
@@ -32,7 +38,7 @@ const NAME = 'oajournals_search_journals';
 
 const SORTS = ['best_match', 'added_newest', 'fastest', 'id'] as const;
 
-const limit = countLimit({ cap: 50, default: 25 });
+const limit = countLimit({ cap: PAGE_SIZE, default: 25 });
 
 const ORDER_TEXT: Record<(typeof SORTS)[number], string> = {
   ...SHARED_ORDERS,
@@ -42,12 +48,10 @@ const ORDER_TEXT: Record<(typeof SORTS)[number], string> = {
     'Fewest weeks to publication first. Journals with equal weeks come in no fixed order, so pages can overlap or miss a few, and only the first 1,000 are reachable. Use sort id for a complete list.',
 };
 
-const CODE_NAMES = { countryName, languageName };
-
 export const searchJournalsTool = tool(NAME, {
   title: 'Search listed journals',
   description:
-    'Search journals listed in the Directory of Open Access Journals (DOAJ) by topic words, author fees, subject, country, language, license, peer-review type, publication speed, date added, and other policies. fees none finds journals that charge authors nothing at all; no_apc allows other charges; max_apc keeps journals with no APC as well as those at or under the price. Topic words match titles, keywords, and broad subjects only, so for a specific research topic use oajournals_find_venues, which looks at what journals publish.',
+    "Search journals listed in the Directory of Open Access Journals (DOAJ) by topic words, author fees, subject, country, language, license, peer-review type, publication speed, date added, and other policies. fees none finds journals that charge authors nothing at all; no_apc allows other charges; max_apc keeps journals with no APC as well as those at or under the price. Topic words match titles, keywords, and broad subjects only, so for a specific research topic use oajournals_find_venues, which looks at what journals publish. Set detail to full for each journal's author instructions, fee pages, self-archiving, preservation, and other policies.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -58,15 +62,16 @@ export const searchJournalsTool = tool(NAME, {
     sort: blankAsUnset(z.enum(SORTS).optional()).describe(
       'best_match: journals with every term in the title first; the default with query. added_newest: newest in DOAJ first; the default without. fastest: fewest weeks to publication first, up to 1,000 journals. id: a fixed order that reaches every match, for complete lists.',
     ),
+    detail: journalDetailInput,
     limit: limit.schema.describe('Most journals to return.'),
     cursor: blankAsUnset(z.string().optional()).describe(
-      'next_cursor of the previous page, sent with the same inputs. limit may change.',
+      'next_cursor of the previous page, sent with the same inputs. limit and detail may change.',
     ),
   }),
 
   output: z.object({
     journals: z
-      .array(journalRowSchema.describe('One journal.'))
+      .array(describedJournalSchema.describe('One journal.'))
       .describe(
         'Journals in the order order_applied states. Discontinued ones are included, with discontinued_on set.',
       ),
@@ -190,7 +195,7 @@ export const searchJournalsTool = tool(NAME, {
   ],
 
   async handler(input, ctx) {
-    const { apc_currency: currency, cursor, fees, max_apc: maxApc, query } = input;
+    const { apc_currency: currency, cursor, detail, fees, max_apc: maxApc, query, subject } = input;
     const page = limit.apply(input.limit, { input: 'limit', tool: NAME }, ctx);
     const parsed = query === undefined ? undefined : parseQueryText(query);
     if (query !== undefined && !parsed) {
@@ -202,9 +207,10 @@ export const searchJournalsTool = tool(NAME, {
     });
 
     const call = { ctx, deadline: callDeadline(ctx, getClock()) };
-    const filters = resolvePolicyFilters(input, await subjectsFor(input.subject, call));
+    const fileForSubject = subject && (await readJournalFile(call));
+    const filters = resolvePolicyFilters(input, fileForSubject?.subjects);
     const {
-      notice: lengthNotice,
+      notices: lengthNotices,
       plan,
       sort,
     } = planInSort(
@@ -217,16 +223,21 @@ export const searchJournalsTool = tool(NAME, {
     );
     const hash = inputHash(NAME, input);
     const { liveRowFits } = filters;
-    const found = await getIndexService().search(
-      plan,
-      {
-        check: liveRowFits && ((record) => liveRowFits(toJournalRow(record, CODE_NAMES))),
-        from: startFrom(cursor, hash, plan),
-        limit: page.count,
-      },
-      call,
-    );
-    const journals = found.records.map((record) => toJournalRow(record, CODE_NAMES));
+    const isFull = detail === 'full';
+    const [found, journalFile] = await Promise.all([
+      getIndexService().search(
+        plan,
+        {
+          check: liveRowFits && ((record) => liveRowFits(toJournalRow(record))),
+          from: startFrom(cursor, hash, plan),
+          limit: page.count,
+        },
+        call,
+      ),
+      // A subject has waited for the file already, and waiting again could take as long.
+      isFull && !subject ? readJournalFile(call) : fileForSubject,
+    ]);
+    const journals = found.records.map((record) => describeJournal(record, journalFile, detail));
 
     ctx.enrich({
       total: found.total,
@@ -242,11 +253,12 @@ export const searchJournalsTool = tool(NAME, {
     const isEmpty = found.total === 0;
     const filterNames = filters.clauses.map((clause) => clause.input);
     const words = parsed?.required.flat().flatMap(({ text }) => text.split(' ')).length ?? 0;
-    const notices = [
+    writeNotice(ctx, [
       page.notice,
       ...(parsed?.notices ?? []),
       ...filters.notices,
-      chosen.notice ?? lengthNotice,
+      chosen.notice,
+      ...lengthNotices,
       // One word alone gets it too, because no filter is left to blame.
       isEmpty &&
         (words > 1 || (words === 1 && filterNames.length === 0)) &&
@@ -263,17 +275,25 @@ export const searchJournalsTool = tool(NAME, {
       found.stopped === 'window' && WINDOW_NOTICE,
       // Only max_apc can leave a last page empty: what was left to read fits none of it.
       found.stopped === 'end' && !isEmpty && journals.length === 0 && 'No further journal matches.',
-    ].filter((notice) => typeof notice === 'string');
-    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+      isFull &&
+        !journalFile &&
+        journals.length > 0 &&
+        'The journal file could not be read, so policy lacks article_records and record_updated. Repeat the call in a minute to get them.',
+    ]);
 
-    ctx.log.info('Searched journals', { returned: journals.length, sort, total: found.total });
+    ctx.log.info('Searched journals', {
+      detail,
+      returned: journals.length,
+      sort,
+      total: found.total,
+    });
     return { journals, ...nextCursor(hash, found) };
   },
 
   format: ({ journals, next_cursor }) => {
     const text = [
-      ...(journals.length > 0 ? journals.flatMap(journalRowLines) : ['No journals.']),
-      ...nextPage(next_cursor).flatMap((line) => ['', line]),
+      ...(journals.length > 0 ? journals.flatMap(describedJournalLines) : ['No journals.']),
+      ...nextPage(next_cursor),
     ];
     return [{ type: 'text', text: text.join('\n') }];
   },

@@ -5,12 +5,27 @@
  * @module services/journals/check-decision
  */
 
-import type { ChangeEntry } from '@/services/files/change-log.js';
+import { type ChangeEntry, newestFirst } from '@/services/files/change-log.js';
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
 import { recordIssns } from '@/services/index-api/mappers.js';
 import type { JournalRecord } from '@/services/index-api/records.js';
+import { groupByIssn } from '@/services/journals/issn-groups.js';
 import { titleKey } from '@/services/journals/title-key.js';
-import type { JournalStatus } from '@/services/reference/topics.js';
+
+/** Every status an entry can get, in the order they are counted and listed. */
+export const JOURNAL_STATUSES = [
+  'listed',
+  'continued',
+  'withdrawn',
+  'removed_no_reason',
+  'not_listed',
+  'title_unmatched',
+  'ambiguous',
+  'undetermined',
+  'invalid_input',
+] as const;
+
+export type JournalStatus = (typeof JOURNAL_STATUSES)[number];
 
 /** The sources that must all be read before a journal can be called absent. */
 export const HISTORY_SOURCES = [
@@ -206,7 +221,7 @@ function decideByIssn(evidence: Evidence): Decision {
   }
   if (unread.length > 0) return { finding: 'source_unread', ...known };
   if (wasListed) return { finding: 'issn_removed', ...known };
-  const elsewhere = groupByJournal(titledRows(forTitle));
+  const elsewhere = groupByIssn(titledRows(forTitle));
   if (elsewhere.length > 0) {
     return {
       finding: 'title_recorded_elsewhere',
@@ -218,7 +233,7 @@ function decideByIssn(evidence: Evidence): Decision {
 
 function decideByTitle(evidence: Evidence, givenTitle: string): Decision {
   const { forTitle, sameTitle, successors, titleWithdrawals, unread } = evidence;
-  const withdrawn = groupByJournal(logRows(titleWithdrawals));
+  const withdrawn = groupByIssn(logRows(titleWithdrawals));
   if (sameTitle.length + withdrawn.length > 1) {
     const additions = titledRows({ ...forTitle, withdrawn: [] });
     return {
@@ -265,7 +280,7 @@ export function needsPredecessors(evidence: Omit<Evidence, 'successors'>): boole
   return (
     evidence.givenTitle !== undefined &&
     evidence.sameTitle.length === 0 &&
-    groupByJournal(evidence.titleWithdrawals).length < 2
+    groupByIssn(evidence.titleWithdrawals).length < 2
   );
 }
 
@@ -319,7 +334,7 @@ function addedUnderTitle(
       date <= withdrawal.orderDate &&
       recordedTitles.has(titleKey(title ?? '')),
   );
-  return groupByJournal(earlier).length === 1
+  return groupByIssn(earlier).length === 1
     ? { addedBy: 'title', ...addedOn({ added: earlier, snapshot: [], withdrawn: [] }) }
     : {};
 }
@@ -328,13 +343,6 @@ function newestDay(days: readonly string[]): string | undefined {
   return days.reduce<string | undefined>(
     (newest, day) => (newest === undefined || day > newest ? day : newest),
     undefined,
-  );
-}
-
-/** Each entry once, the newest first. */
-export function newestFirst(entries: Iterable<ChangeEntry>): ChangeEntry[] {
-  return [...new Set(entries)].sort((a, b) =>
-    a.orderDate === b.orderDate ? 0 : a.orderDate < b.orderDate ? 1 : -1,
   );
 }
 
@@ -391,10 +399,9 @@ function titledRows({ added, snapshot, withdrawn }: RecordedRows): HistoryRow[] 
   return [...snapshot.map(snapshotRow), ...logRows(withdrawn), ...logRows(added)];
 }
 
-/** One candidate for a title, from every row recorded under it. None when there is no row. */
-export function titleCandidate(rows: RecordedRows): Candidate[] {
-  const [first, ...rest] = titledRows(rows);
-  return first ? [mergedCandidate([first, ...rest])] : [];
+/** The journals recorded under a title, one candidate for each. */
+export function titleCandidates(rows: RecordedRows): Candidate[] {
+  return groupByIssn(titledRows(rows)).map(mergedCandidate);
 }
 
 /** A journal the live index was asked about and doesn't hold. Without an ISSN there was nothing to ask. */
@@ -407,7 +414,7 @@ function mergedCandidate(rows: readonly [HistoryRow, ...HistoryRow[]]): Candidat
   const alternative = rows.find((row) => row.alternative_title)?.alternative_title;
   const added = newestDay(rows.flatMap((row) => row.added_on ?? []));
   const withdrawn = newestDay(rows.flatMap((row) => row.withdrawn_on ?? []));
-  // Journals of different publishers can share a title, and then no one publisher is right.
+  // Rows that name different publishers leave open which of them is right.
   const [publisher, ...others] = new Set(rows.flatMap((row) => row.publisher ?? []));
   return {
     title: rows[0].title,
@@ -419,29 +426,8 @@ function mergedCandidate(rows: readonly [HistoryRow, ...HistoryRow[]]): Candidat
   };
 }
 
-interface HoldsIssns {
-  issns: readonly string[];
-}
-
-function sharesIssn(a: HoldsIssns, b: HoldsIssns): boolean {
+function sharesIssn(a: HistoryRow, b: HistoryRow): boolean {
   return a.issns.some((issn) => b.issns.includes(issn));
-}
-
-/** Rows that share an ISSN, directly or through another row, are about one journal. */
-function groupByJournal<T extends HoldsIssns>(rows: readonly T[]): [T, ...T[]][] {
-  let groups: [T, ...T[]][] = [];
-  for (const row of rows) {
-    const [home, ...joined] = groups.filter((group) =>
-      group.some((other) => sharesIssn(row, other)),
-    );
-    if (home) {
-      home.push(...joined.flat(), row);
-      groups = groups.filter((group) => !joined.includes(group));
-    } else {
-      groups.push([row]);
-    }
-  }
-  return groups;
 }
 
 const conjunction = new Intl.ListFormat('en', { type: 'conjunction' });
@@ -455,16 +441,21 @@ export function sourceNames(sources: readonly HistorySource[]): string {
 export function guidanceFor(
   verdict: Verdict,
   {
+    byShorterTitle = false,
     falseClaimBy,
     otherClaimIssns = [],
     titleGiven,
   }: {
+    /** Whether the candidates shown were found by less than the words of the title given. */
+    byShorterTitle?: boolean | undefined;
     falseClaimBy?: MatchedBy | undefined;
     /** ISSNs of a false claim under the same title that is not this journal's. */
     otherClaimIssns?: readonly string[] | undefined;
     titleGiven: boolean;
   },
 ): string {
+  // A false claim found by the title given is itself on record, under every word of that title.
+  const titlesRead = falseClaimBy === 'title' ? "in DOAJ's journal file or logs" : 'on record';
   const { addedBy, candidates, finding, journal, status, titleMatches, unchecked, withdrawals } =
     verdict;
   const isListed = status === 'listed';
@@ -525,6 +516,10 @@ export function guidanceFor(
     [
       status === 'title_unmatched',
       "No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.",
+    ],
+    [
+      byShorterTitle,
+      `No title ${titlesRead} holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher and ISSNs before taking one for the journal you mean: unrelated journals share short titles.`,
     ],
     [
       finding === 'issns_of_several',

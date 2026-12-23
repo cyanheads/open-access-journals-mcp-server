@@ -208,6 +208,62 @@ export function longestUrlChars(plan: SearchPlan): number {
   );
 }
 
+/** Whether the upstream accepts every URL the plan can need. */
+export function isSendable(plan: SearchPlan): boolean {
+  return longestUrlChars(plan) <= MAX_URL_CHARS;
+}
+
+/**
+ * The query with each name only as given, and the input that holds the names.
+ * `undefined` when no clause holds another spelling.
+ */
+export function asGiven(query: SearchQuery): { input: string; query: SearchQuery } | undefined {
+  const spelled = query.clauses.find((part) => part.asGiven !== undefined);
+  if (!spelled) return;
+  const clauses = query.clauses.map((part) => ({
+    clause: part.asGiven ?? part.clause,
+    input: part.input,
+  }));
+  return { input: spelled.input, query: { ...query, clauses } };
+}
+
+export interface FittedPlan<T extends SearchTarget, Sort extends SortName> {
+  /** Input whose names are searched only as given. Absent when no spelling was given up. */
+  asGivenInput?: string;
+  plan: SearchPlan<T>;
+  sort: Sort | 'added_newest';
+}
+
+/**
+ * Plans a search that its URL can hold. `best_match` states every term once more
+ * than the other sorts, so it gives way first, to `added_newest`, the order it
+ * has within its two groups. The other spellings of a name go next, because
+ * without them the search finds less. When nothing fits, the plan is the
+ * shortest one, for the service to turn down.
+ */
+export function planToFit<T extends SearchTarget, Sort extends SortName>(
+  target: T,
+  query: SearchQuery,
+  sort: Sort,
+): FittedPlan<T, Sort> {
+  const sorts: (Sort | 'added_newest')[] = sort === 'best_match' ? [sort, 'added_newest'] : [sort];
+  const given = asGiven(query);
+  const wordings = [
+    { query },
+    ...(given ? [{ asGivenInput: given.input, query: given.query }] : []),
+  ];
+  const plans = wordings.flatMap(({ query: wording, ...gaveUp }) =>
+    sorts.map(
+      (order): FittedPlan<T, Sort> => ({
+        ...gaveUp,
+        plan: planSearch(target, wording, order),
+        sort: order,
+      }),
+    ),
+  );
+  return plans.find(({ plan }) => isSendable(plan)) ?? (plans.at(-1) as FittedPlan<T, Sort>);
+}
+
 /** The tool input that adds the most characters to the query. */
 export function longestInput({ clauses, text }: SearchQuery): string | undefined {
   const parts = clauses.map(({ clause, input }) => ({

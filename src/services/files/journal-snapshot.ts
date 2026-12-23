@@ -12,6 +12,7 @@ import {
   TextPool,
 } from '@/services/files/csv-bytes.js';
 import type { SnapshotRow, SubjectEntry, SubjectIndex } from '@/services/files/snapshot-types.js';
+import { isWithin, LEVEL_SEPARATOR, parentOf } from '@/services/files/subject-path.js';
 import { RowIndex, TitleIndex } from '@/services/files/title-index.js';
 import { normalizeIssn } from '@/services/journals/identifiers.js';
 import { highestPrices, type Price } from '@/services/journals/prices.js';
@@ -53,6 +54,7 @@ const COLUMNS = {
   subjectCodes: 'LCC Codes',
   subjects: 'Subjects',
   addedAt: 'Added on Date',
+  updatedAt: 'Last updated Date',
   articleRecords: 'Number of Article Records',
   latestArticleAdded: 'Most Recent Article Added',
 } as const;
@@ -62,7 +64,6 @@ type Column = keyof typeof COLUMNS;
 const FILE_DATE = /_(\d{4})(\d{2})(\d{2})_/;
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 const PRICE = /^(\d+(?:\.\d+)?) ([A-Z]{3})$/;
-const LEVEL_SEPARATOR = ': ';
 
 /** Above this share of rows, values a column can't hold mean its format changed. */
 const UNREADABLE_SHARE = 0.01;
@@ -220,11 +221,6 @@ interface Filing {
   paths: string[];
 }
 
-/** Whether `path` is `ancestor` or a subject below it. */
-function isWithin(path: string, ancestor: string): boolean {
-  return path === ancestor || path.startsWith(ancestor + LEVEL_SEPARATOR);
-}
-
 /**
  * Codes are learned from the filings whose two columns have equal length, where
  * they line up one to one. The path column omits a subject whose name is part of
@@ -265,13 +261,14 @@ function buildSubjects(filings: Iterable<Filing>, pool: TextPool): SubjectIndex 
 
   const entries = [...journalsByPath.keys()].sort().map((path): SubjectEntry => {
     const code = codeByPath.get(path);
-    const lastLevel = path.lastIndexOf(LEVEL_SEPARATOR);
+    const parent = parentOf(path);
     return {
       journals: journalsByPath.get(path) as number,
       path,
-      term: lastLevel < 0 ? path : detach(path.slice(lastLevel + LEVEL_SEPARATOR.length)),
+      term:
+        parent === undefined ? path : detach(path.slice(parent.length + LEVEL_SEPARATOR.length)),
       ...(code !== undefined && { code }),
-      ...(lastLevel >= 0 && { parentPath: pool.keep(path.slice(0, lastLevel)) }),
+      ...(parent !== undefined && { parentPath: pool.keep(parent) }),
     };
   });
 
@@ -348,6 +345,7 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
     const hasWaiver = fields.flag('hasWaiver');
     const latestAdded = fields.instant('latestArticleAdded');
     const publisher = fields.text('publisher');
+    const updatedAt = fields.instant('updatedAt');
     const weeksToPublication = fields.count('weeksToPublication');
     const recordUrl = fields.matching('recordUrl', /\/[^/]+$/);
     return {
@@ -375,6 +373,7 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
       ...(hasOtherCharges !== undefined && { hasOtherCharges }),
       ...(hasWaiver !== undefined && { hasWaiver }),
       ...(publisher && { publisher: pool.keep(publisher) }),
+      ...(updatedAt && { updatedOn: pool.keep(updatedAt.slice(0, 10)) }),
       ...(weeksToPublication !== undefined && { weeksToPublication }),
     };
   };

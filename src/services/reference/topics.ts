@@ -15,6 +15,7 @@ import type {
 } from '@/services/files/file-store.js';
 import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
+import { JOURNAL_STATUSES, type JournalStatus } from '@/services/journals/check-decision.js';
 import { containsWords } from '@/services/journals/title-key.js';
 import {
   countryCode,
@@ -38,21 +39,6 @@ export const REFERENCE_TOPICS = [
 ] as const;
 
 export type ReferenceTopic = (typeof REFERENCE_TOPICS)[number];
-
-/** Every status `oajournals_check_journals` gives an entry. */
-export const JOURNAL_STATUSES = [
-  'listed',
-  'continued',
-  'withdrawn',
-  'removed_no_reason',
-  'not_listed',
-  'title_unmatched',
-  'ambiguous',
-  'undetermined',
-  'invalid_input',
-] as const;
-
-export type JournalStatus = (typeof JOURNAL_STATUSES)[number];
 
 export interface ReferenceEntry {
   code?: string;
