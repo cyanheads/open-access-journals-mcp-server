@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 18:07:15
+Generated on: 2026-12-22 23:43:07
 
 ```text
 open-access-journals-mcp-server/
@@ -150,6 +150,7 @@ open-access-journals-mcp-server/
 │   │           ├── _cursor.ts
 │   │           ├── _journal-row.ts
 │   │           ├── _live-search.ts
+│   │           ├── _notices.ts
 │   │           ├── _schemas.ts
 │   │           ├── _text.ts
 │   │           ├── check-journals.tool.ts
@@ -167,6 +168,7 @@ open-access-journals-mcp-server/
 │   │   │   ├── file-store.ts
 │   │   │   ├── journal-snapshot.ts
 │   │   │   ├── snapshot-types.ts
+│   │   │   ├── subject-path.ts
 │   │   │   └── title-index.ts
 │   │   ├── http/
 │   │   │   ├── body.ts
@@ -176,16 +178,24 @@ open-access-journals-mcp-server/
 │   │   │   └── user-agent.ts
 │   │   ├── index-api/
 │   │   │   ├── batches.ts
+│   │   │   ├── caller-text.ts
 │   │   │   ├── index-service.ts
 │   │   │   ├── mappers.ts
+│   │   │   ├── markup-tokens.ts
+│   │   │   ├── markup.ts
+│   │   │   ├── mathml.ts
+│   │   │   ├── name-spellings.ts
 │   │   │   ├── paging.ts
 │   │   │   ├── query-text.ts
 │   │   │   └── records.ts
 │   │   ├── journals/
 │   │   │   ├── check-decision.ts
 │   │   │   ├── check.ts
+│   │   │   ├── describe-journal.ts
 │   │   │   ├── filters.ts
 │   │   │   ├── identifiers.ts
+│   │   │   ├── issn-groups.ts
+│   │   │   ├── month-name.ts
 │   │   │   ├── prices.ts
 │   │   │   ├── summary.ts
 │   │   │   ├── title-key.ts
@@ -219,6 +229,7 @@ open-access-journals-mcp-server/
 │   │   │   ├── journal-search-one-issn.json
 │   │   │   └── journal-search-replaces.json
 │   │   ├── search/
+│   │   │   ├── institution-names.ts
 │   │   │   ├── live-tool-suite.ts
 │   │   │   ├── records.ts
 │   │   │   └── tool-calls.ts
@@ -228,6 +239,7 @@ open-access-journals-mcp-server/
 │   │   └── query-text.fuzz.test.ts
 │   ├── helpers/
 │   │   ├── call-context.ts
+│   │   ├── cpu-time.ts
 │   │   ├── fake-clock.ts
 │   │   ├── fixtures.ts
 │   │   ├── lucene.ts
@@ -268,19 +280,25 @@ open-access-journals-mcp-server/
 │   │   │   └── user-agent.test.ts
 │   │   ├── index-api/
 │   │   │   ├── batches.test.ts
+│   │   │   ├── caller-text.test.ts
 │   │   │   ├── index-service.lookups.test.ts
 │   │   │   ├── index-service.requests.test.ts
 │   │   │   ├── index-service.samples.test.ts
 │   │   │   ├── index-service.search.test.ts
 │   │   │   ├── mappers.test.ts
+│   │   │   ├── markup.test.ts
+│   │   │   ├── mathml.test.ts
+│   │   │   ├── name-spellings.test.ts
 │   │   │   ├── paging.test.ts
 │   │   │   ├── query-text.test.ts
 │   │   │   └── records.test.ts
 │   │   ├── journals/
 │   │   │   ├── check-decision.test.ts
 │   │   │   ├── check.test.ts
+│   │   │   ├── describe-journal.test.ts
 │   │   │   ├── filters.test.ts
 │   │   │   ├── identifiers.test.ts
+│   │   │   ├── issn-groups.test.ts
 │   │   │   ├── summary.test.ts
 │   │   │   ├── title-key.test.ts
 │   │   │   ├── venues.test.ts

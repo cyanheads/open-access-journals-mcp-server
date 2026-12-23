@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/open-access-journals-mcp-server",
     "source": "github"
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/open-access-journals-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "environmentVariables": [
         {
           "name": "OAJOURNALS_CLAMP_LIMITS",
@@ -45,7 +45,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/open-access-journals-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "environmentVariables": [
         {
           "name": "OAJOURNALS_CLAMP_LIMITS",

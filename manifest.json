@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "open-access-journals-mcp-server",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Check journals against the Directory of Open Access Journals (DOAJ), find where to publish by topic and fees, see which journals were withdrawn and why, search open-access articles via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads"
