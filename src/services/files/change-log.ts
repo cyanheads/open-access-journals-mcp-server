@@ -12,6 +12,7 @@ import {
   TextPool,
 } from '@/services/files/csv-bytes.js';
 import { RowIndex, TitleIndex } from '@/services/files/title-index.js';
+import { monthNumber } from '@/services/journals/month-name.js';
 
 /** One tab of a public Google Sheet. */
 export interface Sheet {
@@ -77,6 +78,17 @@ export const LOG_SHEETS: Readonly<Record<ChangeKind, readonly LogSheet[]>> = {
   ],
 };
 
+/** Days as `YYYY-MM-DD`, the first and the last included. A side left out has no limit. */
+export interface DaySpan {
+  from?: string | undefined;
+  to?: string | undefined;
+}
+
+/** Whether every day of `one` comes before every day of `other`. */
+export function endsBefore({ to }: DaySpan, { from }: DaySpan): boolean {
+  return to !== undefined && from !== undefined && to < from;
+}
+
 export interface ChangeEntry {
   change: ChangeKind;
   /** The added log's own column of that name. */
@@ -92,6 +104,8 @@ export interface ChangeEntry {
   issns: readonly string[];
   /** `date`, or for a row without one the date of the nearest dated row above it. */
   orderDate: string;
+  /** The days the change could be from. Set exactly when `date` is absent. */
+  possibleDates?: DaySpan;
   /** Verbatim, surrounding space included. */
   reason?: string;
   sheet: Sheet;
@@ -105,22 +119,16 @@ const BULK_REMOVAL_DATE = '2016-05-09';
 const BULK_REMOVAL_REASON =
   'the publisher failed to submit a valid reapplication within the given time frame';
 
-const MONTHS = [
-  'january',
-  'february',
-  'march',
-  'april',
-  'may',
-  'june',
-  'july',
-  'august',
-  'september',
-  'october',
-  'november',
-  'december',
-];
 const NAMED_MONTH = /^(\d{1,2})[-\s]+([a-z]{3,})[-\s]+(\d{4})$/i;
 const NUMERIC = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+const QUARTER = /^q([1-4]),?\s*(\d{4})$/i;
+/** First and last day of each quarter. */
+const QUARTER_DAYS = [
+  ['01-01', '03-31'],
+  ['04-01', '06-30'],
+  ['07-01', '09-30'],
+  ['10-01', '12-31'],
+] as const;
 const ISSN_IN_TEXT =
   /(?<!\d)(\d{4})\s*[-\u00ad\u2010-\u2015\u2212\ufe58\ufe63\uff0d]?\s*(\d{3}[\dXx])(?!\d)/g;
 
@@ -130,8 +138,8 @@ export function parseSheetDate(text: string): string | undefined {
   const named = trimmed.match(NAMED_MONTH);
   if (named) {
     const [, day, name, year] = named as unknown as [string, string, string, string];
-    const month = MONTHS.findIndex((full) => full.startsWith(name.toLowerCase())) + 1;
-    return calendarDate(Number(year), month, Number(day));
+    const month = monthNumber(name);
+    return month === undefined ? undefined : calendarDate(Number(year), month, Number(day));
   }
   const numeric = trimmed.match(NUMERIC);
   if (!numeric) return;
@@ -156,6 +164,19 @@ function calendarDate(year: number, month: number, day: number): string | undefi
 export function parseLogDate(text: string, today: string): string | undefined {
   const date = parseSheetDate(text);
   return date !== undefined && date >= LOG_START && date <= today ? date : undefined;
+}
+
+/**
+ * The days of the quarter that text such as `Q1, 2014` names, or `undefined`
+ * when all of them fall before the logs began or after `today`.
+ */
+function parseLogQuarter(text: string, today: string): DaySpan | undefined {
+  const [, quarter, year] = QUARTER.exec(text) ?? [];
+  const days = QUARTER_DAYS[Number(quarter) - 1];
+  if (!days) return;
+  const span = { from: `${year}-${days[0]}`, to: `${year}-${days[1]}` };
+  const logged = { from: LOG_START, to: today };
+  return endsBefore(span, logged) || endsBefore(logged, span) ? undefined : span;
 }
 
 /** Every distinct ISSN in a cell as `NNNN-NNNC`, whatever surrounds them. Check digits are not verified. */
@@ -252,9 +273,6 @@ function parseBulkRemoval(bytes: Uint8Array, source: LogSheet): ChangeEntry[] {
 function parseDatedSheet(bytes: Uint8Array, source: LogSheet, today: string): ChangeEntry[] {
   const pool = new TextPool();
   const entries: ChangeEntry[] = [];
-  /** Entries above the first dated row, which have no dated row above them. */
-  let undated: ChangeEntry[] = [];
-  let latest: string | undefined;
 
   readSheet(bytes, 'Journal Title', {
     header: (columnOf) => {
@@ -273,31 +291,65 @@ function parseDatedSheet(bytes: Uint8Array, source: LogSheet, today: string): Ch
         const title = cellText(row, 0);
         const reason = reasons < 0 ? '' : row.text(reasons);
         const continuation = continuations < 0 ? '' : row.text(continuations).trim();
-        if (date) latest = pool.keep(date);
-        const entry: ChangeEntry = {
+        const kept = date && pool.keep(date);
+        entries.push({
           change: source.change,
           issns: issnsInText(row.text(issn)),
-          orderDate: latest ?? '',
+          orderDate: kept ?? '',
           sheet: source,
-          ...(date && latest && { date: latest }),
+          ...(kept && { date: kept }),
           ...(!date && written && { dateText: pool.keep(written) }),
           ...(title && { title }),
           ...(reason.trim() && { reason: pool.keep(reason) }),
           ...(continuation && { continuation: pool.keep(continuation) }),
-        };
-        entries.push(entry);
-        if (!latest) undated.push(entry);
-        else if (undated.length > 0) {
-          for (const above of undated) above.orderDate = latest;
-          undated = [];
-        }
+        });
       };
     },
   });
-  if (!latest) {
-    throw new SourceFileError('malformed', 'No row of the sheet has a date that can be read.');
-  }
+  placeUndated(entries, today);
   return entries;
+}
+
+/**
+ * Gives each entry of a dated sheet that lacks a `date` its `orderDate` and its
+ * `possibleDates`, from its own text and the dated rows around it.
+ */
+function placeUndated(entries: readonly ChangeEntry[], today: string): void {
+  /** Entries since the last dated one. */
+  let run: ChangeEntry[] = [];
+  let above: string | undefined;
+  const placeRun = (below: string | undefined) => {
+    const orderDate = above ?? below;
+    if (orderDate === undefined) {
+      throw new SourceFileError('malformed', 'No row of the sheet has a date that can be read.');
+    }
+    // The sheets run newest first. Rows that don't say nothing of what stands between them.
+    const inOrder = above === undefined || below === undefined || below <= above;
+    const between: DaySpan = inOrder
+      ? { ...(below && { from: below }), ...(above && { to: above }) }
+      : {};
+    for (const entry of run) {
+      entry.orderDate = orderDate;
+      entry.possibleDates = parseLogQuarter(entry.dateText ?? '', today) ?? between;
+    }
+    run = [];
+  };
+  for (const entry of entries) {
+    if (entry.date === undefined) {
+      run.push(entry);
+      continue;
+    }
+    placeRun(entry.date);
+    above = entry.date;
+  }
+  placeRun(undefined);
+}
+
+/** Each entry once, the newest first by `orderDate`. Entries of one day keep the order given. */
+export function newestFirst(entries: Iterable<ChangeEntry>): ChangeEntry[] {
+  return [...new Set(entries)].sort((a, b) =>
+    a.orderDate === b.orderDate ? 0 : a.orderDate < b.orderDate ? 1 : -1,
+  );
 }
 
 /** One log across its sheets. */
@@ -310,7 +362,9 @@ export class ChangeLog {
   /** Entries by ISSN, as `NNNN-NNNC`, newest first. */
   readonly issns = new RowIndex<ChangeEntry>();
   readonly sheets: readonly Sheet[];
-  /** Date of the newest entry, which is how far the log reaches. */
+  /** Date of the oldest dated entry. */
+  readonly since: string;
+  /** Date of the newest dated entry, which is how far the log reaches. */
   readonly through: string;
   /** Entries by title, newest first. */
   readonly titles = new TitleIndex<ChangeEntry>();
@@ -318,9 +372,9 @@ export class ChangeLog {
   /** `parts` holds the entries of each sheet, in the order of `sheets`. */
   constructor(sheets: readonly Sheet[], parts: readonly (readonly ChangeEntry[])[]) {
     this.sheets = sheets;
-    this.entries = parts
-      .flat()
-      .sort((a, b) => (a.orderDate === b.orderDate ? 0 : a.orderDate < b.orderDate ? 1 : -1));
+    this.entries = newestFirst(parts.flat());
+    // An entry without a date is ordered by the date of another, so both ends are dates of entries.
+    this.since = this.entries.at(-1)?.orderDate ?? '';
     this.through = this.entries[0]?.orderDate ?? '';
     for (const entry of this.entries) {
       for (const issn of entry.issns) this.issns.add(issn, entry);

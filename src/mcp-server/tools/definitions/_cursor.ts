@@ -9,8 +9,8 @@ import { createHash } from 'node:crypto';
 import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
-/** Inputs that may differ from one page to the next. */
-const PAGE_INPUTS: ReadonlySet<string> = new Set(['cursor', 'include', 'limit']);
+/** Inputs that may differ from one page to the next: they decide how much is shown, not which rows match. */
+const PAGE_INPUTS: ReadonlySet<string> = new Set(['cursor', 'detail', 'include', 'limit']);
 
 export interface CursorContent<Position> {
   /** From {@link inputHash}. */
@@ -20,7 +20,7 @@ export interface CursorContent<Position> {
   total: number;
 }
 
-/** Identifies a tool and its parsed inputs, apart from `cursor`, `include`, and `limit`. */
+/** Identifies a tool and its parsed inputs, apart from {@link PAGE_INPUTS}. */
 export function inputHash(tool: string, input: Readonly<Record<string, unknown>>): string {
   const listInputs = Object.entries(input)
     .filter(([name, value]) => value !== undefined && !PAGE_INPUTS.has(name))

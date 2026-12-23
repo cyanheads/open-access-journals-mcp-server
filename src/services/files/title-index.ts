@@ -4,7 +4,7 @@
  * @module services/files/title-index
  */
 
-import { titleKey } from '@/services/journals/title-key.js';
+import { titleKey, withoutSmallWords } from '@/services/journals/title-key.js';
 
 /** Rows by exact key. A key can hold several rows, returned in the order they were added. */
 export class RowIndex<T> {
@@ -42,60 +42,31 @@ export class RowIndex<T> {
   }
 }
 
-/** Which keys hold each word: one flat list, cut into a run of ascending key numbers per word. */
-interface WordRuns {
-  keys: readonly string[];
-  members: Uint32Array;
-  /** Where each word's run starts in `members`, with one extra entry for the end of the last run. */
-  starts: Uint32Array;
-  wordIds: ReadonlyMap<string, number>;
-}
-
-function indexWords(keys: readonly string[]): WordRuns {
-  const wordIds = new Map<string, number>();
-  const sizes: number[] = [];
-  const lastKey: number[] = [];
-  const pairs: number[] = [];
-  keys.forEach((key, keyNumber) => {
-    for (const word of key.split(' ')) {
-      let id = wordIds.get(word);
-      if (id === undefined) {
-        id = wordIds.size;
-        wordIds.set(word, id);
-        sizes.push(0);
-        lastKey.push(-1);
-      }
-      if (lastKey[id] === keyNumber) continue;
-      lastKey[id] = keyNumber;
-      sizes[id] = (sizes[id] ?? 0) + 1;
-      pairs.push(id, keyNumber);
+/** The keys that hold each word, in the order given. */
+function indexWords(keys: Iterable<string>): ReadonlyMap<string, readonly string[]> {
+  const holders = new Map<string, string[]>();
+  for (const key of keys) {
+    for (const word of new Set(key.split(' '))) {
+      const held = holders.get(word);
+      if (held) held.push(key);
+      else holders.set(word, [key]);
     }
-  });
-
-  const starts = new Uint32Array(sizes.length + 1);
-  sizes.forEach((size, id) => {
-    starts[id + 1] = (starts[id] ?? 0) + size;
-  });
-  const next = starts.slice();
-  const members = new Uint32Array(pairs.length / 2);
-  for (let i = 0; i < pairs.length; i += 2) {
-    const id = pairs[i] as number;
-    const slot = next[id] as number;
-    members[slot] = pairs[i + 1] as number;
-    next[id] = slot + 1;
   }
-  return { keys, starts, members, wordIds };
+  return holders;
 }
 
 /** Rows by title. Keys are `titleKey` forms, and a title without one is not indexed. */
 export class TitleIndex<T> {
+  /** Keys by what is left of them without small words. */
+  #loose: RowIndex<string> | undefined;
   readonly #rows = new RowIndex<T>();
-  #words: WordRuns | undefined;
+  #words: ReadonlyMap<string, readonly string[]> | undefined;
 
   add(title: string, row: T): void {
     const key = titleKey(title);
     if (key === '') return;
     this.#rows.add(key, row);
+    this.#loose = undefined;
     this.#words = undefined;
   }
 
@@ -109,47 +80,34 @@ export class TitleIndex<T> {
   }
 
   /**
+   * Keys that equal `key` once the small words of both are left out. The first
+   * call builds the index for it.
+   */
+  keysLike(key: string): readonly string[] {
+    if (!this.#loose) {
+      this.#loose = new RowIndex();
+      for (const held of this.#rows.keys()) this.#loose.add(withoutSmallWords(held), held);
+    }
+    return this.#loose.get(withoutSmallWords(key));
+  }
+
+  /**
    * Keys that contain every one of `words`, in any order. The first call builds
    * the word index, so a session that never searches by word doesn't hold one.
    */
   keysWithWords(words: readonly string[]): string[] {
-    this.#words ??= indexWords([...this.#rows.keys()]);
-    const { keys, members, starts, wordIds } = this.#words;
-    const runs: Uint32Array[] = [];
-    for (const word of words) {
-      const id = wordIds.get(word);
-      if (id === undefined) return [];
-      runs.push(members.subarray(starts[id], starts[id + 1]));
-    }
-    runs.sort((a, b) => a.length - b.length);
-    const [shortest, ...others] = runs;
-    if (!shortest) return [];
-    let matches = shortest;
-    for (const run of others) matches = intersect(matches, run);
-    return Array.from(matches, (keyNumber) => keys[keyNumber] as string);
+    this.#words ??= indexWords(this.#rows.keys());
+    const holders = this.#words;
+    // The rarest word leaves the fewest keys to test for the others.
+    const [fewest = []] = words
+      .map((word) => holders.get(word) ?? [])
+      .sort((a, b) => a.length - b.length);
+    const wanted = words.map((word) => ` ${word} `);
+    return fewest.filter((key) => {
+      const spaced = ` ${key} `;
+      return wanted.every((word) => spaced.includes(word));
+    });
   }
-}
-
-/** Numbers in both ascending runs. Searches the longer run when it is much longer, and walks it otherwise. */
-function intersect(short: Uint32Array, long: Uint32Array): Uint32Array {
-  const shared = new Uint32Array(short.length);
-  const walk = long.length < short.length * 16;
-  let count = 0;
-  let at = 0;
-  for (const wanted of short) {
-    if (walk) {
-      while (at < long.length && (long[at] as number) < wanted) at++;
-    } else {
-      let end = long.length;
-      while (at < end) {
-        const middle = (at + end) >>> 1;
-        if ((long[middle] as number) < wanted) at = middle + 1;
-        else end = middle;
-      }
-    }
-    if (long[at] === wanted) shared[count++] = wanted;
-  }
-  return shared.subarray(0, count);
 }
 
 export interface TitleMatches {
@@ -194,4 +152,25 @@ export function findTitlesContaining(
 
 function isCloser(a: string, b: string): boolean {
   return a.length === b.length ? a < b : a.length < b.length;
+}
+
+/**
+ * Titles on record that a longer or looser title could stand for: those that
+ * differ from `key` only in small words or, when there are none, the first of
+ * `shorterKeys` that is on record.
+ */
+export function findReducedTitles(
+  { key, shorterKeys }: { key: string; shorterKeys: readonly string[] },
+  indexes: readonly TitleIndex<unknown>[],
+  limit: number,
+): TitleMatches {
+  const loose = new Set(indexes.flatMap((index) => index.keysLike(key)));
+  const shorter = shorterKeys.find((left) => indexes.some((index) => index.has(left)));
+  const keys =
+    loose.size > 0
+      ? [...loose].sort((a, b) => (isCloser(a, b) ? -1 : 1))
+      : shorter === undefined
+        ? []
+        : [shorter];
+  return { keys: keys.slice(0, limit), total: keys.length };
 }

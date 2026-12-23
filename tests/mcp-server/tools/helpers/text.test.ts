@@ -206,13 +206,13 @@ describe('a link', () => {
   });
 });
 
-describe('the closing line of a page', () => {
-  it('holds the cursor as code, so that it can be copied', () => {
+describe('the end of a page', () => {
+  it('holds the cursor as code, in a paragraph of its own, so that it can be copied', () => {
     const cursor = 'eyJ2IjoxLCJxIjoiX19fLS0tIn0_-A';
-    const [line, ...others] = nextPage(cursor);
-    expect(others).toEqual([]);
-    const [html] = toHtml([line as string]);
-    expect(html).toBe(`<p><strong>Next page:</strong> cursor <code>${cursor}</code></p>\n`);
+    const [html] = toHtml([['- The last row.', ...nextPage(cursor)].join('\n')]);
+    expect(html).toBe(
+      `<ul>\n<li>The last row.</li>\n</ul>\n<p><strong>Next page:</strong> cursor <code>${cursor}</code></p>\n`,
+    );
   });
 
   it('is absent on the last page', () => {

@@ -3,8 +3,15 @@
  * @module tests/services/journals/title-key.test
  */
 
+import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { containsWords, foldText, titleKey } from '@/services/journals/title-key.js';
+import {
+  containsWords,
+  foldText,
+  shorterTitleKeys,
+  titleKey,
+  withoutSmallWords,
+} from '@/services/journals/title-key.js';
 
 describe('foldText', () => {
   it.each([
@@ -23,6 +30,15 @@ describe('foldText', () => {
 
   it('reads a composed and a decomposed accent alike', () => {
     expect(foldText('Me\u0301decine')).toBe(foldText('M\u00e9decine'));
+  });
+
+  it.each([
+    ['a soft hyphen', 'de Geograf\u00ed\u00ada', 'de geografia'],
+    ['a word joiner', 'Fin\u2060ance', 'finance'],
+    ['a letter apostrophe', 'комп\u02bcютер', 'комп ютер'],
+    ['an okina at the start of a word', 'al-\u02bbul\u016bm', 'al ulum'],
+  ])('does not let %s make another word', (_, text, folded) => {
+    expect(foldText(text)).toBe(folded);
   });
 
   it.each([
@@ -46,6 +62,101 @@ describe('titleKey', () => {
 
   it('is empty for a title with nothing to compare', () => {
     expect(titleKey(' … ')).toBe('');
+  });
+});
+
+describe('withoutSmallWords', () => {
+  it.each<[language: string, key: string, rest: string]>([
+    ['English', 'journal of science in the study of an art', 'journal science study art'],
+    [
+      'Portuguese',
+      'arquivos brasileiros de endocrinologia e metabologia',
+      'arquivos brasileiros endocrinologia metabologia',
+    ],
+    ['Spanish', 'revista de la facultad y el museo', 'revista facultad museo'],
+    ['French', 'annales des sciences du sport et les arts', 'annales sciences sport arts'],
+    ['German', 'archiv der medizin und die geschichte', 'archiv medizin geschichte'],
+    ['Indonesian', 'jurnal ilmu dan teknologi', 'jurnal ilmu teknologi'],
+  ])('leaves out those of %s', (_, key, rest) => {
+    expect(withoutSmallWords(key)).toBe(rest);
+  });
+
+  it.each([
+    'acta crystallographica section a',
+    'acta crystallographica section e',
+    'journal y',
+    'of',
+    'office island',
+    '',
+  ])('changes nothing in %j, whose last word always counts', (key) => {
+    expect(withoutSmallWords(key)).toBe(key);
+  });
+});
+
+describe('shorterTitleKeys', () => {
+  it.each<[title: string, keys: string[]]>([
+    ['Genes', []],
+    ['Genes (Basel)', ['genes']],
+    ['Genes (Basel, Switzerland)', ['genes basel', 'genes']],
+    ['The Genes: Cells / R&D', ['genes cells', 'genes']],
+    ['Genes, Cells & Law: Letters', ['genes cells and law']],
+    [
+      'Genes [print] (Basel (Bern)) = Geni \u2013 A, B',
+      [
+        'genes print basel bern geni a',
+        'genes print basel bern geni',
+        'genes print basel bern',
+        'genes print',
+        'genes',
+      ],
+    ],
+    // Marks with nothing between them leave the same title.
+    ['Genes:, / (Basel)', ['genes']],
+    ['Genes:', []],
+    ['The (Basel)', []],
+    ['(Basel)', []],
+    ['', []],
+  ])('of %j are %j', (title, keys) => {
+    expect(shorterTitleKeys(title)).toEqual(keys);
+  });
+
+  it('are the keys of what stands in front of a cut, for any title', () => {
+    const piece = fc.constantFrom(
+      ...['Genes', 'the', 'The', 'e', 'and', '&', '\u00c9tude', '\ufdfa', '\uff21', '\u0301', '2'],
+      ...[
+        ' ',
+        ' ',
+        '  ',
+        '(',
+        ')',
+        '[',
+        ']',
+        ':',
+        '/',
+        '=',
+        ',',
+        '.',
+        ' - ',
+        '\u2014',
+        '\uff08',
+        '\uff09',
+        '\uff1a',
+      ],
+    );
+    fc.assert(
+      fc.property(fc.array(piece, { maxLength: 24 }), (pieces) => {
+        const title = pieces.join('');
+        const keys = shorterTitleKeys(title);
+        const fronts = new Set(pieces.map((_, i) => titleKey(pieces.slice(0, i).join(''))));
+        for (const [i, key] of keys.entries()) {
+          expect(key).not.toBe('');
+          expect(key.length).toBeLessThan(keys[i - 1]?.length ?? titleKey(title).length);
+          expect(titleKey(title).startsWith(key)).toBe(true);
+          expect(fronts).toContain(key);
+        }
+      }),
+      { numRuns: 2_000 },
+    );
   });
 });
 

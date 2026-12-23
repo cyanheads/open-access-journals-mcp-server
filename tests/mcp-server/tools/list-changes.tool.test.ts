@@ -111,7 +111,7 @@ const walk = (input: Input, limits: readonly number[]) =>
   );
 
 const UNDATED = (count: number) =>
-  `Entries left out by the date filter because their date could not be read: ${count}.`;
+  `Entries that could fall in this window, left out because their date could not be read: ${count}.`;
 
 describe('withdrawals', () => {
   it('come from all three sheets, the newest first', async () => {
@@ -319,26 +319,72 @@ describe('false claims', () => {
 });
 
 describe('a date filter', () => {
-  it.each<[dates: Input, found: string[]]>([
+  it.each<[dates: Input, found: string[], undated: number]>([
     [
       { since: '2026-08-10', until: '2026-08-12' },
       ['European Journal of STEM Education', 'Revista CIS', 'Lingua Franca'],
+      0,
     ],
-    [{ since: '2026-08-12', until: '2026-08-12' }, ['European Journal of STEM Education']],
-    [{ since: '2026-12-14' }, ['Psychocentrum Review', 'Conflict', 'Giornale italiano']],
-    [{ since: '2026-12-15' }, ['Psychocentrum Review']],
+    [{ since: '2026-08-12', until: '2026-08-12' }, ['European Journal of STEM Education'], 0],
+    [{ since: '2026-12-14' }, ['Psychocentrum Review', 'Conflict', 'Giornale italiano'], 0],
+    [{ since: '2026-12-15' }, ['Psychocentrum Review'], 0],
     [
       { until: '2014-05-11' },
       ['Annals of Innovation and Entrepreneurship', 'Mechanical Circulatory Support'],
+      2,
     ],
-    [{ since: '2016-08-16', until: '2016-10-25' }, ['African Journal of Pharmacy']],
-  ])('%j takes in its own days', async (dates, found) => {
+    [{ since: '2016-08-16', until: '2016-10-25' }, ['African Journal of Pharmacy'], 0],
+    [{ since: '2020-08-12', until: '2020-08-12' }, ['Entomologia', 'Wine Studies'], 1],
+  ])('%j takes in its own days', async (dates, found, undated) => {
     const page = await list(dates);
     expect(page.total).toBe(found.length);
     page.changes.forEach(({ title }, i) => {
       expect(title?.startsWith(found[i] as string)).toBe(true);
     });
-    expect(page.notice).toBe(UNDATED(3));
+    expect(page.notice).toBe(undated ? UNDATED(undated) : undefined);
+  });
+
+  it.each<[dates: Input, undated: number]>([
+    // Two entries read "Q1, 2014".
+    [{ since: '2014-03-31', until: '2015-12-31' }, 2],
+    [{ since: '2014-04-01', until: '2015-12-31' }, 0],
+    // One stands between two of 12 August 2020.
+    [{ since: '2020-01-01', until: '2020-12-31' }, 1],
+    [{ since: '2019-01-01', until: '2020-08-11' }, 0],
+    [{ since: '2020-08-13', until: '2020-12-31' }, 0],
+    // One blank stands between 19 and 18 February 2025, below a row of 2026.
+    [{ change: 'added', since: '2025-02-19' }, 1],
+    [{ change: 'added', since: '2025-02-20' }, 0],
+    [{ change: 'added', since: '2024-01-01', until: '2025-02-18' }, 1],
+    [{ change: 'added', since: '2024-01-01', until: '2025-02-17' }, 0],
+    // Three between 28 and 27 September 2023, and one between 4 and 3 July.
+    [{ change: 'added', since: '2023-07-01', until: '2023-09-30' }, 4],
+    [{ change: 'added', since: '2023-07-05', until: '2023-09-30' }, 3],
+    // The last row, below one of 31 March 2015.
+    [{ change: 'added', until: '2015-03-31' }, 1],
+    [{ change: 'added', since: '2015-04-01', until: '2015-12-31' }, 0],
+  ])('%j counts the unread dates that could be in it: %s', async (dates, undated) => {
+    const page = await list({ ...dates, limit: 100 });
+    expect(page.total).toBeGreaterThan(0);
+    expect(page.changes.every(({ date }) => date !== undefined)).toBe(true);
+    expect(page.notice).toBe(undated ? UNDATED(undated) : undefined);
+  });
+
+  it.each<[dates: Input]>([
+    [{ since: '2026-01-01' }],
+    [{ since: '2024-01-01', until: '2024-12-31' }],
+    [{ until: '2016-12-31' }],
+  ])('%j counts an entry between rows in the wrong order', async (dates) => {
+    serveWithdrawals([
+      ['First', '', '1-December-2026', 'Inactive'],
+      ['Out of order', '', '1-May-2020', 'Inactive'],
+      ['Unread', '', '5/6/2020', 'Inactive'],
+      ['Third', '', '1-February-2024', 'Inactive'],
+    ]);
+    const page = await list(dates);
+    expect(page.total).toBeGreaterThan(0);
+    expect(titles(page)).not.toContain('Unread');
+    expect(page.notice).toBe(UNDATED(1));
   });
 
   it('with its bounds reversed is read the other way round', async () => {
@@ -346,7 +392,10 @@ describe('a date filter', () => {
     expect(titles(page)).toEqual(titles(await list({ since: '2026-08-10', until: '2026-08-12' })));
     expect(page.total).toBe(3);
     expect(page.notice).toBe(
-      `since 2026-08-12 is after until 2026-08-10, so the two were swapped. ${UNDATED(3)}`,
+      'since 2026-08-12 is after until 2026-08-10, so the two were swapped.',
+    );
+    expect((await list({ since: '2020-12-31', until: '2020-01-01' })).notice).toBe(
+      `since 2020-12-31 is after until 2020-01-01, so the two were swapped. ${UNDATED(1)}`,
     );
   });
 
@@ -354,6 +403,10 @@ describe('a date filter', () => {
     const page = await list({ since: '2014-03-19', title_contains: 'advances in' });
     expect(titles(page)).toEqual(['Advances in Petroleum Exploration and Development']);
     expect(page.notice).toBe(UNDATED(1));
+    // Of the two quarters and the mistyped year, one is of a journal that is inactive.
+    expect((await list({ reason_contains: 'inactive', since: '2014-03-19' })).notice).toBe(
+      UNDATED(1),
+    );
   });
 
   it('counts unread and blank dates of additions too', async () => {
@@ -425,6 +478,10 @@ describe('no entry', () => {
   const LOOK_UP = 'To look up one journal, call oajournals_check_journals.';
   const REASONS =
     'oajournals_list_reference topic withdrawal_reasons lists the reasons as written.';
+  const NEWEST =
+    'No entry matches. The newest dated entry is from 2026-12-21, before this window starts.';
+  const OLDEST_DATED =
+    'No entry matches. The oldest dated entry is from 2014-05-11, after this window ends.';
 
   it.each<[input: Input, notice: string]>([
     [{ title_contains: 'zymurgy' }, `${CHANGE('title_contains')} ${LOOK_UP}`],
@@ -433,18 +490,51 @@ describe('no entry', () => {
       { change: 'false_claim', title_contains: 'zymurgy' },
       `${CHANGE('title_contains')} ${LOOK_UP}`,
     ],
-    [{ since: '2026-12-22' }, `${UNDATED(3)} ${CHANGE('since')}`],
+    // The log holds nothing for these days, and reaches past them on both sides.
+    [{ since: '2026-08-13', until: '2026-12-13' }, CHANGE('since, until')],
+    [
+      { since: '2020-08-11', title_contains: 'zymurgy', until: '2020-08-11' },
+      `${CHANGE('since, until, title_contains')} ${LOOK_UP}`,
+    ],
+    [
+      { reason_contains: 'plagiarism', since: '2020-01-01' },
+      `${CHANGE('since, reason_contains')} ${REASONS}`,
+    ],
     [{ reason_contains: 'plagiarism' }, `${CHANGE('reason_contains')} ${REASONS}`],
     [{ reason_contains: '—' }, `${CHANGE('reason_contains')} ${REASONS}`],
     // The reason is on record, so the notice must not say that it isn't.
     [
       {
         reason_contains: 'ceased publishing',
-        since: '2013-01-01',
+        since: '2015-01-01',
         title_contains: 'zymurgy',
-        until: '2013-12-31',
+        until: '2016-12-31',
       },
       `${CHANGE('since, until, title_contains, reason_contains')} ${LOOK_UP} ${REASONS}`,
+    ],
+    [{ since: '2026-12-22' }, NEWEST],
+    [{ since: '2026-12-22', until: '2026-12-31' }, NEWEST],
+    [{ since: '2026-12-22', title_contains: 'zymurgy' }, `${NEWEST} ${LOOK_UP}`],
+    [{ reason_contains: 'ceased', since: '2026-12-22' }, NEWEST],
+    [
+      { reason_contains: 'ceased', since: '2026-12-22', title_contains: 'review' },
+      `${NEWEST} ${LOOK_UP}`,
+    ],
+    [
+      { since: '2027-01-31', until: '2027-01-01' },
+      `since 2027-01-31 is after until 2027-01-01, so the two were swapped. ${NEWEST}`,
+    ],
+    [{ change: 'added', since: '2026-12-22' }, NEWEST],
+    [{ until: '2013-12-31' }, OLDEST_DATED],
+    [{ until: '2014-05-10' }, `${UNDATED(2)} ${OLDEST_DATED}`],
+    [
+      { reason_contains: 'inactive', since: '2014-03-19', until: '2014-05-10' },
+      `${UNDATED(1)} ${OLDEST_DATED}`,
+    ],
+    [{ title_contains: 'zymurgy', until: '2014-05-10' }, `${OLDEST_DATED} ${LOOK_UP}`],
+    [
+      { since: '2014-05-10', until: '2014-03-01' },
+      `since 2014-05-10 is after until 2014-03-01, so the two were swapped. ${UNDATED(2)} ${OLDEST_DATED}`,
     ],
   ])('for %j is an answer with the next step', async (input, notice) => {
     const result = await call(input);
@@ -460,6 +550,24 @@ describe('no entry', () => {
     expect(textOf(result)).toContain(notice);
     // With no row there is nothing to look up.
     expect(index.seen).toEqual([]);
+  });
+
+  it('is told of the log as it is now, when a cursor comes back to one that was cut', async () => {
+    const day = (date: string): Withdrawal => ['Journal', '', date, 'Inactive'];
+    const kept = ['3', '2', '1'].map((date) => day(`${date}-December-2026`));
+    serveWithdrawals([day('10-December-2026'), day('9-December-2026'), ...kept, ...kept, ...kept]);
+    const { next_cursor: cursor } = await list({ limit: 1, since: '2026-12-09' });
+    expect(cursor).toBeDefined();
+    serveWithdrawals([...kept, ...kept, ...kept]);
+    await clock.advance(6 * HOUR_MS);
+    const page = await list({ cursor, limit: 1, since: '2026-12-09' });
+    expect(page).toMatchObject({
+      changes: [],
+      notice:
+        'No entry matches. The newest dated entry is from 2026-12-03, before this window starts.',
+      total: 0,
+    });
+    expect(page).not.toHaveProperty('next_cursor');
   });
 });
 

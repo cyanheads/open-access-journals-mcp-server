@@ -6,7 +6,12 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import type { ChangeLog } from '@/services/files/change-log.js';
+import {
+  type ChangeEntry,
+  type ChangeLog,
+  type DaySpan,
+  endsBefore,
+} from '@/services/files/change-log.js';
 import type { FalseClaimsList } from '@/services/files/false-claims.js';
 import type { SourceRead } from '@/services/files/file-store.js';
 import { callDeadline } from '@/services/http/deadline.js';
@@ -15,6 +20,7 @@ import { getClock, getFileStore, getIndexService } from '@/services/init-service
 import { containsWords } from '@/services/journals/title-key.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
+import { writeNotice } from './_notices.js';
 import { blankAsUnset } from './_schemas.js';
 import { labeled, NOT_RECORDED, nextPage, recorded, recordedList } from './_text.js';
 
@@ -35,48 +41,42 @@ const SOURCE_NAMES: Record<Change, string> = {
   withdrawn: 'DOAJ change log and archived change log, withdrawn journals',
 };
 
-/** A row before its live check. */
-interface Row {
-  continuation?: string;
-  date?: string;
-  date_text?: string;
-  issns: string[];
-  reason?: string;
-  title?: string;
-}
+/** An entry of a log, or a false claim, which has only ISSNs and a title. */
+type ListEntry = Pick<ChangeEntry, 'issns'> & Partial<ChangeEntry>;
 
 /** A log or the false-claims list, read the same way. */
 interface List {
+  /** From the oldest to the newest date of its entries. Absent when they have none. */
+  dated?: DaySpan;
   /** In the order they are listed. */
-  rows: readonly Row[];
+  entries: readonly ListEntry[];
   /** Newest date the list covers. */
   through: string;
   urls: string[];
 }
 
-function fromLog(log: ChangeLog): List {
+function fromLog({ entries, sheets, since, through }: ChangeLog): List {
   return {
-    rows: log.entries.map(({ continuation, date, dateText, issns, reason, title }) => ({
-      ...(title !== undefined && { title }),
-      issns: [...issns],
-      ...(date !== undefined && { date }),
-      ...(dateText !== undefined && { date_text: dateText }),
-      ...(reason !== undefined && { reason }),
-      ...(continuation !== undefined && { continuation }),
-    })),
-    through: log.through,
-    urls: log.sheets.map(({ url }) => url),
+    dated: { from: since, to: through },
+    entries,
+    through,
+    urls: sheets.map(({ url }) => url),
   };
 }
 
 function fromClaims({ entries, sheet, updatedOn }: FalseClaimsList): List {
+  return { entries, through: updatedOn ?? NOT_RECORDED, urls: [sheet.url] };
+}
+
+/** An entry as callers see it, before its live check. */
+function toRow({ continuation, date, dateText, issns, reason, title }: ListEntry) {
   return {
-    rows: entries.map(({ issns, title }) => ({
-      ...(title !== undefined && { title }),
-      issns: [...issns],
-    })),
-    through: updatedOn ?? NOT_RECORDED,
-    urls: [sheet.url],
+    ...(title !== undefined && { title }),
+    issns: [...issns],
+    ...(date !== undefined && { date }),
+    ...(dateText !== undefined && { date_text: dateText }),
+    ...(reason !== undefined && { reason }),
+    ...(continuation !== undefined && { continuation }),
   };
 }
 
@@ -132,7 +132,7 @@ export const listChangesTool = tool(NAME, {
               .string()
               .optional()
               .describe(
-                "The source's own text for a date that can't be read for certain, such as 5/6/2016.",
+                "The source's own text for a date that can't be read for certain, such as Q1, 2014.",
               ),
             reason: z
               .string()
@@ -227,7 +227,7 @@ export const listChangesTool = tool(NAME, {
     const from = cursor
       ? decodeCursor(cursor, { hash, position: positionSchema }).position
       : undefined;
-    const notices = [page.notice];
+    const notices: (string | false | undefined)[] = [page.notice];
     if (since !== undefined && until !== undefined && since > until) {
       notices.push(`since ${since} is after until ${until}, so the two were swapped.`);
       [since, until] = [until, since];
@@ -244,32 +244,31 @@ export const listChangesTool = tool(NAME, {
       );
     }
 
-    const { rows, through, urls } = list.data;
+    const { dated = {}, entries, through, urls } = list.data;
     const titleFits = title_contains === undefined ? undefined : containsWords(title_contains);
     const reasonFits = reason_contains === undefined ? undefined : containsWords(reason_contains);
     const hasDates = (since ?? until) !== undefined;
-    const matches: { row: Row; remaining: number }[] = [];
+    const window: DaySpan = { from: since, to: until };
+    const matches: { entry: ListEntry; remaining: number }[] = [];
     let undated = 0;
-    for (const [i, row] of rows.entries()) {
-      if (titleFits && !titleFits(row.title ?? '')) continue;
-      if (reasonFits && !reasonFits(row.reason ?? '')) continue;
-      if (hasDates && row.date === undefined) {
-        undated++;
-        continue;
-      }
-      if (since !== undefined && (row.date as string) < since) continue;
-      if (until !== undefined && (row.date as string) > until) continue;
-      matches.push({ row, remaining: rows.length - i });
+    for (const [i, entry] of entries.entries()) {
+      const { date, possibleDates = {}, reason = '', title = '' } = entry;
+      if (titleFits && !titleFits(title)) continue;
+      if (reasonFits && !reasonFits(reason)) continue;
+      const days = date === undefined ? possibleDates : { from: date, to: date };
+      if (endsBefore(days, window) || endsBefore(window, days)) continue;
+      if (hasDates && date === undefined) undated++;
+      else matches.push({ entry, remaining: entries.length - i });
     }
     const start = from ? matches.findIndex(({ remaining }) => remaining <= from.r) : 0;
     const shown = start < 0 ? [] : matches.slice(start, start + page.count);
     const next = start < 0 ? undefined : matches[start + page.count];
 
     const live = await checkListings(
-      shown.flatMap(({ row }) => row.issns),
+      shown.flatMap(({ entry }) => entry.issns),
       { ctx, deadline },
     );
-    const changes = shown.map(({ row }) => ({ ...row, ...live(row.issns) }));
+    const changes = shown.map(({ entry }) => ({ ...toRow(entry), ...live(entry.issns) }));
     const checkable = changes.filter(({ issns }) => issns.length > 0);
     const checked = checkable.filter(({ listed_now }) => listed_now !== undefined).length;
 
@@ -283,7 +282,7 @@ export const listChangesTool = tool(NAME, {
     });
     if (undated > 0) {
       notices.push(
-        `Entries left out by the date filter because their date could not be read: ${undated}.`,
+        `Entries that could fall in this window, left out because their date could not be read: ${undated}.`,
       );
     }
     if (checked < checkable.length) {
@@ -295,15 +294,22 @@ export const listChangesTool = tool(NAME, {
       const given = Object.entries({ since, until, title_contains, reason_contains })
         .filter(([, value]) => value !== undefined)
         .map(([name]) => name);
+      const isAfterLog = endsBefore(dated, window);
+      const isBeforeLog = endsBefore(window, dated);
+      // Outside the log's dates no title or reason could match, so those filters are not to blame.
+      const isOutside = isAfterLog || isBeforeLog;
       notices.push(
-        `No entry matches. Widen or drop: ${given.join(', ')}.`,
+        'No entry matches.',
+        isAfterLog && `The newest dated entry is from ${dated.to}, before this window starts.`,
+        isBeforeLog && `The oldest dated entry is from ${dated.from}, after this window ends.`,
+        !isOutside && `Widen or drop: ${given.join(', ')}.`,
         title_contains && 'To look up one journal, call oajournals_check_journals.',
         reason_contains &&
+          !isOutside &&
           'oajournals_list_reference topic withdrawal_reasons lists the reasons as written.',
       );
     }
-    const notice = notices.filter((text) => text !== undefined).join(' ');
-    if (notice) ctx.enrich.notice(notice);
+    writeNotice(ctx, notices);
 
     ctx.log.info('Listed journal changes', { change, total: matches.length });
     return {
@@ -330,10 +336,7 @@ export const listChangesTool = tool(NAME, {
         `listed now: ${row.listed_now === undefined ? 'not checked' : recorded(row.listed_now)}`,
       ].join(' · '),
     );
-    const text = [
-      ...(lines.length > 0 ? lines : ['No entries.']),
-      ...nextPage(next_cursor).flatMap((line) => ['', line]),
-    ];
+    const text = [...(lines.length > 0 ? lines : ['No entries.']), ...nextPage(next_cursor)];
     return [{ type: 'text', text: text.join('\n') }];
   },
 });

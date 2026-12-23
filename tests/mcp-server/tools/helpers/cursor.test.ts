@@ -42,9 +42,9 @@ describe('a cursor', () => {
     expect(decodeCursor(cursor, { hash, position: schema })).toEqual({ position, total: 23_981 });
   });
 
-  it('carries on with another limit, cursor, or include', () => {
+  it('carries on with another limit, cursor, include, or detail', () => {
     const cursor = encodeCursor({ hash, position: { k: 25 }, total: 60 });
-    const next = { ...INPUT, cursor, include: ['abstract'], limit: 50 };
+    const next = { ...INPUT, cursor, detail: 'full', include: ['abstract'], limit: 50 };
     expect(decodeCursor(cursor, { hash: inputHash(TOOL, next), position: offset })).toEqual({
       position: { k: 25 },
       total: 60,

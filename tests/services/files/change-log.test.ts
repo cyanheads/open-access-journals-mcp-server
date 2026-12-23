@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest';
 import {
   type ChangeEntry,
   ChangeLog,
+  type DaySpan,
+  endsBefore,
   issnsInText,
   LOG_SHEETS,
   type LogSheet,
@@ -17,6 +19,7 @@ import {
   parseSheetDate,
 } from '@/services/files/change-log.js';
 import { SourceFileError } from '@/services/files/csv-bytes.js';
+import { expectLinear } from '../../helpers/cpu-time.js';
 import { csv, type Sample, sample, TODAY, thrownBy, WITHDRAWN_HEADER } from './support.js';
 
 const [ADDED, ADDED_ARCHIVE] = LOG_SHEETS.added as [LogSheet, LogSheet];
@@ -276,6 +279,156 @@ describe('the added sheets', () => {
   });
 });
 
+describe('the days an entry without a readable date could have', () => {
+  /** What the entries hold, by title. */
+  const possible = (entries: readonly ChangeEntry[]) =>
+    Object.fromEntries(entries.map(({ possibleDates, title }) => [title, possibleDates]));
+
+  it.each<[what: string, name: Sample, source: LogSheet, issn: string, days: object]>([
+    [
+      'the quarter its text names, wherever it stands',
+      'withdrawn-archived',
+      WITHDRAWN_ARCHIVE,
+      '1736-3918',
+      { from: '2014-01-01', to: '2014-03-31' },
+    ],
+    [
+      'the one day of the rows around a mistyped year',
+      'withdrawn-archived',
+      WITHDRAWN_ARCHIVE,
+      '2158-9674',
+      { from: '2020-08-12', to: '2020-08-12' },
+    ],
+    [
+      'the days between the rows around a blank',
+      'added-current',
+      ADDED,
+      '2444-8656',
+      { from: '2025-02-18', to: '2025-02-19' },
+    ],
+    [
+      'the same days for the first of a run',
+      'added-archived',
+      ADDED_ARCHIVE,
+      '2980-9037',
+      { from: '2023-09-27', to: '2023-09-28' },
+    ],
+    [
+      'the same days for the last of a run',
+      'added-archived',
+      ADDED_ARCHIVE,
+      '2583-4932',
+      { from: '2023-09-27', to: '2023-09-28' },
+    ],
+    [
+      'any up to the row above, in the last row',
+      'added-archived',
+      ADDED_ARCHIVE,
+      '2283-5687',
+      { to: '2015-03-31' },
+    ],
+  ])('are %s', (_, name, source, issn, days) => {
+    expect(entryWith(realEntries(name, source), issn).possibleDates).toEqual(days);
+  });
+
+  it('have no later limit above the first dated row', () => {
+    const entries = withdrawn(
+      ['Top', '', 'soon', 'Other'],
+      ['Second', '', '', 'Other'],
+      ['Dated', '', '9-Aug-2026', 'Other'],
+    );
+    expect(possible(entries)).toEqual({
+      Dated: undefined,
+      Second: { from: '2026-08-09' },
+      Top: { from: '2026-08-09' },
+    });
+  });
+
+  it('have no limit between rows in the wrong order', () => {
+    const entries = withdrawn(
+      ['Earlier', '', '1-May-2020', 'Other'],
+      ['Between', '', '5/6/2020', 'Other'],
+      ['Later', '', '2-May-2020', 'Other'],
+      ['Below', '', '5/6/2020', 'Other'],
+      ['Last', '', '1-April-2020', 'Other'],
+    );
+    expect(possible(entries)).toEqual({
+      Below: { from: '2020-04-01', to: '2020-05-02' },
+      Between: {},
+      Earlier: undefined,
+      Last: undefined,
+      Later: undefined,
+    });
+  });
+
+  it.each<[text: string, days: object]>([
+    ['Q1, 2014', { from: '2014-01-01', to: '2014-03-31' }],
+    ['q2 2016', { from: '2016-04-01', to: '2016-06-30' }],
+    ['Q3,2017', { from: '2017-07-01', to: '2017-09-30' }],
+    // The current quarter, which has days to come.
+    ['Q4, 2026', { from: '2026-10-01', to: '2026-12-31' }],
+    // Before the logs began, or after today, a quarter is a slip like any other date.
+    ['Q4, 2013', { from: '2020-05-01', to: '2020-05-03' }],
+    ['Q1, 2027', { from: '2020-05-01', to: '2020-05-03' }],
+    ['Q5, 2016', { from: '2020-05-01', to: '2020-05-03' }],
+    ['before Q1, 2014', { from: '2020-05-01', to: '2020-05-03' }],
+    ['2016', { from: '2020-05-01', to: '2020-05-03' }],
+  ])('for %j are %j', (text, days) => {
+    const entries = withdrawn(
+      ['Above', '', '3-May-2020', 'Other'],
+      ['Undated', '', text, 'Other'],
+      ['Below', '', '1-May-2020', 'Other'],
+    );
+    expect(possible(entries)).toMatchObject({ Undated: days });
+    expect(entries[1]).toMatchObject({ dateText: text, orderDate: '2020-05-03' });
+    expect(entries[1]).not.toHaveProperty('date');
+  });
+
+  it.each<[what: string, cell: (chars: number) => string]>([
+    ['spaces where the year should be', (chars) => `Q1,${' '.repeat(chars)}x`],
+    ['quarter after quarter', (chars) => 'Q1, '.repeat(chars / 4)],
+  ])(
+    'are read in time that grows with the cell: %s',
+    (_, cell) => {
+      expectLinear((chars) => {
+        const bytes = csv([
+          WITHDRAWN_HEADER,
+          ['Dated', '', '2-May-2020', 'Other'],
+          ['Undated', '', cell(chars), 'Other'],
+        ]);
+        return () => parseLogSheet(bytes, WITHDRAWN, TODAY);
+      });
+    },
+    0,
+  );
+
+  it('do not come from another sheet', () => {
+    const [bulk] = realEntries('removed-2016', REMOVED_2016);
+    expect(bulk).not.toHaveProperty('possibleDates');
+    const current = withdrawn(['Dated', '', '2-May-2020', 'Other'], ['Last', '', '', 'Other']);
+    const archived = withdrawn(['Old', '', '1-May-2019', 'Other']);
+    const log = new ChangeLog([WITHDRAWN, WITHDRAWN_ARCHIVE], [current, archived]);
+    expect(possible(log.entries)).toMatchObject({ Last: { to: '2020-05-02' } });
+  });
+});
+
+describe('spans of days', () => {
+  const MAY = { from: '2020-05-01', to: '2020-05-31' };
+
+  it.each<[other: DaySpan, before: boolean, after: boolean]>([
+    [{ from: '2020-06-01', to: '2020-06-30' }, true, false],
+    [{ from: '2020-06-01' }, true, false],
+    [{ from: '2020-05-31' }, false, false],
+    [{ from: '2020-05-10', to: '2020-05-10' }, false, false],
+    [{ to: '2020-05-01' }, false, false],
+    [{ to: '2020-04-30' }, false, true],
+    [{}, false, false],
+  ])('May ends before %j: %s, and the other way round: %s', (other, before, after) => {
+    expect(endsBefore(MAY, other)).toBe(before);
+    expect(endsBefore(other, MAY)).toBe(after);
+  });
+});
+
 describe('a log sheet that is turned down', () => {
   const noHeader = csv([
     ['Title', 'ISSN', 'Date'],
@@ -356,6 +509,7 @@ describe('ChangeLog', () => {
     expect(log.entries).toHaveLength(11 + 18 + 6);
     expect(dates).toEqual(dates.toSorted().reverse());
     expect(log.through).toBe('2026-12-21');
+    expect(log.since).toBe('2014-05-11');
     expect(log.entries.at(-1)?.orderDate).toBe('2014-05-11');
   });
 

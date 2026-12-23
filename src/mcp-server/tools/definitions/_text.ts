@@ -74,7 +74,7 @@ export function blockquote(text: string): string {
     .join('\n');
 }
 
-/** The closing line of a page that has another one after it. */
+/** The end of a page that has another one after it: a blank line, then the cursor. */
 export function nextPage(cursor: string | undefined): string[] {
-  return cursor === undefined ? [] : [labeled('Next page', `cursor \`${cursor}\``)];
+  return cursor === undefined ? [] : ['', labeled('Next page', `cursor \`${cursor}\``)];
 }
