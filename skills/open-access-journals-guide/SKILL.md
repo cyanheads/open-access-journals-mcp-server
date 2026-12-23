@@ -4,7 +4,7 @@ description: Use with oajournals_* tools to vet journals in a reference list, in
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
@@ -25,12 +25,14 @@ The Directory of Open Access Journals (DOAJ) lists fully open-access, peer-revie
 - Read `deferred` and `invalid_issns` first: those inputs were not checked. Send deferred entries again.
 - Repeat anything `undetermined`. A source could not be read, so an earlier listing or a withdrawal is still possible.
 - If only an ISSN was given, check again with the title. The logs may hold the journal under its other ISSN.
+- On `title_unmatched`, check whether the title was abbreviated, as in most citation styles: abbreviations are not expanded. Send the full title or an ISSN. `candidates` holds journals with similar or shorter titles, which are suggestions and not matches: compare publisher and ISSNs.
+- `continued` means a listed journal replaced this one. Report it as listed under its successor, named in `journal`, or in `candidates` when there are several.
 - Never report an unlisted journal as predatory or low quality. Listing is by application, and subscription and hybrid journals are never eligible.
 
 **Before reporting a withdrawal**
 
 - Quote the reason as written. Some reasons concern publishing practice; others are a closed journal, a dead website, or a missed reapplication deadline, as for the 2,859 journals removed on 9 May 2016.
-- Check for a current listing: `listed` with past withdrawals means the journal came back, `candidates` can hold the same title under other ISSNs, and `listed_now: false` in `oajournals_list_changes` covers only the ISSNs on that log entry.
+- Check for a current listing: `listed` with past withdrawals means the journal came back, unless `guidance` says the withdrawal is for an ISSN not on its record, which can be another journal. `candidates` can hold the same title under other ISSNs, and `listed_now: false` in `oajournals_list_changes` covers only the ISSNs on that log entry.
 - Credit DOAJ and link the sheet given as the source.
 
 **Before treating two records as one journal**
@@ -68,19 +70,20 @@ For a reference list or a CV: collect every ISSN and title, send them all to `oa
 
 ## Workflows
 
-**Choosing where to submit.** For a specific research topic start with `oajournals_find_venues`, which looks at what journals publish. Use `oajournals_search_journals` when the need is a policy (fees, license, language, speed) within a broad subject: journal records hold only a title, a few keywords, and broad subjects, so narrow topic words find little there. Read the shortlist with `oajournals_check_journals` and full detail for author instructions, fee pages, self-archiving, and waivers before recommending one.
+**Choosing where to submit.** For a specific research topic start with `oajournals_find_venues`, which looks at what journals publish. Use `oajournals_search_journals` when the need is a policy (fees, license, language, speed) within a broad subject: journal records hold only a title, a few keywords, and broad subjects, so narrow topic words find little there. Before recommending one, read its author instructions, fee pages, self-archiving, and waivers: set `detail: full` on `oajournals_search_journals`, or on `oajournals_check_journals` for venues found by topic. `policy.record_updated` is the day the record was last edited, not proof that the fees were confirmed then.
 
-**Auditing withdrawals over a period.** List them by date with `oajournals_list_changes`, narrow by words in the reason, and group the reasons before summarizing. Rows whose date could not be read are left out by a date filter, and the notice counts them.
+**Auditing withdrawals over a period.** List them by date with `oajournals_list_changes`, narrow by words in the reason, and group the reasons before summarizing. Rows whose date could not be read are left out by a date filter, and the notice counts those that could fall in the window.
 
 **Profiling a country.** Call `oajournals_summarize_journals` once for each grouping of interest. Group by currency before quoting a median fee: a median in one currency covers only the journals that quote it. For recent growth, use `oajournals_search_journals` with `country` and `added_since`, which finds the journals still listed. The summary comes from a file that can be a month old, so its totals can differ from a live search.
 
-**A reproducible literature search.** An author's country is not a field. Run one search with the place names in `query`, joined with `OR`, and one with them in `affiliation`, sort both by `id`, page both to the end, and merge by `record_url`: many articles have no `doi`, so a merge by DOI drops or collapses them. Then look for repeats by DOI among those that have one, and by title. Report `index_query` and `searched_at` with the counts.
+**A reproducible literature search.** An author's country is not a field. Run one search with the place names in `query`, joined with `OR`, and one with them in `affiliation`, sort both by `id`, page both to the end, and merge by `record_url`: many articles have no `doi`, so a merge by DOI drops or collapses them. Then look for repeats by DOI among those that have one, and by title. Report `index_query` and `searched_at` with the counts. To update the search later, repeat its inputs with `added_since` set to the date of `searched_at`, and drop repeats by `record_url`. Changed or returned articles keep their first date and are not found this way.
 
-**An author's open-access articles.** Search articles by ORCID iD, not by name alone, since one person appears under several forms and several people share a form. Then check the journals' ISSNs with full detail for license and self-archiving terms. If a journal offers several licenses, the article's own license has to be read at the source.
+**An author's open-access articles.** Search by `orcid` first, since one person appears under several name forms and several people share one. Only about one article in eight records any ORCID iD, so also search by family name in `author` together with `affiliation`, and keep a row only when `matched_authors` names the right person. Say the list can be incomplete. Then check the journals' ISSNs with full detail for license and self-archiving terms. If a journal offers several licenses, the article's own license has to be read at the source.
 
 ## Query text
 
 - Words are joined by AND. Put a phrase in quotes.
 - `OR` and `NOT` work in capitals and join neighboring terms only: `malaria brazil OR peru` means malaria, and either country. Parentheses are ignored.
-- There is no stemming, so write the variants: `mangrove OR mangroves`.
+- There is no stemming and no wildcard, so write the variants: `mangrove OR mangroves`. A hyphen before a word does not exclude it.
+- In article search, tags that publishers left in the text are indexed as words: write `CO2 OR "CO sub 2"`, and expect a phrase to miss a text with a tag inside it.
 - Read `query_read_as` to confirm how the text was understood before reporting a count.

@@ -109,7 +109,7 @@ This server registers no resources or prompts. Its root `skills/` tree is served
 - **One deadline per call.** `callDeadline(ctx, getClock())` is 45 s from `ctx.timestamp`. File waits, queueing, retries, and body reads all spend from it.
 - **Files stay in memory.** `FileStore` (`src/services/files/file-store.ts`) loads the journal CSV and the sheets on first use. A read after 24 h (CSV) or 6 h (live sheets) checks for a newer copy, and the archived log is read once. A failed or rejected refresh keeps the last good copy, and a first journal CSV needs 10,000 rows. These requests don't go through the pacer.
 - **Every body has a size limit.** `readBody()` (`src/services/http/body.ts`) stops an API answer at 16 MB and a file at 130 MB. Don't read an upstream body with `.text()` or `.json()`.
-- **Caller-sized work is bounded.** Count what an input can expand to before looping over it, avoid patterns that backtrack, and yield to other calls in a long loop (`checkJournals` does after every 20 answers).
+- **Caller-sized work is bounded.** Count what an input can expand to before looping over it, avoid patterns that backtrack, and yield to other calls in a long loop (`checkJournals` does every 20 entries, while reading them and while answering).
 - **Faked in tests:** only `fetch` and the clock, through `initServices({ fetch, now })`. `leastJournals: 1` admits a small journal CSV.
 - **A miss must be a real miss.** ISSN lookups carry control ISSNs, so a renamed upstream field fails the call instead of reading as "not listed". A source that wasn't read yields `undetermined`, never `not_listed`.
 
@@ -122,9 +122,10 @@ The `_*.ts` files beside the tools hold what several of them share. Use them ins
 | `_schemas.ts` | Lenient inputs (`blankAsUnset`, `numberInput`, `booleanInput`, `listInput`, `namesInput`) and the policy filters |
 | `_counts.ts` | `countLimit()` for `limit` and `sample`: the cap, the notice, the clamp counter |
 | `_cursor.ts` | Cursor encoding, bound to a hash of the inputs |
-| `_live-search.ts` | What the live-search tools share: subjects, default sort, order wording, cursor steps |
-| `_journal-row.ts`, `_article-row.ts` | Output schemas and Markdown for the row types |
+| `_live-search.ts` | What the live-search tools share: the journal file read, subjects, default sort, order wording, cursor steps |
+| `_journal-row.ts`, `_article-row.ts` | Output schemas and Markdown for the row types. `_journal-row.ts` also holds the `detail` input |
 | `_applied-filters.ts` | The `filters_applied` field |
+| `_notices.ts` | `writeNotice()`: joins the notice fragments that apply, or sets none |
 | `_text.ts` | `format()` helpers for third-party text, links, and absent values. They escape Markdown and write characters that show nothing as numeric references |
 
 A value DOAJ doesn't record stays absent in `structuredContent` and reads "not recorded" in `content[]`, never `false` or `0`.
@@ -140,7 +141,7 @@ const ServerConfigSchema = z.object({
   clampLimits: z
     .stringbool()
     .default(true)
-    .describe('Apply a count above its cap as the cap, with a notice. …'),
+    .describe("What to do when limit or sample is above a tool's maximum. …"),
 });
 
 let parsed: ServerConfig | undefined;
@@ -150,7 +151,7 @@ export function getServerConfig(): ServerConfig {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names, so errors name the variable (`OAJOURNALS_CLAMP_LIMITS`), not the path (`clampLimits`). `setup()` reads the config, so an invalid value stops the server at startup. The count schemas read it lazily (`z.lazy`), so importing a definition never touches the environment. `false` advertises each count's cap as a strict maximum and rejects larger values.
+`parseEnvConfig` maps Zod schema paths → env var names, so errors name the variable (`OAJOURNALS_CLAMP_LIMITS`), not the path (`clampLimits`). An empty value and a whole-value `${…}` placeholder (what a plugin host forwards for an option left blank) read as unset. `setup()` reads the config, so an invalid value stops the server at startup. The count schemas read it lazily (`z.lazy`), so importing a definition never touches the environment. `false` advertises each count's cap as a strict maximum and rejects larger values.
 
 For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment.
 
@@ -261,6 +262,11 @@ src/
     index-api/                          # DOAJ search API
       index-service.ts                  # Pacer, retry, failures, result pages, samples, identifier batches
       query-text.ts                     # Caller words → quoted Lucene terms
+      caller-text.ts                    # Repairs to caller text, wildcards
+      name-spellings.ts                 # Spellings of a publisher or affiliation
+      markup.ts                         # Deposited article text → plain text
+      markup-tokens.ts                  # Character references, what is a tag
+      mathml.ts                         # A formula on one line
       paging.ts                         # Sorts, cursor positions, URLs
       batches.ts                        # ISSN and DOI batches, control ISSNs
       records.ts                        # Zod schemas for upstream records
@@ -273,7 +279,8 @@ src/
       csv-bytes.ts                      # CSV reader over bytes
       title-index.ts                    # Lookups by key and title words
       snapshot-types.ts                 # Row and subject types
-    journals/                           # check, check-decision, filters, summary, venues, vocabulary, identifiers
+      subject-path.ts                   # Levels of a subject path
+    journals/                           # check, check-decision, describe-journal, filters, summary, venues, vocabulary, identifiers, issn-groups
     reference/
       topics.ts                         # What oajournals_list_reference returns
     http/                               # Per-call deadline, request turns, body size limit, TTL cache, User-Agent
@@ -310,7 +317,7 @@ Two skill trees live at the project root, written for different readers:
 
 Development skills are modular instructions. Read them directly when a task matches — e.g., `framework-skills/add-tool/SKILL.md` when adding a tool. `bun run list-skills` prints the full registry. Their directory is deliberately not `skills/`: Claude Code and Codex auto-load a plugin's root `skills/`, so a server that ships `.claude-plugin/` or `.codex-plugin/` would hand them to every agent that installs it.
 
-A published skill in root `skills/` reaches plugin installs and the `.mcpb` bundle as-is, ships in the npm package and the Docker image, and reaches MCP clients when the server opts in with `createApp({ skills: 'skills' })`. `lint:packaging` validates the tree.
+A published skill in root `skills/` reaches plugin installs and the `.mcpb` bundle as-is, ships in the npm package and the Docker image, and reaches MCP clients when the server opts in with `createApp({ skills: 'skills' })`. `lint:packaging` validates the tree. This server publishes one, `open-access-journals-guide` (where ISSNs and other inputs come from, and the checks to make before reporting a result), and serves it over MCP. When a tool change alters behavior the skill describes, update the skill and bump its `metadata.version` in the same change.
 
 **Agent skill directory:** Copy `framework-skills/` into the directory your agent discovers (Claude Code: `.claude/skills/`, others: equivalent). Skills then load as context without referencing `framework-skills/` paths. After framework updates, run the `maintenance` skill — Phase B re-syncs the agent directory.
 
