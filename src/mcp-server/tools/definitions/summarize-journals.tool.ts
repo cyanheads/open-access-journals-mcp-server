@@ -207,10 +207,10 @@ export const summarizeJournalsTool = tool(NAME, {
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A publisher holds no letter or digit.',
+      when: 'A publisher or institution holds no letter or digit.',
       retryable: false,
       thrownBy: 'service',
-      recovery: 'Give each publisher as at least one word of its name.',
+      recovery: 'Give each publisher or institution as at least one word of its name.',
     },
     {
       reason: 'invalid_cursor',
@@ -272,6 +272,10 @@ export const summarizeJournalsTool = tool(NAME, {
       ...filters.notices,
       overall.journals === 0 &&
         `No listed journal meets every filter. Drop one of: ${filters.clauses.map((clause) => clause.input).join(', ')}.`,
+      overall.journals === 0 &&
+        input.publisher !== undefined &&
+        input.institution === undefined &&
+        'Universities and societies that publish through another publisher are recorded under institution rather than publisher. Try institution.',
       !groupBy.includes('currency') &&
         overall.apc_journals < overall.apc &&
         `Journals that charge an APC but quote no price in ${currency}: ${overall.apc - overall.apc_journals} of ${overall.apc}. The median leaves them out. Group by currency to see the others.`,

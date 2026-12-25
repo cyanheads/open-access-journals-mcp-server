@@ -5,6 +5,7 @@
  * @module tests/services/index-api/index-service.search.test
  */
 
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   createIndexService,
@@ -34,6 +35,7 @@ import {
   type RawRecord,
   type SearchAnswer,
 } from '../../helpers/fixtures.js';
+import { serveWeighted } from '../../helpers/oversized.js';
 import { type SimulatedIndex, simulateIndex, sparseRecord } from '../../helpers/simulated-index.js';
 import { hostRoute, inTurn, useUpstream } from '../../helpers/upstream.js';
 
@@ -533,11 +535,23 @@ describe('the pages asked of the index', () => {
     expect(index.seen.map(({ page, pageSize }) => [page, pageSize])).toEqual([
       [1, 50],
       [2, 50],
-      [3, 50],
+      [6, 20],
     ]);
     expect(new Set(index.seen.map(({ url }) => new URL(url).searchParams.get('pageSize')))).toEqual(
-      new Set(['50']),
+      new Set(['50', '20']),
     );
+  });
+
+  it('fetches aligned offset pages directly without re-fetching earlier rows', async () => {
+    const index = serve(riceJournals(30));
+    const plan = planFor('journals', 'fastest', 'rice');
+    const first = await readPage(plan, { limit: 10 });
+    expect(first.next).toEqual({ k: 10 });
+    await readPage(plan, { from: { position: first.next!, total: first.total }, limit: 10 });
+    expect(index.seen.map(({ page, pageSize }) => [page, pageSize])).toEqual([
+      [1, 10],
+      [2, 10],
+    ]);
   });
 
   it('retries one page of a list without reading the others again', async () => {
@@ -551,5 +565,104 @@ describe('the pages asked of the index', () => {
     const page = await readPage(planFor('journals', 'id'), { limit: 80 });
     expect(new Set(idsOf(page.records)).size).toBe(80);
     expect(index.seen.map((request) => request.page)).toEqual([1, 2]);
+  });
+});
+
+describe('adaptive page halving past the 16 MB body cap', () => {
+  it('halves pageSize on overflow and keeps the reduced cap for the rest of the call', async () => {
+    const records = riceJournals(15);
+    // First 5 records are ~7.5 MB each (like García Márquez): size 10 and 5 overflow, size 2 fits.
+    const heavy = new Set(idsOf(inOrder.added_newest(records).slice(0, 5)));
+    const index = serveWeighted(upstream, records, (record) =>
+      heavy.has(record.id) ? 7_500_000 : 2_000,
+    );
+    const page = await readPage(planFor('journals', 'added_newest', 'rice'), { limit: 10 });
+    expect(idsOf(page.records)).toEqual(idsOf(inOrder.added_newest(records).slice(0, 10)));
+    expect(page).toMatchObject({ stopped: 'full', total: 15 });
+    expect(page.next).toBeDefined();
+    // 10 (overflow) -> 5 (overflow) -> 2 (ok) -> 4 more pages of 2 = 7 requests total.
+    expect(index.seen.map(({ page: p, pageSize }) => [p, pageSize])).toEqual([
+      [1, 10],
+      [1, 5],
+      [1, 2],
+      [2, 2],
+      [3, 2],
+      [4, 2],
+      [5, 2],
+    ]);
+  });
+
+  it.each(['added_newest', 'best_match', 'id', 'newest'] as const)(
+    'walks across halved pages in %s order with no skips or duplicates',
+    async (sort) => {
+      const records = Array.from({ length: 24 }, (_, index) =>
+        sparseRecord(
+          index,
+          {
+            keywords: ['rice'],
+            month: String(12 - (index % 12)),
+            title: index % 3 === 0 ? `Rice ${index}` : `Journal ${index}`,
+            year: String(2026 - Math.floor(index / 12)),
+          },
+          second(Math.floor(index / 3)),
+        ),
+      );
+      // Every record weighs 6 MB: max 2 records fit under 16 MB.
+      serveWeighted(upstream, records, () => 6_000_000);
+      const plan = planFor('journals', sort, 'rice');
+      const pages = await walk(plan, { limit: 7 });
+      const read = idsIn(pages);
+      expect(read).toHaveLength(24);
+      expect(new Set(read).size).toBe(24);
+      if (sort !== 'newest') {
+        expect(read).toEqual(idsOf(inOrder[sort](records)));
+      }
+      expect(pages.at(-1)?.stopped).toBe('end');
+      expect(pages.at(-1)).not.toHaveProperty('next');
+    },
+  );
+
+  it('scopes CHECKED_PAGES to check !== undefined so halved unchecked pages fill limit', async () => {
+    const records = riceJournals(25);
+    // Every record weighs 7 MB -> halves to pageSize 2, requiring 10 successful pages to fill limit 20.
+    const index = serveWeighted(upstream, records, () => 7_000_000);
+    const page = await readPage(planFor('journals', 'id', 'rice'), { limit: 20 });
+    expect(idsOf(page.records)).toEqual(idsOf(inOrder.id(records).slice(0, 20)));
+    expect(page.stopped).toBe('full');
+    expect(page.next).toBeDefined();
+    expect(index.seen.length).toBeGreaterThan(8);
+  });
+
+  it('returns a partial page with stopped: deadline and a resumable cursor when time runs out after reading rows', async () => {
+    const records = riceJournals(25);
+    serveWeighted(upstream, records, () => 7_000_000);
+    const plan = planFor('journals', 'id', 'rice');
+    // Limit 20 halves 20 -> 10 -> 5 -> 2 (3 overflows + pages at 500 ms gap): budget 3,200 ms finishes a few pages then runs out.
+    const first = await clock.settle(
+      service.search(plan, { limit: 20 }, startCall({ budgetMs: 3_200 })),
+    );
+    expect(first.stopped).toBe('deadline');
+    expect(first.records.length).toBeGreaterThan(0);
+    expect(first.records.length).toBeLessThan(20);
+    expect(first.next).toBeDefined();
+
+    // Resuming from the partial page's cursor completes the list with zero skips or duplicates.
+    if (!first.next) throw new Error('Expected next position.');
+    const rest = await walk(plan, {
+      from: { position: first.next, total: first.total },
+      limit: 20,
+    });
+    expect([...idsOf(first.records), ...idsIn(rest)]).toEqual(idsOf(inOrder.id(records)));
+  });
+
+  it('fails with non-retryable record_too_large when a single record exceeds 16 MB', async () => {
+    const records = riceJournals(5);
+    const index = serveWeighted(upstream, records, () => 17_000_000);
+    await expect(readPage(planFor('journals', 'id', 'rice'), { limit: 4 })).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'record_too_large', retryable: false },
+    });
+    // Halves 4 -> 2 -> 1 and fails once at pageSize 1 with no withRetry loop.
+    expect(index.seen.map(({ pageSize }) => pageSize)).toEqual([4, 2, 1]);
   });
 });

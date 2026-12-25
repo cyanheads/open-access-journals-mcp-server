@@ -34,6 +34,7 @@ export interface JournalSnapshot {
 /** The columns read, by the name in the file's header row. */
 const COLUMNS = {
   title: 'Journal title',
+  homepage: 'Journal URL',
   recordUrl: 'URL in DOAJ',
   alternativeTitle: 'Alternative title',
   printIssn: 'Journal ISSN (print version)',
@@ -41,6 +42,7 @@ const COLUMNS = {
   languages: 'Languages in which the journal accepts manuscripts',
   publisher: 'Publisher',
   country: 'Country of publisher',
+  institution: 'Other organisation',
   licenses: 'Journal license',
   authorKeepsCopyright: 'Author holds copyright without restrictions',
   reviewProcess: 'Review process',
@@ -343,6 +345,8 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
     const country = fields.text('country');
     const hasOtherCharges = fields.flag('hasOtherCharges');
     const hasWaiver = fields.flag('hasWaiver');
+    const homepage = fields.text('homepage');
+    const institution = fields.text('institution');
     const latestAdded = fields.instant('latestArticleAdded');
     const publisher = fields.text('publisher');
     const updatedAt = fields.instant('updatedAt');
@@ -372,6 +376,8 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
       ...(hasApc !== undefined && { hasApc }),
       ...(hasOtherCharges !== undefined && { hasOtherCharges }),
       ...(hasWaiver !== undefined && { hasWaiver }),
+      ...(homepage && { homepage: detach(homepage) }),
+      ...(institution && { institution: pool.keep(institution) }),
       ...(publisher && { publisher: pool.keep(publisher) }),
       ...(updatedAt && { updatedOn: pool.keep(updatedAt.slice(0, 10)) }),
       ...(weeksToPublication !== undefined && { weeksToPublication }),

@@ -10,7 +10,8 @@ import type { SearchQuery } from '@/services/index-api/paging.js';
 import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
 import { startCall, type TestCallOptions } from '../../helpers/call-context.js';
 import { useFakeClock } from '../../helpers/fake-clock.js';
-import type { RawRecord } from '../../helpers/fixtures.js';
+import type { RawRecord, SearchAnswer } from '../../helpers/fixtures.js';
+import { oversizedResponse, serveWeighted } from '../../helpers/oversized.js';
 import { simulateIndex, sparseRecord } from '../../helpers/simulated-index.js';
 import { hang, hostRoute, useUpstream } from '../../helpers/upstream.js';
 
@@ -181,5 +182,74 @@ describe('a topic too long to send', () => {
       data: { input: 'topic', reason: 'query_too_long' },
     });
     expect(upstream.calls).toEqual([]);
+  });
+});
+
+describe('adaptive page halving in sampleArticles', () => {
+  it('halves page 1 on overflow and reads remaining pages at the reduced cap', async () => {
+    const records = articles(30);
+    // Records 0..4 weigh 5 MB each (25 MB > 16 MB), so page 1 halves until <= 3 heavy records fit.
+    const heavy = new Set(idsOf(records.slice(0, 5)));
+    const index = serveWeighted(upstream, records, (record) =>
+      heavy.has(record.id) ? 5_000_000 : 1_000,
+    );
+    const result = await sample(30);
+    expect(idsOf(result.records)).toEqual(idsOf(records));
+    expect(result).toMatchObject({ cutShort: false, total: 30 });
+    expect(index.seen[0]?.pageSize).toBe(30);
+    expect(index.seen.some(({ pageSize }) => pageSize < 30)).toBe(true);
+  });
+
+  it('splits a later overflowing page cleanly without losing articles', async () => {
+    const records = articles(150);
+    // Page 1 (0..49) and page 2 (50..99) are light; page 3 (100..149) has 4 records of 7 MB each.
+    const heavy = new Set(idsOf(records.slice(100, 104)));
+    const index = serveWeighted(upstream, records, (record) =>
+      heavy.has(record.id) ? 7_000_000 : 1_000,
+    );
+    const result = await sample(150);
+    expect(idsOf(result.records)).toEqual(idsOf(records));
+    expect(result).toMatchObject({ cutShort: false, total: 150 });
+    expect(index.seen.slice(0, 2).map(({ page, pageSize }) => [page, pageSize])).toEqual([
+      [1, 50],
+      [2, 50],
+    ]);
+  });
+
+  it('fails with non-retryable record_too_large when a single article exceeds 16 MB', async () => {
+    const records = articles(10);
+    const index = serveWeighted(upstream, records, () => 17_000_000);
+    await expect(sample(4)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'record_too_large', retryable: false },
+    });
+    expect(index.seen.map(({ pageSize }) => pageSize)).toEqual([4, 2, 1]);
+  });
+
+  it('keeps the unbroken prefix when a halved later page runs out of time', async () => {
+    const records = articles(150);
+    const heavy = new Set(idsOf(records.slice(100, 108)));
+    const index = simulateIndex(records);
+    let page3HalfCalls = 0;
+    upstream.route(
+      hostRoute('doaj.org', async (request) => {
+        const answer = index.respond(request);
+        if (answer.status !== 200) return answer;
+        const parsed = (await answer.clone().json()) as SearchAnswer;
+        const bytes = parsed.results.reduce(
+          (sum, record) => sum + (heavy.has(record.id) ? 7_000_000 : 1_000),
+          0,
+        );
+        if (bytes > 16_000_000) return oversizedResponse();
+        const pageSize = Number(new URL(request.url).searchParams.get('pageSize'));
+        if (pageSize < 50 && ++page3HalfCalls >= 2) return hang(request);
+        return answer;
+      }),
+    );
+    const result = await sample(150, { budgetMs: 8_000 });
+    expect(result.cutShort).toBe(true);
+    // Page 1 (50) + page 2 (50) + at least the first halved chunk of page 3.
+    expect(result.records.length).toBeGreaterThan(100);
+    expect(idsOf(result.records)).toEqual(idsOf(records.slice(0, result.records.length)));
   });
 });

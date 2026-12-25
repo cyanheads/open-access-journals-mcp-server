@@ -11,7 +11,7 @@ import type { IndexCall } from '@/services/index-api/index-service.js';
 import { type ArticleInclude, toArticleRow } from '@/services/index-api/mappers.js';
 import { PAGE_SIZE } from '@/services/index-api/paging.js';
 import {
-  composeQuery,
+  composeQueryClause,
   parseQueryText,
   TEXT_FIELDS,
   textCondition,
@@ -86,31 +86,31 @@ const yearInput = () =>
 export const searchArticlesTool = tool(NAME, {
   title: 'Search articles or look up DOIs',
   description:
-    "Search articles in the Directory of Open Access Journals (DOAJ) by topic, title, author, ORCID iD, author affiliation, journal ISSN, subject, publisher country, year, and date added, or look up a list of DOIs, with links to the free full text. Depositing articles is optional for journals, so a missing DOI does not mean the article is paywalled or its journal unlisted; check the journal's ISSN with oajournals_check_journals. Words are not stemmed: join variants with OR. A search states the exact query and time it ran, so it can be reported and repeated, and added_since finds what was added after it.",
+    "Search articles in the Directory of Open Access Journals (DOAJ) by topic, title, author, ORCID iD, author affiliation, journal ISSN, subject, publisher country, year, and date added, or look up a list of DOIs, with links to the free full text. Depositing articles is optional for journals, so a missing DOI does not mean the article is paywalled or its journal unlisted; check the journal's ISSN with oajournals_check_journals. Retractions are not marked, so check a DOI with Crossref before relying on the article. Words are not stemmed: join variants with OR. A search states the exact query and time it ran, so it can be reported and repeated, and added_since finds what was added after it.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
     query: blankAsUnset(z.string().max(500).optional()).describe(
-      'Words to find in titles, abstracts, and keywords. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "sea level" flood OR flooding NOT tsunami. Tags that publishers left in the text are indexed as words, though results come without them: write CO2 OR "CO sub 2" to find both spellings, and expect a phrase to miss a text with a tag inside it, such as an italic species name. About 30 words fit, fewer beside long filters or in a non-Latin script.',
+      'Words to find in titles, abstracts, and keywords. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "sea level" flood OR flooding NOT tsunami. Accents count in keywords, so join accented and plain spellings with OR for non-English terms (saude OR saúde). Tags that publishers left in the text are indexed as words, though results come without them: write CO2 OR "CO sub 2" to find both spellings, and expect a phrase to miss a text with a tag inside it, such as an italic species name. About 30 words fit, fewer beside long filters or in a non-Latin script.',
     ),
     title: blankAsUnset(z.string().max(500).optional()).describe(
       'Words to find in the article title alone, written as in query.',
     ),
     author: blankAsUnset(z.string().max(200).optional()).describe(
-      "Author name. Every word must appear among the article's author names, in any order. When the words belong to different people, matched_authors is empty. Names are stored as deposited, often with initials, so a family name alone finds the most.",
+      "Author name. Every word must appear among the article's author names, in any order. Multi-letter initials match across dotted, spaced, and joined forms (P.A., P. A., P A, PA). When the words belong to different people, matched_authors is empty. Names are stored as deposited, often with initials, so a family name alone finds the most.",
     ),
     orcid: blankAsUnset(z.string().max(200).optional()).describe(
       "An author's ORCID iD, bare or as an orcid.org URL. Few articles record one.",
     ),
     affiliation: namesInput(200).describe(
-      'Author affiliations, any of which may match: an institution, city, or country. Each is a phrase, words in order, any case. Accents count here, unlike in the other inputs, so give both spellings: ["Université de Montréal", "Universite de Montreal"]. Either apostrophe finds both, and so do & and "and". Quotes, OR, and NOT have no meaning.',
+      'Author affiliations, any of which may match: an institution, city, or country. Each is a phrase, words in order, any case. Accents count here, so give both spellings: ["Université de Montréal", "Universite de Montreal"]. Either apostrophe finds both, and so do & and "and". Quotes, OR, and NOT have no meaning.',
     ),
     issns: namesInput(MAX_LIST_CHARS).describe(
       'ISSNs of the journals to search, any of which may match, such as 1932-6203. One ISSN per journal is enough.',
     ),
     subject: policyFilterShape.subject,
     country: policyFilterShape.country.describe(
-      "Countries of the journal's publisher, any of which may match, as two-letter codes such as BR or English names. For where the authors work, use affiliation.",
+      "Countries of the journal's publisher, any of which may match, as two- or three-letter ISO 3166-1 codes (BR, BRA), dotted initialisms (U.S.A., U.K.), or English names and common aliases. For where the authors work, use affiliation.",
     ),
     year_from: yearInput().describe('Earliest publication year, that year included.'),
     year_to: yearInput().describe('Latest publication year, that year included.'),
@@ -121,7 +121,7 @@ export const searchArticlesTool = tool(NAME, {
       `DOIs to look up, bare or as doi.org URLs. Combine only with include: limit and sort do not apply, and every match is returned in the order given. One call looks up ${LOOKUP_CAP} distinct DOIs and names the rest in deferred_dois.`,
     ),
     include: listInput(z.array(z.enum(INCLUDES)).optional()).describe(
-      'More fields for each article. abstract and keywords: as plain text. authors: every author, with ORCID iD and affiliations.',
+      'More fields for each article. abstract and keywords: as plain text. authors: every author in author_details (with ORCID iD and 1-based affiliation_numbers) plus the distinct article-level affiliations list.',
     ),
     sort: blankAsUnset(z.enum(SORTS).optional()).describe(
       'best_match: articles with every term of query in the title first; the default with query. newest: latest publication month first, up to 1,000 articles; the default without. added_newest: newest in DOAJ first. id: a fixed order that reaches every match, for complete lists.',
@@ -155,7 +155,11 @@ export const searchArticlesTool = tool(NAME, {
   }),
 
   enrichment: {
-    total: z.number().describe('Articles that match, on all pages. In a DOI lookup, those found.'),
+    total: z
+      .number()
+      .describe(
+        'Articles that match, on all pages. With author, orcid, or affiliation, this count also includes articles where no single author meets every word or filter. In a DOI lookup, those found.',
+      ),
     order_applied: z.string().describe('Order of the articles.'),
     filters_applied: appliedFiltersSchema,
     searched_at: z.string().describe('When the search ran, as an ISO 8601 UTC time.'),
@@ -233,6 +237,15 @@ export const searchArticlesTool = tool(NAME, {
       thrownBy: 'service',
       recovery:
         'Repeat the call once. If it fails again, use fewer or simpler words in the text inputs.',
+    },
+    {
+      reason: 'record_too_large',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'A single DOAJ article record exceeded the 16 MB answer limit.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'A single article record exceeded the 16 MB limit. Narrow the filters or choose another sort order to skip it; lowering limit will not help.',
     },
     {
       reason: 'query_too_long',
@@ -314,7 +327,7 @@ export const searchArticlesTool = tool(NAME, {
     const readText = (name: 'query' | 'title') => {
       const text = input[name];
       if (text === undefined) return;
-      const parsed = parseQueryText(text);
+      const parsed = parseQueryText(text, name === 'title' ? { literalAndOr: true } : undefined);
       if (parsed) return parsed;
       throw ctx.fail('invalid_query', `${name} "${text}" leaves no word to search for.`);
     };
@@ -324,9 +337,7 @@ export const searchArticlesTool = tool(NAME, {
 
     const filters = resolveArticleFilters(input, await subjectsFor(subject, call));
     const clauses = [
-      ...(title
-        ? [{ clause: composeQuery(title, [TEXT_FIELDS.articles.title]), input: 'title' }]
-        : []),
+      ...(title ? [composeQueryClause(title, [TEXT_FIELDS.articles.title], 'title')] : []),
       ...filters.clauses,
     ];
     const {
@@ -345,6 +356,10 @@ export const searchArticlesTool = tool(NAME, {
       call,
     );
     const { matching } = filters;
+    const articles = found.records.map((record) => toArticleRow(record, { include, matching }));
+    const unmatchedAuthors = matching
+      ? articles.filter((article) => article.matched_authors?.length === 0).length
+      : 0;
     const readAs = [query?.readAs, title && `title: ${title.readAs}`].filter(Boolean).join('; ');
     ctx.enrich({
       total: found.total,
@@ -390,16 +405,20 @@ export const searchArticlesTool = tool(NAME, {
         (conditions.length > 1
           ? `No article meets every condition. Drop one of: ${conditions.join(', ')}.`
           : `Call oajournals_search_journals with the same ${plain} to see which journals are listed there.`),
+      unmatchedAuthors > 0 &&
+        `${unmatchedAuthors} of ${articles.length} ${articles.length === 1 ? 'article' : 'articles'} on this page ${unmatchedAuthors === 1 ? 'has' : 'have'} no single author matching every word or filter (matched_authors is empty); total counts such articles too.`,
+      found.stopped === 'deadline' &&
+        `Returned ${articles.length} of ${page.count} articles requested before time ran out. Continue with next_cursor.`,
       found.stopped === 'window' && WINDOW_NOTICE,
     ]);
 
     ctx.log.info('Searched articles', {
-      returned: found.records.length,
+      returned: articles.length,
       sort,
       total: found.total,
     });
     return {
-      articles: found.records.map((record) => toArticleRow(record, { include, matching })),
+      articles,
       ...nextCursor(hash, found),
     };
   },

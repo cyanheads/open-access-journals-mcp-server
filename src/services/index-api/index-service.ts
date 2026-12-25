@@ -11,6 +11,7 @@ import {
   JsonRpcErrorCode,
   McpError,
   rateLimited,
+  requestCancelled,
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
@@ -63,6 +64,13 @@ import {
   SearchEnvelopeSchema,
 } from './records.js';
 
+/** Pacer limits shared across all callers of the live index. */
+const PACER_MIN_START_GAP_MS = 500;
+const PACER_MAX_CONCURRENT = 4;
+const PACER_COOLDOWN_BASE_MS = 5_000;
+const PACER_COOLDOWN_MAX_MS = 60_000;
+/** Optional side reads hold at most one slot so primary requests keep at least three. */
+const MAX_CONCURRENT_SIDE_READS = 1;
 /** One attempt, body included. */
 const ATTEMPT_MS = 15_000;
 const RETRIES = 2;
@@ -96,7 +104,11 @@ export interface IndexCall {
 
 /** The `data.reason` of every failure this service states. A tool declares those it can meet. */
 export type IndexFailureReason =
-  'query_too_long' | 'rate_limited' | 'upstream_rejected' | 'upstream_unavailable';
+  | 'query_too_long'
+  | 'rate_limited'
+  | 'record_too_large'
+  | 'upstream_rejected'
+  | 'upstream_unavailable';
 
 interface RecordOf {
   articles: ArticleRecord;
@@ -125,9 +137,10 @@ export interface ResultPage<R> {
   rowsRead: number;
   /**
    * `full`: the page holds `limit` rows. `end`: the list is over. `read_limit`:
-   * the most pages one call reads. `window`: later rows can't be reached.
+   * the most pages one call reads when `check` is set. `deadline`: the call ran
+   * out of time after reading at least one row. `window`: later rows can't be reached.
    */
-  stopped: 'end' | 'full' | 'read_limit' | 'window';
+  stopped: 'deadline' | 'end' | 'full' | 'read_limit' | 'window';
   total: number;
   /** Set when `check` was used and this call didn't read the whole list. */
   totalIsUpperBound: boolean;
@@ -196,7 +209,7 @@ export interface IndexService {
 /** Why one attempt failed, before it is put in terms a caller can act on. */
 class AttemptError extends Error {
   override readonly name = 'AttemptError';
-  readonly reason: 'defect' | 'upstream_rejected' | 'upstream_unavailable';
+  readonly reason: 'defect' | 'record_too_large' | 'upstream_rejected' | 'upstream_unavailable';
   readonly retry: boolean;
 
   constructor(
@@ -210,6 +223,20 @@ class AttemptError extends Error {
   }
 }
 
+/**
+ * Thrown inside the pacer task for a side-read 429 so the shared pacer does not
+ * close or deepen its global cooldown gate against primary calls.
+ */
+class SideReadRateLimitError extends Error {
+  override readonly name = 'SideReadRateLimitError';
+  readonly retryAfter: number | undefined;
+
+  constructor(retryAfter?: number) {
+    super('DOAJ answered 429 on a side read.');
+    this.retryAfter = retryAfter;
+  }
+}
+
 /** A failure is a value here because some readers keep what they already have. */
 type Answer<T> =
   | { ok: true; value: T }
@@ -218,7 +245,17 @@ type Answer<T> =
       ok: false;
       /** The call ran out of time, whatever `error` says of the last attempt. */
       outOfTime: boolean;
+      /** The upstream response body exceeded {@link MAX_ANSWER_BYTES}. */
+      tooLarge?: boolean;
     };
+
+interface SideReadWaiter {
+  dispatch: () => void;
+  onAbort?: (() => void) | undefined;
+  reject: (error: unknown) => void;
+  shedTimer?: ReturnType<typeof setTimeout> | undefined;
+  signal: AbortSignal;
+}
 
 interface Rows<R> {
   results: R[];
@@ -245,10 +282,22 @@ class LiveIndexService implements IndexService {
   readonly #turns = new WeakMap<Context, Turns>();
   readonly #pacer: Pacer = createPacer({
     name: 'journal-index',
-    minStartGapMs: 500,
-    maxConcurrent: 4,
-    cooldown: { baseMs: 5_000, maxMs: 60_000 },
+    minStartGapMs: PACER_MIN_START_GAP_MS,
+    maxConcurrent: PACER_MAX_CONCURRENT,
+    cooldown: { baseMs: PACER_COOLDOWN_BASE_MS, maxMs: PACER_COOLDOWN_MAX_MS },
   });
+  /** Primary requests waiting in `#pacer` before dispatch, and primaries currently in flight. */
+  #waitingPrimary = 0;
+  #activePrimary = 0;
+  /** Optional side reads currently dispatched through `#pacer` (capped at 1). */
+  #activeSideReads = 0;
+  /** Instant of the most recent request dispatched through `#pacer`, so side reads never jump ahead of a start gap. */
+  #lastStartAt = Number.NEGATIVE_INFINITY;
+  /** Dedicated process-wide pause for side reads after any side-read 429 (5 s–60 s). */
+  #sideReadPausedUntil = 0;
+  readonly #sideReadQueue: SideReadWaiter[] = [];
+  #sideReadTimer: ReturnType<typeof setTimeout> | undefined;
+  #disposed = false;
 
   constructor({ fetch, now }: IndexServiceOptions) {
     this.#fetch = fetch;
@@ -256,6 +305,13 @@ class LiveIndexService implements IndexService {
   }
 
   dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#clearSideReadTimer();
+    for (const entry of this.#sideReadQueue.splice(0, this.#sideReadQueue.length)) {
+      this.#detachSideRead(entry);
+      entry.reject(requestCancelled('The journal-index pacer has been disposed.'));
+    }
     this.#pacer.dispose();
   }
 
@@ -269,38 +325,51 @@ class LiveIndexService implements IndexService {
     let place = toPlace(from?.position);
     let rowsRead = 0;
     let pagesRead = 0;
+    let maxPageSize = PAGE_SIZE;
 
-    const request = async (
+    const pageFrom = (offset: number) =>
+      pageAt(offset, check ? maxPageSize : Math.max(1, limit - records.length), maxPageSize);
+
+    const readFitted = async (
       segment: string,
       bound: string | undefined,
-      page: PageRequest,
+      offset: number,
       signal = call.ctx.signal,
-    ) => {
-      pagesRead++;
-      return unwrap(
-        await this.#ask(
+    ): Promise<{ answer: Answer<Rows<RecordOf[T]>>; drop: number }> => {
+      for (;;) {
+        const page = pageFrom(offset);
+        const answer = await this.#ask(
           {
-            ...page,
+            page: page.page,
+            pageSize: page.pageSize,
             query: continuedQuery(plan, segment, bound),
             signal,
             sort: plan.upstreamSort,
             target: plan.target,
           },
           call,
-        ),
-      );
+        );
+        if (answer.ok) {
+          pagesRead++;
+          return { answer, drop: page.drop };
+        }
+        if (answer.tooLarge && page.pageSize > 1) {
+          maxPageSize = Math.min(maxPageSize, Math.floor(page.pageSize / 2));
+          continue;
+        }
+        return { answer, drop: page.drop };
+      }
     };
-    const pageFrom = (offset: number) =>
-      pageAt(offset, check ? PAGE_SIZE : Math.max(1, limit - records.length));
 
     // The total is the sum over all segments, so a first page starts by reading each one.
     const firstPages = from
       ? []
       : await together(
           call.ctx.signal,
-          plan.segments.map(
-            (segment) => (signal) => request(segment, undefined, pageFrom(0), signal),
-          ),
+          plan.segments.map((segment) => async (signal) => {
+            const { answer } = await readFitted(segment, undefined, 0, signal);
+            return unwrap(answer);
+          }),
         );
     const total = from?.total ?? firstPages.reduce((sum, page) => sum + page.total, 0);
 
@@ -328,13 +397,26 @@ class LiveIndexService implements IndexService {
           ({ bound, skip: offset } = place);
           if (offset >= WINDOW_ROWS) return finish('window');
         }
-        if (!ready && pagesRead >= CHECKED_PAGES) {
+        if (check && !ready && pagesRead >= CHECKED_PAGES) {
           return finish(records.length === limit ? 'full' : 'read_limit');
         }
-        const page = pageFrom(offset);
-        const answer: Rows<RecordOf[T]> = ready ?? (await request(segment, bound, page));
-        const rows = ready ? answer.results : answer.results.slice(page.drop);
-        ready = undefined;
+        let answer: Rows<RecordOf[T]>;
+        let drop = 0;
+        if (ready) {
+          answer = ready;
+          ready = undefined;
+        } else {
+          const read = await readFitted(segment, bound, offset);
+          if (!read.answer.ok) {
+            if (read.answer.outOfTime && records.length > 0) {
+              return finish(records.length === limit ? 'full' : 'deadline');
+            }
+            throw read.answer.error;
+          }
+          answer = read.answer.value;
+          drop = read.drop;
+        }
+        const rows = answer.results.slice(drop);
         for (const row of rows) {
           const kept = check?.(row) ?? true;
           // The page is full and this row is the first of the next one.
@@ -361,37 +443,91 @@ class LiveIndexService implements IndexService {
   ): Promise<ArticleSample> {
     const plan = planSearch('articles', query, 'newest');
     assertSendable(plan);
-    const pageSize = Math.min(PAGE_SIZE, sample);
-    const request = (page: number, signal: AbortSignal) =>
-      this.#ask(
+    let maxPageSize = Math.min(PAGE_SIZE, sample);
+
+    let firstAnswer: Answer<Rows<ArticleRecord>>;
+    for (;;) {
+      firstAnswer = await this.#ask(
         {
-          page,
-          pageSize,
+          page: 1,
+          pageSize: maxPageSize,
           query: plan.indexQuery,
-          signal,
+          signal: call.ctx.signal,
           sort: plan.upstreamSort,
           target: plan.target,
         },
         call,
       );
+      if (firstAnswer.ok || !firstAnswer.tooLarge || maxPageSize === 1) break;
+      maxPageSize = Math.floor(maxPageSize / 2);
+    }
+    const first = unwrap(firstAnswer);
+    const targetRows = Math.min(sample, first.total, WINDOW_ROWS);
+    const ranges: { end: number; start: number }[] = [];
+    if (first.results.length > 0) {
+      for (let start = first.results.length; start < targetRows; start += maxPageSize) {
+        ranges.push({ end: Math.min(start + maxPageSize, targetRows), start });
+      }
+    }
 
-    const first = unwrap(await request(1, call.ctx.signal));
-    const pageCount = Math.ceil(Math.min(sample, first.total, WINDOW_ROWS) / pageSize);
+    const readRange = async (
+      start: number,
+      end: number,
+      signal: AbortSignal,
+    ): Promise<{ cutShort: boolean; results: ArticleRecord[] }> => {
+      const collected: ArticleRecord[] = [];
+      let offset = start;
+      while (offset < end) {
+        const page = pageAt(offset, maxPageSize, maxPageSize);
+        const answer = await this.#ask(
+          {
+            page: page.page,
+            pageSize: page.pageSize,
+            query: plan.indexQuery,
+            signal,
+            sort: plan.upstreamSort,
+            target: plan.target,
+          },
+          call,
+        );
+        if (!answer.ok) {
+          if (answer.tooLarge && page.pageSize > 1) {
+            maxPageSize = Math.min(maxPageSize, Math.floor(page.pageSize / 2));
+            continue;
+          }
+          if (answer.outOfTime) return { cutShort: true, results: collected };
+          throw answer.error;
+        }
+        const slice = answer.value.results.slice(page.drop, page.drop + (end - offset));
+        collected.push(...slice);
+        offset += slice.length;
+        if (offset >= answer.value.total || slice.length === 0) break;
+      }
+      return { cutShort: false, results: collected };
+    };
+
     const rest = await together(
       call.ctx.signal,
-      pagesAfterFirst(pageCount).map((page) => async (signal) => {
-        const answer = await request(page, signal);
-        return !answer.ok && answer.outOfTime ? undefined : unwrap(answer).results;
-      }),
+      ranges.map(
+        ({ end, start }) =>
+          (signal) =>
+            readRange(start, end, signal),
+      ),
     );
-    const cutAt = rest.indexOf(undefined);
-    const rows = [first.results, ...(cutAt < 0 ? rest : rest.slice(0, cutAt))]
-      .flatMap((results) => results ?? [])
-      .slice(0, sample);
+    const rows: ArticleRecord[] = [...first.results];
+    let cutShort = false;
+    for (const part of rest) {
+      rows.push(...part.results);
+      if (part.cutShort) {
+        cutShort = true;
+        break;
+      }
+    }
+    const kept = rows.slice(0, sample);
     return {
       // Articles of one month have no fixed order, so one can show up on two pages.
-      records: [...new Map(rows.map((record) => [record.id, record])).values()],
-      cutShort: cutAt >= 0,
+      records: [...new Map(kept.map((record) => [record.id, record])).values()],
+      cutShort,
       total: first.total,
     };
   }
@@ -507,9 +643,16 @@ class LiveIndexService implements IndexService {
     query: string,
     call: IndexCall,
   ): Promise<Answer<RecordOf[T][]>> {
-    const request = (page: number) =>
-      this.#ask({ page, pageSize: PAGE_SIZE, query, sideRead, sort: LOOKUP_SORT, target }, call);
-    const first = await request(1);
+    let maxPageSize = PAGE_SIZE;
+    let first: Answer<Rows<RecordOf[T]>>;
+    for (;;) {
+      first = await this.#ask(
+        { page: 1, pageSize: maxPageSize, query, sideRead, sort: LOOKUP_SORT, target },
+        call,
+      );
+      if (first.ok || !first.tooLarge || maxPageSize === 1) break;
+      maxPageSize = Math.floor(maxPageSize / 2);
+    }
     if (!first.ok) return first;
     // A batch asks for some hundred keys at most, and rows past the window can't be read.
     if (first.value.total > WINDOW_ROWS) {
@@ -519,11 +662,53 @@ class LiveIndexService implements IndexService {
         outOfTime: false,
       };
     }
+    if (first.value.total > 0 && first.value.results.length === 0) {
+      return {
+        error: unavailable('DOAJ returned an empty page in the middle of a lookup.'),
+        ok: false,
+        outOfTime: false,
+      };
+    }
     const records = [...first.value.results];
-    const pageCount = Math.ceil(first.value.total / PAGE_SIZE);
-    for (const answer of await Promise.all(pagesAfterFirst(pageCount).map(request))) {
+    const ranges: { end: number; start: number }[] = [];
+    for (let start = first.value.results.length; start < first.value.total; start += maxPageSize) {
+      ranges.push({ end: Math.min(start + maxPageSize, first.value.total), start });
+    }
+
+    const readRange = async (start: number, end: number): Promise<Answer<RecordOf[T][]>> => {
+      const collected: RecordOf[T][] = [];
+      let offset = start;
+      while (offset < end) {
+        const page = pageAt(offset, maxPageSize, maxPageSize);
+        const answer = await this.#ask(
+          { page: page.page, pageSize: page.pageSize, query, sideRead, sort: LOOKUP_SORT, target },
+          call,
+        );
+        if (!answer.ok) {
+          if (answer.tooLarge && page.pageSize > 1) {
+            maxPageSize = Math.min(maxPageSize, Math.floor(page.pageSize / 2));
+            continue;
+          }
+          return answer;
+        }
+        const slice = answer.value.results.slice(page.drop, page.drop + (end - offset));
+        collected.push(...slice);
+        offset += slice.length;
+        if (offset >= answer.value.total) break;
+        if (slice.length === 0) {
+          return {
+            error: unavailable('DOAJ returned an empty page in the middle of a lookup.'),
+            ok: false,
+            outOfTime: false,
+          };
+        }
+      }
+      return { ok: true, value: collected };
+    };
+
+    for (const answer of await Promise.all(ranges.map(({ end, start }) => readRange(start, end)))) {
       if (!answer.ok) return answer;
-      records.push(...answer.value.results);
+      records.push(...answer.value);
     }
     if (
       always.length > 0 &&
@@ -579,7 +764,10 @@ class LiveIndexService implements IndexService {
         async (attempt) => {
           try {
             const maxWaitMs = Math.max(0, deadline.remainingMs() - reserveMs);
-            return readRows(target, await this.#send(url, attempt.signal, signal, maxWaitMs));
+            return readRows(
+              target,
+              await this.#send(url, attempt.signal, signal, maxWaitMs, sideRead),
+            );
           } catch (error) {
             failure = error;
             throw error;
@@ -611,62 +799,253 @@ class LiveIndexService implements IndexService {
         error: this.#stated(failure ?? error),
         ok: false,
         outOfTime: isShed(failure) || dataOf(error)?.reason === 'retry_deadline_exceeded',
+        ...(failure instanceof AttemptError &&
+          failure.reason === 'record_too_large' && { tooLarge: true }),
       };
     }
   }
 
   /**
-   * One paced attempt. The queue watches the caller's signal alone, so a wait
-   * that outlasts the deadline ends as the pacer's own error, which knows when
-   * the next request can start.
+   * One paced attempt. Primary requests go straight into `#pacer` ahead of
+   * queued side reads. Optional side reads wait outside `#pacer` until no
+   * primary is waiting, at most one side read is active, and the start gap has
+   * cleared; during any cooldown or side-read 429 pause they shed immediately.
    */
   #send(
     url: string,
     attemptSignal: AbortSignal,
     callerSignal: AbortSignal,
     maxWaitMs: number,
+    sideRead: boolean,
   ): Promise<{ body: string; status: number }> {
-    return this.#pacer.run(
-      async () => {
-        const attempt = new AbortController();
-        const timer = setTimeout(
-          () => attempt.abort(new DOMException('The attempt timed out.', 'TimeoutError')),
-          ATTEMPT_MS,
-        );
-        try {
-          const response = await this.#fetch(url, {
-            headers: { accept: 'application/json', 'user-agent': userAgent() },
-            signal: AbortSignal.any([attemptSignal, attempt.signal]),
-          });
-          if (response.status === 429) {
-            await response.body?.cancel();
-            // The pacer reads this code and `retryAfter` to hold back every other request.
-            throw rateLimited('DOAJ answered 429.', this.#retryAfter(response.headers));
-          }
-          const body = await readBody(response, MAX_ANSWER_BYTES);
-          return { body: new TextDecoder().decode(body), status: response.status };
-        } catch (error) {
-          if (error instanceof McpError) throw error;
-          if (error instanceof BodyTooLargeError) {
-            throw new AttemptError(
-              'upstream_unavailable',
-              'DOAJ answered with more data than a page of records holds.',
-              { cause: error, retry: false },
+    return sideRead
+      ? this.#sendSideRead(url, attemptSignal, callerSignal, maxWaitMs)
+      : this.#sendPrimary(url, attemptSignal, callerSignal, maxWaitMs);
+  }
+
+  async #sendPrimary(
+    url: string,
+    attemptSignal: AbortSignal,
+    callerSignal: AbortSignal,
+    maxWaitMs: number,
+  ): Promise<{ body: string; status: number }> {
+    this.#waitingPrimary++;
+    let started = false;
+    try {
+      return await this.#pacer.run(
+        async () => {
+          started = true;
+          this.#waitingPrimary--;
+          this.#activePrimary++;
+          this.#lastStartAt = this.#now();
+          this.#pumpSideReads();
+          return await this.#performFetch(url, attemptSignal, false);
+        },
+        { maxWaitMs, signal: callerSignal },
+      );
+    } finally {
+      if (started) this.#activePrimary--;
+      else this.#waitingPrimary--;
+      this.#pumpSideReads();
+    }
+  }
+
+  #sendSideRead(
+    url: string,
+    attemptSignal: AbortSignal,
+    callerSignal: AbortSignal,
+    maxWaitMs: number,
+  ): Promise<{ body: string; status: number }> {
+    if (this.#disposed) {
+      return Promise.reject(requestCancelled('The journal-index pacer has been disposed.'));
+    }
+    if (callerSignal.aborted) return Promise.reject(callerSignal.reason);
+    const pauseMs = this.#sideReadPauseRemainingMs();
+    if (pauseMs > 0) return Promise.reject(sideReadPauseError(pauseMs));
+
+    const enqueuedAt = this.#now();
+    return new Promise((resolve, reject) => {
+      const entry: SideReadWaiter = {
+        dispatch: () => {
+          this.#activeSideReads++;
+          const remainingWaitMs = Math.max(0, maxWaitMs - (this.#now() - enqueuedAt));
+          void this.#pacer
+            .run(
+              async () => {
+                this.#lastStartAt = this.#now();
+                return await this.#performFetch(url, attemptSignal, true);
+              },
+              { maxWaitMs: remainingWaitMs, signal: callerSignal },
+            )
+            .then(
+              (value) => {
+                this.#activeSideReads--;
+                this.#pumpSideReads();
+                resolve(value);
+              },
+              (error: unknown) => {
+                this.#activeSideReads--;
+                if (error instanceof SideReadRateLimitError) {
+                  const waitMs = Math.min(
+                    Math.max(PACER_COOLDOWN_BASE_MS, (error.retryAfter ?? 0) * 1_000),
+                    PACER_COOLDOWN_MAX_MS,
+                  );
+                  this.#sideReadPausedUntil = Math.max(
+                    this.#sideReadPausedUntil,
+                    this.#now() + waitMs,
+                  );
+                  this.#pumpSideReads();
+                  reject(
+                    rateLimited('DOAJ answered 429.', {
+                      retryAfter: error.retryAfter ?? Math.ceil(waitMs / 1_000),
+                    }),
+                  );
+                  return;
+                }
+                this.#pumpSideReads();
+                reject(error);
+              },
             );
-          }
-          throw new AttemptError(
-            'upstream_unavailable',
-            isNamed(error, 'TimeoutError')
-              ? 'DOAJ did not answer in time.'
-              : 'DOAJ could not be reached.',
-            { cause: error, retry: true },
-          );
-        } finally {
-          clearTimeout(timer);
-        }
-      },
-      { maxWaitMs, signal: callerSignal },
+        },
+        reject,
+        signal: callerSignal,
+      };
+
+      entry.shedTimer = setTimeout(() => {
+        entry.shedTimer = undefined;
+        this.#pumpSideReads();
+        if (!this.#removeSideRead(entry)) return;
+        reject(
+          rateLimited('No journal-index request slot available for side read.', {
+            reason: 'pacer_shed',
+            retryAfter: 1,
+          }),
+        );
+      }, maxWaitMs);
+      entry.shedTimer.unref?.();
+
+      entry.onAbort = () => {
+        if (!this.#removeSideRead(entry)) return;
+        reject(callerSignal.reason);
+        this.#pumpSideReads();
+      };
+      callerSignal.addEventListener('abort', entry.onAbort, { once: true });
+
+      this.#sideReadQueue.push(entry);
+      this.#pumpSideReads();
+    });
+  }
+
+  async #performFetch(
+    url: string,
+    attemptSignal: AbortSignal,
+    sideRead: boolean,
+  ): Promise<{ body: string; status: number }> {
+    const attempt = new AbortController();
+    const timer = setTimeout(
+      () => attempt.abort(new DOMException('The attempt timed out.', 'TimeoutError')),
+      ATTEMPT_MS,
     );
+    try {
+      const response = await this.#fetch(url, {
+        headers: { accept: 'application/json', 'user-agent': userAgent() },
+        signal: AbortSignal.any([attemptSignal, attempt.signal]),
+      });
+      if (response.status === 429) {
+        await response.body?.cancel();
+        const hint = this.#retryAfter(response.headers);
+        if (sideRead) throw new SideReadRateLimitError(hint.retryAfter);
+        // The pacer reads this code and `retryAfter` to hold back every other request.
+        throw rateLimited('DOAJ answered 429.', hint);
+      }
+      const body = await readBody(response, MAX_ANSWER_BYTES);
+      return { body: new TextDecoder().decode(body), status: response.status };
+    } catch (error) {
+      if (error instanceof McpError || error instanceof SideReadRateLimitError) throw error;
+      if (error instanceof BodyTooLargeError) {
+        throw new AttemptError(
+          'record_too_large',
+          'DOAJ returned a record larger than this server can read.',
+          { cause: error, retry: false },
+        );
+      }
+      throw new AttemptError(
+        'upstream_unavailable',
+        isNamed(error, 'TimeoutError')
+          ? 'DOAJ did not answer in time.'
+          : 'DOAJ could not be reached.',
+        { cause: error, retry: true },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #sideReadPauseRemainingMs(): number {
+    return Math.max(
+      this.#pacer.cooldown.remainingMs,
+      Math.max(0, this.#sideReadPausedUntil - this.#now()),
+    );
+  }
+
+  #clearSideReadTimer(): void {
+    if (this.#sideReadTimer === undefined) return;
+    clearTimeout(this.#sideReadTimer);
+    this.#sideReadTimer = undefined;
+  }
+
+  #detachSideRead(entry: SideReadWaiter): void {
+    if (entry.shedTimer !== undefined) {
+      clearTimeout(entry.shedTimer);
+      entry.shedTimer = undefined;
+    }
+    if (entry.onAbort) {
+      entry.signal.removeEventListener('abort', entry.onAbort);
+      entry.onAbort = undefined;
+    }
+  }
+
+  #removeSideRead(entry: SideReadWaiter): boolean {
+    const index = this.#sideReadQueue.indexOf(entry);
+    if (index === -1) return false;
+    this.#sideReadQueue.splice(index, 1);
+    this.#detachSideRead(entry);
+    return true;
+  }
+
+  #pumpSideReads(): void {
+    this.#clearSideReadTimer();
+    if (this.#sideReadQueue.length === 0) return;
+    const pauseMs = this.#sideReadPauseRemainingMs();
+    if (pauseMs > 0) {
+      const error = sideReadPauseError(pauseMs);
+      for (const entry of this.#sideReadQueue.splice(0, this.#sideReadQueue.length)) {
+        this.#detachSideRead(entry);
+        entry.reject(error);
+      }
+      return;
+    }
+    if (
+      this.#waitingPrimary > 0 ||
+      this.#activeSideReads >= MAX_CONCURRENT_SIDE_READS ||
+      this.#activePrimary + this.#activeSideReads >= PACER_MAX_CONCURRENT
+    ) {
+      return;
+    }
+    const now = this.#now();
+    const earliest = this.#lastStartAt + PACER_MIN_START_GAP_MS;
+    if (earliest > now) {
+      this.#sideReadTimer = setTimeout(() => {
+        this.#sideReadTimer = undefined;
+        this.#pumpSideReads();
+      }, earliest - now);
+      this.#sideReadTimer.unref?.();
+      return;
+    }
+    const entry = this.#sideReadQueue.shift();
+    if (!entry) return;
+    this.#detachSideRead(entry);
+    entry.dispatch();
   }
 
   /** Whole seconds from a `Retry-After` header, which holds seconds or a date. */
@@ -681,9 +1060,19 @@ class LiveIndexService implements IndexService {
   #stated(failure: unknown): McpError {
     if (failure instanceof AttemptError) {
       const { message, reason } = failure;
-      return reason === 'defect'
-        ? internalError('DOAJ refused a query this server built.', undefined, { cause: failure })
-        : serviceUnavailable(message, { reason } satisfies FailureData, { cause: failure });
+      if (reason === 'defect') {
+        return internalError('DOAJ refused a query this server built.', undefined, {
+          cause: failure,
+        });
+      }
+      if (reason === 'record_too_large') {
+        return serviceUnavailable(
+          message,
+          { reason: 'record_too_large', retryable: false } satisfies FailureData,
+          { cause: failure },
+        );
+      }
+      return serviceUnavailable(message, { reason } satisfies FailureData, { cause: failure });
     }
     if (failure instanceof McpError && failure.code === JsonRpcErrorCode.RateLimited) {
       const stated = failure.data?.retryAfter;
@@ -731,8 +1120,11 @@ async function together<T>(
   }
 }
 
-function pagesAfterFirst(pageCount: number): number[] {
-  return Array.from({ length: Math.max(0, pageCount - 1) }, (_, index) => index + 2);
+function sideReadPauseError(pauseMs: number): McpError {
+  return rateLimited('Optional side reads are paused during a DOAJ rate-limit window.', {
+    reason: 'pacer_shed',
+    retryAfter: Math.max(1, Math.ceil(pauseMs / 1_000)),
+  });
 }
 
 /** Reads the records of one answer. A record is never skipped, because a skipped one would read as not listed. */

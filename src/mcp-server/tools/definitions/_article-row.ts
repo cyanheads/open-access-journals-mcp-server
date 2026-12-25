@@ -25,11 +25,11 @@ const authorDetailSchema = z
       .string()
       .optional()
       .describe('ORCID iD without its URL prefix. Absent when the record has none.'),
-    affiliations: z
-      .array(z.string())
+    affiliation_numbers: z
+      .array(z.number().int().positive())
       .optional()
       .describe(
-        'Affiliations in the form the publisher gave them. Absent when the record has none.',
+        '1-based numbers into the article affiliations list. Absent when the record has none.',
       ),
   })
   .describe('One author.');
@@ -51,6 +51,12 @@ export const articleRowSchema = z.object({
     .array(z.string())
     .describe(
       `Names of the first ${LISTED_AUTHORS} authors, in the form the publisher gave them. include authors returns all of them.`,
+    ),
+  affiliations: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'Distinct author affiliations in order of first appearance, numbered from 1 for author_details.affiliation_numbers. Absent unless include has authors and at least one author has an affiliation.',
     ),
   author_details: z
     .array(authorDetailSchema)
@@ -156,8 +162,17 @@ export function articleRowLines(row: ArticleRowOutput): string[] {
     nestedField('Added on', recorded(row.added_on)),
     nestedField('DOAJ record', addressLink(row.record_url)),
     ...(row.keywords === undefined ? [] : [nestedField('Keywords', recordedList(row.keywords))]),
+    ...(row.affiliations === undefined ? [] : affiliationLines(row.affiliations)),
     ...(details === undefined ? [] : detailLines(details)),
     ...(row.abstract === undefined ? [] : ['  - **Abstract:**', ...nestedQuote(row.abstract)]),
+  ];
+}
+
+function affiliationLines(affiliations: readonly string[]): string[] {
+  if (affiliations.length === 0) return [nestedField('Affiliations', NOT_RECORDED)];
+  return [
+    '  - **Affiliations:**',
+    ...affiliations.map((affiliation, index) => `    ${index + 1}. ${recorded(affiliation)}`),
   ];
 }
 
@@ -166,8 +181,8 @@ function detailLines(details: NonNullable<ArticleRowOutput['author_details']>): 
   return [
     '  - **Author details:**',
     ...details.map(
-      ({ affiliations, name, orcid }) =>
-        `    - ${recorded(name)} · ORCID iD ${recorded(orcid)} · affiliations: ${recordedList(affiliations)}`,
+      ({ affiliation_numbers: numbers, name, orcid }) =>
+        `    - ${recorded(name)} · ORCID iD ${recorded(orcid)} · affiliations: ${numbers?.length ? numbers.join(', ') : NOT_RECORDED}`,
     ),
   ];
 }

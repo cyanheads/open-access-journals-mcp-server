@@ -292,6 +292,70 @@ describe('each policy filter, live and over the CSV', () => {
       },
     ],
     [
+      'institution, whole-word phrase with conjunction spellings',
+      {
+        input: { institution: ['Chinese Academy of Sciences', 'Science & Technology'] },
+        clause:
+          'bibjson.institution.name:("Chinese Academy of Sciences" OR "Science & Technology" OR "Science and Technology" OR "Science &amp; Technology")',
+        passes: [
+          { institution: 'Institute of Botany, Chinese Academy of Sciences' },
+          { institution: 'chinese academy of sciences' },
+          { institution: 'University of Science & Technology' },
+          { institution: 'University of Science and Technology' },
+          { institution: 'University of Science &amp; Technology' },
+        ],
+        fails: [
+          { institution: 'Chinese Academy of Science' },
+          { institution: 'Sciences of Chinese Academy' },
+          { institution: 'University of Science et Technology' },
+          {},
+        ],
+      },
+    ],
+    [
+      'institution, accent-sensitive and apostrophe-aware',
+      {
+        input: {
+          institution: [
+            'Universidade de São Paulo',
+            "Allameh Tabataba'i University",
+            'Università Ca’ Foscari',
+          ],
+        },
+        clause:
+          'bibjson.institution.name:("Universidade de São Paulo" OR "Allameh Tabataba\'i University" OR "Allameh Tabataba’i University" OR "Allameh Tabataba i University" OR "Università Ca’ Foscari")',
+        passes: [
+          { institution: 'Universidade de São Paulo' },
+          { institution: 'universidade de são paulo (USP)' },
+          { institution: "Allameh Tabataba'i University" },
+          { institution: 'Allameh Tabataba’i University' },
+          { institution: 'Allameh Tabataba i University' },
+          { institution: 'Università Ca’ Foscari Venezia' },
+          { institution: "Università Ca' Foscari Venezia" },
+          { institution: 'Università Ca Foscari Venezia' },
+        ],
+        fails: [
+          { institution: 'Universidade de Sao Paulo' },
+          { institution: 'Universita Ca’ Foscari Venezia' },
+          { institution: 'Allameh Tabatabai University' },
+          {},
+        ],
+      },
+    ],
+    [
+      'institution with a comma, which is never split',
+      {
+        input: { institution: ['Educação, Cultura'] },
+        clause: 'bibjson.institution.name:("Educação, Cultura")',
+        passes: [{ institution: 'Instituto de Educação, Cultura e Arte' }],
+        fails: [
+          { institution: 'Instituto de Educacao, Cultura e Arte' },
+          { institution: 'Educação' },
+          { institution: 'Cultura' },
+        ],
+      },
+    ],
+    [
       'added_since',
       {
         input: { added_since: '2024-01-01' },
@@ -348,6 +412,7 @@ describe('policy filters together', () => {
     const filters = policy({
       country: ['BR'],
       fees: 'none',
+      institution: ['Chinese Academy of Sciences'],
       language: ['Portuguese'],
       max_weeks: 10,
       publisher: ['Universidade Federal'],
@@ -359,7 +424,15 @@ describe('policy filters together', () => {
       { clause: 'bibjson.journal.publisher:("Universidade Federal")', input: 'publisher' },
       { clause: 'index.schema_codes_tree.exact:("LCC\\:RT1-120")', input: 'subject' },
     ]);
-    expect(policy({ fees: 'none', max_weeks: 10, waiver: true }).articleClauses).toEqual([]);
+    expect(filters.clauses.map(({ input }) => input)).toContain('institution');
+    expect(
+      policy({
+        fees: 'none',
+        institution: ['Chinese Academy of Sciences'],
+        max_weeks: 10,
+        waiver: true,
+      }).articleClauses,
+    ).toEqual([]);
   });
 
   it('report each filter as it was resolved', () => {
@@ -367,6 +440,8 @@ describe('policy filters together', () => {
       added_since: '2024-01-01',
       apc_currency: 'EUR',
       country: ['uk, Turkey'],
+      fees: 'none',
+      institution: ['Chinese Academy of Sciences'],
       language: ['ger'],
       license: ['CC0'],
       max_apc: 800,
@@ -378,6 +453,8 @@ describe('policy filters together', () => {
       added_since: '2024-01-01',
       apc_currency: 'EUR',
       country: ['United Kingdom', 'Türkiye'],
+      fees: 'none',
+      institution: ['Chinese Academy of Sciences'],
       language: ['German'],
       license: ['CC0'],
       max_apc: 800,
@@ -536,6 +613,9 @@ describe('text sent to the index', () => {
     expect(policy({ publisher: [text] }).clauses[0]?.clause).toBe(
       `bibjson.publisher.name:("${sent}")`,
     );
+    expect(policy({ institution: [text] }).clauses[0]?.clause).toBe(
+      `bibjson.institution.name:("${sent}")`,
+    );
     expect(article({ affiliation: [text] }).clauses[0]?.clause).toBe(
       `bibjson.author.affiliations:("${sent}")`,
     );
@@ -543,6 +623,7 @@ describe('text sent to the index', () => {
 
   it.each<[input: string, run: () => unknown]>([
     ['publisher', () => policy({ publisher: ['Elsevier', '---'] })],
+    ['institution', () => policy({ institution: ['Chinese Academy of Sciences', '---'] })],
     ['affiliation', () => article({ affiliation: ['...'] })],
     ['author', () => article({ author: ' -, . ' })],
   ])('needs a letter or a digit in %s', (input, run) => {
@@ -566,6 +647,13 @@ describe('names written another way than the index holds them', () => {
     expect(journals.applied).toEqual({ publisher: [sent] });
     expect(journals.matches(row({ publisher: sent }))).toBe(true);
 
+    const institutions = policy({ institution: [given] });
+    expect(institutions.clauses[0]?.clause).toBe(`bibjson.institution.name:("${sent}")`);
+    expect(institutions.articleClauses).toEqual([]);
+    expect(institutions.applied).toEqual({ institution: [sent] });
+    expect(institutions.matches(row({ institution: sent }))).toBe(true);
+    expect(institutions.matches(row({ institution: given }))).toBe(true);
+
     const articles = article({ affiliation: [given] });
     expect(articles.clauses[0]?.clause).toBe(`bibjson.author.affiliations:("${sent}")`);
     expect(articles.applied).toEqual({ affiliation: [sent] });
@@ -580,6 +668,39 @@ describe('names written another way than the index holds them', () => {
     expect(filters.clauses[0]?.clause).toBe(`bibjson.author.name:(${clause})`);
     expect(filters.applied).toEqual({ author: applied });
     expect(filters.matching?.name).toBe(applied);
+  });
+
+  it.each([
+    'John P. A. Ioannidis',
+    'John P.A. Ioannidis',
+    'John P.A Ioannidis',
+    'John PA Ioannidis',
+  ])('expands multi-letter author initials across all three index forms: %s', (given) => {
+    const filters = article({ author: given });
+    expect(filters.clauses[0]?.clause).toBe(
+      'bibjson.author.name:("John" AND ("P.A." OR "P A" OR "PA") AND "Ioannidis")',
+    );
+    expect(filters.applied.author).toBe(given);
+    expect(filters.matching?.nameTerms).toEqual([
+      { kind: 'word', word: 'John' },
+      { kind: 'initials', letters: ['P', 'A'] },
+      { kind: 'word', word: 'Ioannidis' },
+    ]);
+  });
+
+  it('keeps single initials, hyphenated initials, and all-caps names unexpanded in author', () => {
+    expect(article({ author: 'John P. Ioannidis' }).clauses[0]?.clause).toBe(
+      'bibjson.author.name:("John" AND "P." AND "Ioannidis")',
+    );
+    expect(article({ author: 'J.-P. Sartre' }).clauses[0]?.clause).toBe(
+      'bibjson.author.name:("J.-P." AND "Sartre")',
+    );
+    expect(article({ author: 'JOHN PA IOANNIDIS' }).clauses[0]?.clause).toBe(
+      'bibjson.author.name:("JOHN" AND "PA" AND "IOANNIDIS")',
+    );
+    expect(article({ author: 'J., P. Smith' }).clauses[0]?.clause).toBe(
+      'bibjson.author.name:("J." AND "P." AND "Smith")',
+    );
   });
 });
 
@@ -621,6 +742,17 @@ describe('the spellings of a name', () => {
       ],
       notices: [],
     });
+    expect(policy({ institution: NAMES })).toMatchObject({
+      applied: { institution: NAMES },
+      articleClauses: [],
+      clauses: [
+        {
+          asGiven: `bibjson.institution.name:${ALONE}`,
+          clause: `bibjson.institution.name:${ALL}`,
+        },
+      ],
+      notices: [],
+    });
   });
 
   it('are not kept apart for names that have no other', () => {
@@ -628,6 +760,7 @@ describe('the spellings of a name', () => {
     for (const { articleClauses = [], clauses } of [
       article({ affiliation: plain }) as Partial<ReturnType<typeof policy>>,
       policy({ publisher: plain }),
+      policy({ institution: plain }),
     ]) {
       expect([...(clauses ?? []), ...articleClauses].flatMap(Object.keys)).not.toContain('asGiven');
     }
@@ -642,6 +775,7 @@ describe('the spellings of a name', () => {
     expect(matching).toEqual({
       affiliations: ['A&M', 'A and M', 'A &amp; M'],
       name: 'Smith',
+      nameTerms: [{ kind: 'word', word: 'Smith' }],
       orcid: '0000-0002-1825-0097',
     });
     expect(article({ issns: ['1932-6203'], year_to: 2020 })).not.toHaveProperty('matching');
@@ -652,11 +786,22 @@ describe('wildcards in a name', () => {
   const ignored = (inputs: string) =>
     `Wildcards (* and ?) in ${inputs} were ignored. Only whole words match there.`;
 
-  it('are dropped from publisher, with a notice', () => {
-    const filters = policy({ publisher: ['Univ* Press', 'Elsevier'] });
-    expect(filters.clauses[0]?.clause).toBe('bibjson.publisher.name:("Univ Press" OR "Elsevier")');
-    expect(filters.applied).toEqual({ publisher: ['Univ Press', 'Elsevier'] });
-    expect(filters.notices).toEqual([ignored('publisher')]);
+  it('are dropped from publisher and institution, with one combined notice', () => {
+    const both = policy({
+      institution: ['Acad* Sciences'],
+      publisher: ['Univ* Press', 'Elsevier'],
+    });
+    expect(both.clauses.map(({ clause }) => clause)).toEqual([
+      'bibjson.publisher.name:("Univ Press" OR "Elsevier")',
+      'bibjson.institution.name:("Acad Sciences")',
+    ]);
+    expect(both.applied).toEqual({
+      institution: ['Acad Sciences'],
+      publisher: ['Univ Press', 'Elsevier'],
+    });
+    expect(both.notices).toEqual([ignored('publisher and institution')]);
+    expect(policy({ publisher: ['Univ* Press'] }).notices).toEqual([ignored('publisher')]);
+    expect(policy({ institution: ['Acad* Sciences'] }).notices).toEqual([ignored('institution')]);
   });
 
   it('are dropped from author and affiliation, with one notice', () => {

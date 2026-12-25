@@ -29,6 +29,7 @@ import {
 import { fieldsOf, type ToolInput, useSearchTools } from '../../fixtures/search/tool-calls.js';
 import { NO_APC_KEPT } from '../../fixtures/texts.js';
 import type { RawRecord, SearchAnswer } from '../../helpers/fixtures.js';
+import { oversizedResponse } from '../../helpers/oversized.js';
 import { type SimulatedDirectory, sparseRecord } from '../../helpers/simulated-index.js';
 import { answerOf, movedTo, readCursor, textOf } from '../../helpers/tool-call.js';
 import { hang, hostRoute } from '../../helpers/upstream.js';
@@ -72,6 +73,7 @@ describe('what every live search promises', () => {
       'preserved',
       'waiver',
       'publisher',
+      'institution',
       'added_since',
       'sort',
       'limit',
@@ -285,6 +287,7 @@ describe('filters', () => {
     apc: { has_apc: false },
     copyright: { author_retains: false },
     editorial: { review_process: ['Double anonymous peer review'] },
+    institution: { name: 'Chinese Academy of Sciences' },
     keywords: ['reef'],
     language: ['PT', 'EN'],
     license: [{ type: 'CC BY' }],
@@ -299,6 +302,7 @@ describe('filters', () => {
     { apc: { has_apc: true } },
     { copyright: { author_retains: true } },
     { editorial: { review_process: ['Editorial review'] } },
+    { institution: { name: 'Another Academy' } },
     { keywords: [] },
     { language: ['ES'] },
     { license: [{ type: 'CC BY-NC' }] },
@@ -323,6 +327,7 @@ describe('filters', () => {
       author_keeps_copyright: false,
       country: 'br',
       fees: 'none',
+      institution: 'chinese academy of sciences',
       language: ['Portuguese'],
       license: 'cc-by',
       max_weeks: 10,
@@ -339,6 +344,7 @@ describe('filters', () => {
       author_keeps_copyright: false,
       country: ['Brazil'],
       fees: 'none',
+      institution: ['chinese academy of sciences'],
       language: ['Portuguese'],
       license: ['CC BY'],
       max_weeks: 10,
@@ -347,6 +353,32 @@ describe('filters', () => {
       review_process: ['Double anonymous peer review'],
       waiver: true,
     });
+  });
+
+  it('sends institution with spellings and rejects punctuation-only institution before any request', async () => {
+    serve([
+      sparseRecord('usp', { institution: { name: 'Universidade de São Paulo' } }),
+      sparseRecord('tabatabai', { institution: { name: "Allameh Tabataba'i University" } }),
+    ]);
+    const exact = await search({ institution: ['Universidade de São Paulo'] });
+    expect(exact.data.index_query).toBe('bibjson.institution.name:("Universidade de São Paulo")');
+    expect(exact.data.filters_applied).toEqual({ institution: ['Universidade de São Paulo'] });
+
+    const ap = await search({ institution: "Allameh Tabataba'i University" });
+    expect(ap.data.index_query).toBe(
+      'bibjson.institution.name:("Allameh Tabataba\'i University" OR "Allameh Tabataba’i University" OR "Allameh Tabataba i University")',
+    );
+
+    const sent = tools.upstream.calls.length;
+    const failed = await tools.askFailing(searchJournalsTool, { institution: '---' });
+    expect(failed.data.reason).toBe('invalid_query');
+    expect(tools.upstream.calls).toHaveLength(sent);
+  });
+
+  it('describes query keyword accent sensitivity', () => {
+    const queryDesc = searchJournalsTool.input.shape.query.description ?? '';
+    expect(queryDesc).toMatch(/accents count in keywords/i);
+    expect(queryDesc).toContain('saude OR saúde');
   });
 });
 
@@ -521,13 +553,112 @@ describe('notices', () => {
     );
   });
 
-  it('say what was ignored in the query and in publisher', async () => {
-    serve([sparseRecord(1, { publisher: { name: 'Univ Press' }, title: 'Nurs' })]);
-    const { data } = await search({ publisher: 'Univ*', query: 'nurs* -vivax OR nurs' });
+  it('say what was ignored in the query, publisher, and institution', async () => {
+    serve([
+      sparseRecord(1, {
+        institution: { name: 'Acad Sciences' },
+        publisher: { name: 'Univ Press' },
+        title: 'Nurs',
+      }),
+    ]);
+    const { data } = await search({
+      institution: 'Acad* Sciences',
+      publisher: 'Univ*',
+      query: 'nurs* -vivax OR nurs',
+    });
     expect(data.query_read_as).toBe('nurs AND (-vivax OR nurs)');
     expect(data.notice).toBe(
-      'Wildcards (* and ?) are not supported and were ignored. Join the variants with OR, as in antibiotic OR antibiotics. A hyphen before a word does not exclude it. Write NOT in capitals instead, as in malaria NOT vivax. Wildcards (* and ?) in publisher were ignored. Only whole words match there.',
+      'Wildcards (* and ?) are not supported and were ignored. Join the variants with OR, as in antibiotic OR antibiotics. A hyphen before a word does not exclude it. Write NOT in capitals instead, as in malaria NOT vivax. Wildcards (* and ?) in publisher and institution were ignored. Only whole words match there.',
     );
+  });
+
+  it('suggest institution on zero hits when publisher is set and institution is unset', async () => {
+    serve([
+      sparseRecord(1, { institution: { name: 'Chinese Academy of Sciences' } }),
+      sparseRecord(2, { publisher: { name: 'University Press' } }),
+    ]);
+    const zeroPub = await search({ publisher: 'Chinese Academy of Sciences' });
+    expect(zeroPub.data.total).toBe(0);
+    expect(zeroPub.data.notice).toContain('institution');
+    expect(zeroPub.text).toContain('institution');
+
+    const zeroBoth = await search({
+      institution: 'Nonexistent Society',
+      publisher: 'Chinese Academy of Sciences',
+    });
+    expect(zeroBoth.data.total).toBe(0);
+    expect(zeroBoth.data.notice).not.toMatch(/try institution/i);
+
+    const found = await search({ publisher: 'University Press' });
+    expect(found.data.total).toBe(1);
+    expect(found.data).not.toHaveProperty('notice');
+  });
+
+  it('say when query or multiple inputs dropped alternate spellings', async () => {
+    serve([
+      sparseRecord(1, {
+        institution: { name: 'Arts and Sciences' },
+        publisher: { name: 'Science and Art' },
+        title: 'topic0 & reef',
+      }),
+    ]);
+    const longNames = Array.from(
+      { length: 20 },
+      (_, i) => `Science and Art ${i} ${'x'.repeat(28)}`,
+    );
+    const bothNames = await search({
+      institution: [...longNames, 'Arts and Sciences'],
+      publisher: [...longNames, 'Science and Art'],
+    });
+    expect(bothNames.data.notice).toBe(
+      "publisher and institution were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+    );
+
+    const longQuery = Array.from({ length: 14 }, (_, i) => `"topic${i} & reef"`).join(' OR ');
+    const queryOnly = await search({ query: longQuery, sort: 'id' });
+    expect(queryOnly.data.notice).toBe(
+      "query was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+    );
+
+    const queryAndPub = await search({
+      publisher: ['Science and Art'],
+      query: longQuery,
+      sort: 'id',
+    });
+    expect(queryAndPub.data.notice).toBe(
+      "query and publisher were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+    );
+  });
+
+  it('report a non-retryable record_too_large error when a single record exceeds 16 MB', async () => {
+    tools.serve({}, oversizedResponse);
+    const failure = await tools.askFailing(searchJournalsTool, { limit: 1, query: 'reef' });
+    expect(failure.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(failure.data.reason).toBe('record_too_large');
+    expect(failure.data.retryable).toBe(false);
+    expect(failure.data.recovery?.hint).toMatch(/narrow.*sort/i);
+    expect(failure.data.recovery?.hint).not.toMatch(
+      /lower\w* limit|reduce\w* limit|smaller limit/i,
+    );
+    expect(failure.text).toContain('record_too_large');
+  });
+
+  it('report a partial-page deadline notice when halved pages run out of time after reading rows', async () => {
+    const rows = list(10, (i) => sparseRecord(i, { title: `Reef ${i}` }, onDay(i + 1)));
+    let smallCalls = 0;
+    tools.serve({ journals: rows }, (request, index) => {
+      const size = Number(new URL(request.url).searchParams.get('pageSize'));
+      if (size > 2) return oversizedResponse();
+      if (++smallCalls >= 2) return hang(request);
+      return index.respond(request);
+    });
+    const { data, text } = await search({ limit: 5, sort: 'added_newest' });
+    expect(data.journals).toHaveLength(2);
+    expect(data.next_cursor).toBeDefined();
+    expect(data.notice).toBe(
+      'Returned 2 of 5 journals requested before time ran out. Continue with next_cursor.',
+    );
+    expect(text).toContain(data.notice);
   });
 
   it('say that the other spellings of publishers did not fit', async () => {

@@ -231,9 +231,10 @@ export const RICH_ARTICLE_ROW = {
 
 export const RICH_ARTICLE_EXTRAS = {
   abstract: 'Background: an invented survey.\n\nResults: 341 invented corals.',
+  affiliations: ['Skerry Marine Station, Sweden', 'University of Example'],
   author_details: [
     {
-      affiliations: ['Skerry Marine Station, Sweden', 'University of Example'],
+      affiliation_numbers: [1, 2],
       name: 'Ilse Varnholt',
       orcid: ORCID.ilse,
     },

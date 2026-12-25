@@ -56,7 +56,7 @@ export const searchJournalsTool = tool(NAME, {
 
   input: z.object({
     query: blankAsUnset(z.string().max(500).optional()).describe(
-      'Words to find in journal titles, keywords, and broad subjects. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "public health" OR epidemiology NOT veterinary. About 30 words fit, fewer beside long filters or in a non-Latin script.',
+      'Words to find in journal titles, keywords, and broad subjects. Every word must match, whole words only. Put a phrase in quotes, join alternatives with OR, and exclude with NOT, both in capitals: "public health" OR epidemiology NOT veterinary. Accents count in keywords, so join accented forms with OR when they matter (saude OR saúde). About 30 words fit, fewer beside long filters or in a non-Latin script.',
     ),
     ...policyFilterShape,
     sort: blankAsUnset(z.enum(SORTS).optional()).describe(
@@ -149,6 +149,15 @@ export const searchJournalsTool = tool(NAME, {
         'Repeat the call once. If it fails again, use fewer or simpler words in the text inputs.',
     },
     {
+      reason: 'record_too_large',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'A single DOAJ journal record exceeded the 16 MB answer limit.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'A single record exceeded the 16 MB limit. Narrow the filters or use another sort order to skip past it.',
+    },
+    {
       reason: 'query_too_long',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The inputs together make a longer query than DOAJ accepts.',
@@ -160,7 +169,7 @@ export const searchJournalsTool = tool(NAME, {
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'query has no word a journal must hold, or a publisher has no letter or digit.',
+      when: 'query has no word a journal must hold, or a publisher or institution has no letter or digit.',
       retryable: false,
       recovery:
         'Give at least one distinctive word that is not excluded with NOT, and put a short word such as "the" in quotes if you need it.',
@@ -267,11 +276,17 @@ export const searchJournalsTool = tool(NAME, {
         filterNames.length > 0 &&
         `No listed journal meets every filter. Drop one of: ${[...(parsed ? ['query'] : []), ...filterNames].join(', ')}.`,
       isEmpty &&
+        input.publisher !== undefined &&
+        input.institution === undefined &&
+        'Universities and societies that publish through another publisher are recorded under institution rather than publisher. Try institution.',
+      isEmpty &&
         maxApc !== undefined &&
         fees === 'apc' &&
         `No journal that fits the other filters quotes an APC in ${currency} at or below ${maxApc}. Most journals quote USD, EUR, or GBP: try another apc_currency.`,
       found.stopped === 'read_limit' &&
         `Read ${found.rowsRead} candidates and kept ${journals.length}. Continue with next_cursor.`,
+      found.stopped === 'deadline' &&
+        `Returned ${journals.length} of ${page.count} journals requested before time ran out. Continue with next_cursor.`,
       found.stopped === 'window' && WINDOW_NOTICE,
       // Only max_apc can leave a last page empty: what was left to read fits none of it.
       found.stopped === 'end' && !isEmpty && journals.length === 0 && 'No further journal matches.',

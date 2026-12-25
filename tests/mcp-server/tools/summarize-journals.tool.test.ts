@@ -730,6 +730,74 @@ describe('both surfaces', () => {
     expect(notice).toContain(
       'Wildcards (* and ?) in publisher were ignored. Only whole words match there.',
     );
+    expect(notice).toContain('institution');
+  });
+
+  it('filter by institution with accent sensitivity, apostrophe and conjunction spellings, and combined wildcards', async () => {
+    serve([
+      { ...FREE, 'Other organisation': 'Universidade de São Paulo', Publisher: 'Commercial A' },
+      { ...FREE, 'Other organisation': 'Universidade de Sao Paulo', Publisher: 'Commercial B' },
+      { ...FREE, 'Other organisation': "Allameh Tabataba'i University", Publisher: 'Commercial C' },
+      { ...FREE, 'Other organisation': 'Allameh Tabataba’i University', Publisher: 'Commercial D' },
+      { ...FREE, 'Other organisation': 'Science & Technology Society', Publisher: 'Commercial E' },
+      {
+        ...FREE,
+        'Other organisation': 'Science and Technology Society',
+        Publisher: 'Commercial F',
+      },
+      { ...FREE, Publisher: 'No Institution Press' },
+    ]);
+    const accented = await summarize({
+      group_by: ['fees'],
+      institution: 'Universidade de São Paulo',
+    });
+    expect(accented.overall.journals).toBe(1);
+    expect(accented.filters_applied).toEqual({ institution: ['Universidade de São Paulo'] });
+
+    const unaccented = await summarize({
+      group_by: ['fees'],
+      institution: 'Universidade de Sao Paulo',
+    });
+    expect(unaccented.overall.journals).toBe(1);
+
+    for (const name of ["Allameh Tabataba'i University", 'Allameh Tabataba’i University']) {
+      expect((await summarize({ group_by: ['fees'], institution: name })).overall.journals).toBe(2);
+    }
+    for (const name of ['Science & Technology', 'Science and Technology']) {
+      expect((await summarize({ group_by: ['fees'], institution: name })).overall.journals).toBe(2);
+    }
+
+    const wildcards = await summarize({
+      group_by: ['fees'],
+      institution: 'Science*',
+      publisher: 'Commercial*',
+    });
+    expect(wildcards.notice).toContain(
+      'Wildcards (* and ?) in publisher and institution were ignored. Only whole words match there.',
+    );
+  });
+
+  it('suggest institution on zero hits when publisher is set and institution is unset', async () => {
+    serve([
+      { ...FREE, 'Other organisation': 'Chinese Academy of Sciences', Publisher: 'Elsevier' },
+    ]);
+    const zeroPub = await call({ group_by: ['fees'], publisher: 'Chinese Academy of Sciences' });
+    const zeroPubData = answerOf<Page>(zeroPub);
+    expect(zeroPubData.overall.journals).toBe(0);
+    expect(zeroPubData.notice).toContain('institution');
+    expect(textOf(zeroPub)).toContain('institution');
+
+    const zeroBoth = await summarize({
+      group_by: ['fees'],
+      institution: 'Other Society',
+      publisher: 'Chinese Academy of Sciences',
+    });
+    expect(zeroBoth.overall.journals).toBe(0);
+    expect(zeroBoth.notice).not.toMatch(/try institution/i);
+
+    const found = await summarize({ group_by: ['fees'], publisher: 'Elsevier' });
+    expect(found.overall.journals).toBe(1);
+    expect(found).not.toHaveProperty('notice');
   });
 });
 
@@ -877,14 +945,17 @@ describe('failures', () => {
     }
   });
 
-  it('turn down a publisher with nothing to search for', async () => {
-    expect(await failure({ group_by: ['country'], publisher: ['***'] })).toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      data: {
-        reason: 'invalid_query',
-        recovery: { hint: 'Give each publisher as at least one word of its name.' },
-      },
-    });
+  it('turn down a publisher or institution with nothing to search for', async () => {
+    const hint = 'Give each publisher or institution as at least one word of its name.';
+    for (const input of [
+      { group_by: ['country'], publisher: ['***'] },
+      { group_by: ['country'], institution: ['---'] },
+    ] satisfies Input[]) {
+      expect(await failure(input)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_query', recovery: { hint } },
+      });
+    }
   });
 
   it.each<[what: string, input: Record<string, unknown>]>([
@@ -893,6 +964,7 @@ describe('failures', () => {
     ['the same field twice', { group_by: ['country', 'country'] }],
     ['three fields', { group_by: ['country', 'fees', 'license'] }],
     ['a field there is none of', { group_by: ['title'] }],
+    ['institution as a group_by dimension', { group_by: ['institution'] }],
     ['a sort there is none of', { group_by: ['country'], sort: 'apc' }],
     ['a limit of 0', { group_by: ['country'], limit: 0 }],
     ['a currency of four letters', { apc_currency: 'EURO', group_by: ['country'] }],

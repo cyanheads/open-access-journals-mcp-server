@@ -34,6 +34,7 @@ import {
 import { NO_APC_KEPT } from '../../fixtures/texts.js';
 import { CALL_BUDGET_MS } from '../../helpers/call-context.js';
 import type { RawRecord } from '../../helpers/fixtures.js';
+import { oversizedResponse } from '../../helpers/oversized.js';
 import { recordId, type SimulatedDirectory, sparseRecord } from '../../helpers/simulated-index.js';
 import { hang } from '../../helpers/upstream.js';
 
@@ -94,6 +95,7 @@ describe('what every live search promises', () => {
       'preserved',
       'waiver',
       'publisher',
+      'institution',
       'added_since',
       'published_since',
       'sample',
@@ -108,6 +110,25 @@ describe('what every live search promises', () => {
     expectSharedFailure(await tools.askFailing(findVenuesTool, { topic: ' ' }), 'invalid_query');
     const { code } = await tools.askFailing(findVenuesTool, {});
     expect(code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+
+  it('describes topic keyword accent sensitivity', () => {
+    const topicDesc = findVenuesTool.input.shape.topic.description ?? '';
+    expect(topicDesc).toMatch(/accents count in keywords/i);
+    expect(topicDesc).toContain('saude OR saúde');
+  });
+
+  it('reports non-retryable record_too_large when a single article exceeds 16 MB', async () => {
+    serve({}, oversizedResponse);
+    const failure = await tools.askFailing(findVenuesTool, { sample: 1, topic: 'reef' });
+    expect(failure.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(failure.data.reason).toBe('record_too_large');
+    expect(failure.data.retryable).toBe(false);
+    expect(failure.data.recovery?.hint).toMatch(/narrow/i);
+    expect(failure.data.recovery?.hint).not.toMatch(
+      /lower\w* limit|reduce\w* limit|smaller limit/i,
+    );
+    expect(failure.text).toContain('record_too_large');
   });
 });
 
@@ -344,6 +365,32 @@ describe('journals that are left out', () => {
     expect(titlesOf(charge)).toEqual(['at the price']);
     expect(charge.data).not.toHaveProperty('notice');
   });
+
+  it('apply institution post-sample on the journal lookup and reject punctuation-only institution', async () => {
+    const index = serve({
+      articles,
+      journals: [
+        journal('CAS Journal', ONE, { institution: { name: 'Chinese Academy of Sciences' } }),
+        journal('Other Journal', TWO, { institution: { name: 'Other Society' } }),
+      ],
+    });
+    const answer = await find({ institution: 'Chinese Academy of Sciences' });
+    expect(titlesOf(answer)).toEqual(['CAS Journal']);
+    expect(answer.data).toMatchObject({
+      filters_applied: { institution: ['Chinese Academy of Sciences'] },
+      journals_seen: 4,
+      total: 1,
+    });
+    const articleQuery = index.seen.find(({ target }) => target === 'articles')?.query ?? '';
+    const journalQuery = index.seen.find(({ target }) => target === 'journals')?.query ?? '';
+    expect(articleQuery).not.toContain('institution');
+    expect(journalQuery).toContain('bibjson.institution.name:("Chinese Academy of Sciences")');
+
+    const sent = tools.upstream.calls.length;
+    const failed = await tools.askFailing(findVenuesTool, { institution: '---', topic: 'reef' });
+    expectSharedFailure(failed, 'invalid_query');
+    expect(tools.upstream.calls).toHaveLength(sent);
+  });
 });
 
 describe('the sample', () => {
@@ -528,6 +575,37 @@ describe('the spellings of a publisher', () => {
     expect(outcomes.at(-1)).toBe(false);
     expect(outcomes.toSorted((a, b) => Number(b) - Number(a))).toEqual(outcomes);
   });
+
+  it('name topic or publisher and institution in the asGiven notice when those drop spellings', async () => {
+    serve({
+      articles: [
+        paperIn({ issns: [ONE], publisher: 'Science and Technology' }, 'topic0 & reef', '2026-01'),
+      ],
+      journals: [
+        journal('of Science and Technology', ONE, {
+          institution: { name: 'Arts and Sciences' },
+          publisher: { name: 'Science and Technology' },
+        }),
+      ],
+    });
+    const longTopic = Array.from({ length: 14 }, (_, i) => `"topic${i} & reef"`).join(' OR ');
+    const topicOnly = await find({ topic: longTopic });
+    expect(topicOnly.data.notice).toBe(
+      "topic was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+    );
+
+    const longNames = Array.from(
+      { length: 18 },
+      (_, i) => `Science and Society ${i} ${'x'.repeat(25)}`,
+    );
+    const bothNames = await find({
+      institution: [...longNames, 'Arts and Sciences'],
+      publisher: [...longNames, 'Science and Technology'],
+    });
+    expect(bothNames.data.notice).toBe(
+      "publisher and institution were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+    );
+  });
 });
 
 describe('pages', () => {
@@ -705,5 +783,66 @@ describe('notices', () => {
     serve({ articles: FOUND, journals: STOPPED });
     const { data } = await find({ max_apc: 500, topic: 'kelp' });
     expect(data.notice).toBe(`${NO_APC_KEPT} ${NO_ARTICLE}`);
+  });
+
+  it('suggest institution when publisher finds no matching articles, and omit when institution is set or venues exist', async () => {
+    serve({
+      articles: [paperIn({ issns: [ONE], publisher: 'Commercial Press' }, 'one', '2026-02')],
+      journals: [
+        journal('CAS Journal', ONE, {
+          institution: { name: 'Chinese Academy of Sciences' },
+          publisher: { name: 'Commercial Press' },
+        }),
+      ],
+    });
+    const noArticles = await find({ publisher: 'Chinese Academy of Sciences' });
+    expect(noArticles.data).toMatchObject({ matching_total: 0, total: 0 });
+    expect(noArticles.data.notice).toContain('institution');
+    expect(noArticles.text).toContain('institution');
+
+    const withBoth = await find({
+      institution: 'Other Society',
+      publisher: 'Chinese Academy of Sciences',
+    });
+    expect(withBoth.data.total).toBe(0);
+    expect(withBoth.data.notice).not.toMatch(/try institution/i);
+
+    const found = await find({ publisher: 'Commercial Press' });
+    expect(found.data.total).toBe(1);
+    expect(found.data).not.toHaveProperty('notice');
+  });
+
+  it('suggest institution when sampled journals fail the publisher filter', async () => {
+    serve({
+      articles: [
+        paperIn({ issns: [ONE], publisher: 'Chinese Academy of Sciences' }, 'one', '2026-02'),
+      ],
+      journals: [
+        journal('CAS Journal', ONE, {
+          institution: { name: 'Chinese Academy of Sciences' },
+          publisher: { name: 'Commercial Press' },
+        }),
+      ],
+    });
+    const noneFit = await find({ publisher: 'Chinese Academy of Sciences' });
+    expect(noneFit.data).toMatchObject({ journals_seen: 1, total: 0 });
+    expect(noneFit.data.notice).toContain('institution');
+    expect(noneFit.text).toContain('institution');
+  });
+
+  it('combine wildcard notices for publisher and institution', async () => {
+    serve({
+      articles: [paperIn({ issns: [ONE], publisher: 'Univ Press' }, 'one', '2026-02')],
+      journals: [
+        journal('Society Journal', ONE, {
+          institution: { name: 'Acad Sciences' },
+          publisher: { name: 'Univ Press' },
+        }),
+      ],
+    });
+    const { data } = await find({ institution: 'Acad* Sciences', publisher: 'Univ* Press' });
+    expect(data.notice).toBe(
+      'Wildcards (* and ?) in publisher and institution were ignored. Only whole words match there.',
+    );
   });
 });

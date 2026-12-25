@@ -169,13 +169,24 @@ export interface PageRequest {
   pageSize: number;
 }
 
-/** The request that reads up to `want` rows from `offset` on, and the rows to drop from its front. */
-export function pageAt(offset: number, want: number): PageRequest & { drop: number } {
-  if (offset + want <= PAGE_SIZE) return { drop: offset, page: 1, pageSize: offset + want };
+/**
+ * The request that reads up to `want` rows from `offset` on, and the rows to
+ * drop from its front. `maxPageSize` bounds the page size after adaptive halving.
+ */
+export function pageAt(
+  offset: number,
+  want: number,
+  maxPageSize = PAGE_SIZE,
+): PageRequest & { drop: number } {
+  const cap = Math.max(1, Math.min(PAGE_SIZE, maxPageSize));
+  if (want <= cap && offset % want === 0) {
+    return { drop: 0, page: offset / want + 1, pageSize: want };
+  }
+  if (offset + want <= cap) return { drop: offset, page: 1, pageSize: offset + want };
   return {
-    drop: offset % PAGE_SIZE,
-    page: Math.floor(offset / PAGE_SIZE) + 1,
-    pageSize: PAGE_SIZE,
+    drop: offset % cap,
+    page: Math.floor(offset / cap) + 1,
+    pageSize: cap,
   };
 }
 
@@ -190,8 +201,12 @@ export function searchUrl(
   return `${API_ROOT}/${target}/${path}?page=${page}&pageSize=${pageSize}&sort=${sort}`;
 }
 
-/** The last page a query can reach, whose URL is the longest of them. */
-export const LAST_PAGE: PageRequest = { page: WINDOW_ROWS / PAGE_SIZE, pageSize: PAGE_SIZE };
+/**
+ * The last page a query can reach, whose URL is the longest of them. Halved
+ * pages (`?page=1000&pageSize=1` and `?page=100&pageSize=10`) take 21 chars vs
+ * 20 for `?page=20&pageSize=50`.
+ */
+export const LAST_PAGE: PageRequest = { page: WINDOW_ROWS, pageSize: 1 };
 
 /**
  * Characters in the longest URL the plan can need, continuations included, so
@@ -214,22 +229,37 @@ export function isSendable(plan: SearchPlan): boolean {
 }
 
 /**
- * The query with each name only as given, and the input that holds the names.
- * `undefined` when no clause holds another spelling.
+ * The query with each text term and name only as given, and the distinct tool
+ * inputs whose alternate spellings were dropped (text input first, then clause
+ * inputs in order). `undefined` when nothing holds another spelling.
  */
-export function asGiven(query: SearchQuery): { input: string; query: SearchQuery } | undefined {
-  const spelled = query.clauses.find((part) => part.asGiven !== undefined);
-  if (!spelled) return;
-  const clauses = query.clauses.map((part) => ({
-    clause: part.asGiven ?? part.clause,
-    input: part.input,
-  }));
-  return { input: spelled.input, query: { ...query, clauses } };
+export function asGiven(
+  query: SearchQuery,
+): { inputs: readonly string[]; query: SearchQuery } | undefined {
+  const inputs: string[] = [];
+  const addInput = (input: string) => {
+    if (!inputs.includes(input)) inputs.push(input);
+  };
+  let text = query.text;
+  if (text?.asGiven !== undefined) {
+    addInput(text.input);
+    text = text.asGiven;
+  }
+  const clauses = query.clauses.map((part) => {
+    if (part.asGiven === undefined) return { clause: part.clause, input: part.input };
+    addInput(part.input);
+    return { clause: part.asGiven, input: part.input };
+  });
+  if (inputs.length === 0) return;
+  return {
+    inputs,
+    query: { clauses, ...(text !== undefined && { text }) },
+  };
 }
 
 export interface FittedPlan<T extends SearchTarget, Sort extends SortName> {
-  /** Input whose names are searched only as given. Absent when no spelling was given up. */
-  asGivenInput?: string;
+  /** Inputs whose terms or names are searched only as given. Absent when no spelling was given up. */
+  asGivenInputs?: readonly string[];
   plan: SearchPlan<T>;
   sort: Sort | 'added_newest';
 }
@@ -237,9 +267,9 @@ export interface FittedPlan<T extends SearchTarget, Sort extends SortName> {
 /**
  * Plans a search that its URL can hold. `best_match` states every term once more
  * than the other sorts, so it gives way first, to `added_newest`, the order it
- * has within its two groups. The other spellings of a name go next, because
- * without them the search finds less. When nothing fits, the plan is the
- * shortest one, for the service to turn down.
+ * has within its two groups. Alternate spellings go next, because without them
+ * the search finds less. When nothing fits, the plan is the shortest one, for
+ * the service to turn down.
  */
 export function planToFit<T extends SearchTarget, Sort extends SortName>(
   target: T,
@@ -250,7 +280,7 @@ export function planToFit<T extends SearchTarget, Sort extends SortName>(
   const given = asGiven(query);
   const wordings = [
     { query },
-    ...(given ? [{ asGivenInput: given.input, query: given.query }] : []),
+    ...(given ? [{ asGivenInputs: given.inputs, query: given.query }] : []),
   ];
   const plans = wordings.flatMap(({ query: wording, ...gaveUp }) =>
     sorts.map(

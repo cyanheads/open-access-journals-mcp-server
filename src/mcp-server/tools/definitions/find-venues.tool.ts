@@ -70,7 +70,7 @@ export const findVenuesTool = tool(NAME, {
       .string()
       .max(500)
       .describe(
-        'Words the articles must hold in their title, abstract, or keywords, all of them, such as coral reef restoration. Put a phrase in quotes, join alternatives with OR, and exclude a word with NOT. There is no stemming, so join a plural with OR too. Tags that publishers left in the text are indexed as words: write CO2 OR "CO sub 2" to find both spellings. About 30 words fit, fewer beside long filters or in a non-Latin script.',
+        'Words the articles must hold in their title, abstract, or keywords, all of them, such as coral reef restoration. Put a phrase in quotes, join alternatives with OR, and exclude a word with NOT. There is no stemming, so join a plural with OR too. Accents count in keywords, so join accented forms with OR when they matter (saude OR saúde). Tags that publishers left in the text are indexed as words: write CO2 OR "CO sub 2" to find both spellings. About 30 words fit, fewer beside long filters or in a non-Latin script.',
       ),
     ...policyFilterShape,
     published_since: blankAsUnset(z.iso.date().optional()).describe(
@@ -155,6 +155,15 @@ export const findVenuesTool = tool(NAME, {
         'Repeat the call once. If it fails again, use fewer or simpler words in the text inputs.',
     },
     {
+      reason: 'record_too_large',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'A single DOAJ article or journal record exceeded the 16 MB answer limit.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'A single record exceeded the 16 MB limit. Narrow the topic, published_since, or filters to skip past it.',
+    },
+    {
       reason: 'query_too_long',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The topic or the filters are longer than DOAJ accepts.',
@@ -166,7 +175,7 @@ export const findVenuesTool = tool(NAME, {
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The topic has no word to search for, or a publisher holds no letter or digit.',
+      when: 'The topic has no word to search for, or a publisher or institution holds no letter or digit.',
       retryable: false,
       recovery:
         'Give at least one distinctive word that is not excluded with NOT, and put a short word such as "the" in quotes if you need it.',
@@ -239,7 +248,8 @@ export const findVenuesTool = tool(NAME, {
       { index: getIndexService(), now: getClock(), samples: getVenueSamples() },
       { ctx, deadline },
     );
-    const { asGivenInput, cached, cutShort, journalsSeen, matchingTotal, sampled, venues } = search;
+    const { asGivenInputs, cached, cutShort, journalsSeen, matchingTotal, sampled, venues } =
+      search;
     const end = start + page.count;
 
     ctx.enrich({
@@ -264,7 +274,7 @@ export const findVenuesTool = tool(NAME, {
       reading.notice,
       ...topic.notices,
       ...filters.notices,
-      asGivenInput !== undefined && asGivenNotice(asGivenInput),
+      asGivenInputs && asGivenInputs.length > 0 && asGivenNotice(asGivenInputs),
       // With another condition the words may well match, and that one be in the way.
       matchingTotal === 0 && !since && narrowing.length === 0 && 'No article matches every word.',
       matchingTotal === 0 && 'Drop a word, or join alternatives and plurals with OR.',
@@ -278,6 +288,10 @@ export const findVenuesTool = tool(NAME, {
       nothingFits &&
         filterNames &&
         `No journal of the ${journalsSeen} found on this topic passes the filters. Relax one of: ${filterNames}${wider}.`,
+      venues.length === 0 &&
+        input.publisher !== undefined &&
+        input.institution === undefined &&
+        'Universities and societies that publish through another publisher are recorded under institution rather than publisher. Try institution.',
       nothingPublishing && 'DOAJ lists none of the journals in the sample as still publishing.',
       nothingPublishing &&
         hasUnread &&

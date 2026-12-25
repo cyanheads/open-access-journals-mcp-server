@@ -47,6 +47,7 @@ describe('the real file, sampled', () => {
       hasApc: true,
       hasOtherCharges: false,
       hasWaiver: true,
+      homepage: 'https://journals.plos.org/plosone/',
       issns: ['1932-6203'],
       languages: ['English'],
       licenses: ['CC BY'],
@@ -121,6 +122,20 @@ describe('the real file, sampled', () => {
     const snapshot = realSample();
     expect(journalWith(snapshot, '2952-7597').preserved).toBe(true);
     expect(journalWith(snapshot, '2075-2180').preserved).toBe(false);
+  });
+
+  it('reads Journal URL and Other organisation when present, and omits both when blank', () => {
+    const snapshot = realSample();
+    const owl = snapshot.titles.get('owl')[0];
+    expect(owl?.homepage).toBe('https://journals.flvc.org/owl/index');
+    expect(owl?.institution).toBe('Florida State University');
+    const plos = journalWith(snapshot, '1932-6203');
+    expect(plos.homepage).toBe('https://journals.plos.org/plosone/');
+    expect('institution' in plos).toBe(false);
+
+    const { rows } = parseJournals([{ 'Journal URL': '', 'Other organisation': '' }]);
+    expect(rows[0] && 'homepage' in rows[0]).toBe(false);
+    expect(rows[0] && 'institution' in rows[0]).toBe(false);
   });
 });
 

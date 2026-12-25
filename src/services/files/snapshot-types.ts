@@ -17,6 +17,10 @@ export interface SnapshotRow {
   hasApc?: boolean;
   hasOtherCharges?: boolean;
   hasWaiver?: boolean;
+  /** Journal homepage URL (`Journal URL`). */
+  homepage?: string;
+  /** Society or institution named on the record (`Other organisation`). */
+  institution?: string;
   /** Valid ISSNs, print first. */
   issns: readonly string[];
   /** Language names as the source prints them. */

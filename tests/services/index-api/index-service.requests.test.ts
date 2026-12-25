@@ -375,8 +375,8 @@ describe('failures no attempt would change', () => {
         ),
     );
     expect(await failureOf(search())).toMatchObject({
-      ...UNAVAILABLE,
-      message: 'DOAJ answered with more data than a page of records holds.',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'record_too_large', retryable: false },
     });
     expect(startedAt).toHaveLength(1);
     expect(sent).toBeLessThan(25);
@@ -395,7 +395,7 @@ describe('failures no attempt would change', () => {
     const urlChars = (letters: number) =>
       `https://doaj.org/api/v4/search/journals/${encodeURIComponent(
         `a:"b" AND c:"${'x'.repeat(letters)}" AND created_date:[1990-01-01 TO "2100-01-01T00:00:00Z"]`,
-      )}?page=20&pageSize=50&sort=created_date:desc`.length;
+      )}?page=1000&pageSize=1&sort=created_date:desc`.length;
     const letters = 4_097 - urlChars(0);
     const plan = (length: number) =>
       planSearch(

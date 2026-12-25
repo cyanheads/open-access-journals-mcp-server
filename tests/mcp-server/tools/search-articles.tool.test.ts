@@ -29,8 +29,10 @@ import {
 } from '../../fixtures/search/records.js';
 import { fieldsOf, type ToolInput, useSearchTools } from '../../fixtures/search/tool-calls.js';
 import type { RawRecord, SearchAnswer } from '../../helpers/fixtures.js';
+import { oversizedResponse } from '../../helpers/oversized.js';
 import { recordId, sparseRecord } from '../../helpers/simulated-index.js';
 import { movedTo } from '../../helpers/tool-call.js';
+import { hang } from '../../helpers/upstream.js';
 
 const tools = useSearchTools();
 const search = (input: ToolInput) => tools.ask(searchArticlesTool, input);
@@ -137,7 +139,7 @@ describe('an article', () => {
 
   it.each([
     { added: ['abstract'], include: 'abstract' },
-    { added: ['author_details'], include: ['authors'] },
+    { added: ['affiliations', 'author_details'], include: ['authors'] },
     { added: ['keywords'], include: ['keywords'] },
     { added: [], include: [] },
   ])('gains $added with include $include', async ({ added, include }) => {
@@ -159,7 +161,8 @@ describe('an article', () => {
     ]);
     const plain = {
       abstract: 'Background\nUptake at 10^5 μm',
-      author_details: [{ affiliations: ['Texas A&M University'], name: 'Zoë Varga' }],
+      affiliations: ['Texas A&M University'],
+      author_details: [{ affiliation_numbers: [1], name: 'Zoë Varga' }],
       authors: ['Zoë Varga'],
       keywords: ['Penaeus'],
       title: 'Kuruma Prawn (Penaeus japonicus)',
@@ -1058,5 +1061,174 @@ describe('looking up DOIs', () => {
   it('takes at most 1,000 entries', async () => {
     const { code } = await failing({ dois: Array.from({ length: 1_001 }, () => '10.5555/a') });
     expect(code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+});
+
+describe('cross-author mismatch notice (#28)', () => {
+  const mixed = [
+    sparseRecord('matched', {
+      author: [{ affiliations: ['University of Bern'], name: 'Martin Müller' }],
+      title: 'Nursing matched',
+    }),
+    sparseRecord('split', {
+      author: [
+        { affiliations: ['University of Bern'], name: 'Wolf Hautz' },
+        { affiliations: ['University of Cologne'], name: 'Martin Müller' },
+      ],
+      title: 'Nursing split',
+    }),
+  ];
+
+  it('notes partial cross-author mismatches on both structuredContent and content[]', async () => {
+    serve(mixed);
+    const { data, text } = await search({
+      affiliation: ['University of Bern'],
+      author: 'Müller',
+      query: 'nursing',
+    });
+    expect(data.total).toBe(2);
+    expect(data.articles.map((a) => a.matched_authors)).toEqual([['Martin Müller'], []]);
+    expect(data.notice).toBe(
+      '1 of 2 articles on this page has no single author matching every word or filter (matched_authors is empty); total counts such articles too.',
+    );
+    expect(text).toContain(data.notice);
+  });
+
+  it('notes all-unmatched pages on both structuredContent and content[]', async () => {
+    serve([
+      sparseRecord('k1', { author: [{ name: 'Klaus Wakonig' }, { name: 'Elisabeth Müller' }] }),
+      sparseRecord('k2', { author: [{ name: 'Klaus Schaper' }, { name: 'Thomas Müller' }] }),
+      sparseRecord('k3', { author: [{ name: 'Klaus Meier' }, { name: 'Anna Müller' }] }),
+      sparseRecord('k4', { author: [{ name: 'Klaus Becker' }, { name: 'Peter Müller' }] }),
+    ]);
+    const { data, text } = await search({ author: 'Klaus Müller', limit: 4 });
+    expect(data.total).toBe(4);
+    expect(data.articles.every((a) => a.matched_authors?.length === 0)).toBe(true);
+    expect(data.notice).toBe(
+      '4 of 4 articles on this page have no single author matching every word or filter (matched_authors is empty); total counts such articles too.',
+    );
+    expect(text).toContain(data.notice);
+  });
+
+  it('uses singular article wording on a single-row unmatched page', async () => {
+    serve([
+      sparseRecord('solo', { author: [{ name: 'Klaus Wakonig' }, { name: 'Elisabeth Müller' }] }),
+    ]);
+    const { data, text } = await search({ author: 'Klaus Müller' });
+    expect(data.notice).toBe(
+      '1 of 1 article on this page has no single author matching every word or filter (matched_authors is empty); total counts such articles too.',
+    );
+    expect(text).toContain(data.notice);
+  });
+
+  it('omits the notice when every row matches (including orcid-only), on zero hits, and on DOI lookups', async () => {
+    serve([
+      sparseRecord('ok', {
+        author: [{ name: 'Ilse Varnholt', orcid_id: `https://orcid.org/${ORCID.ilse}` }],
+        identifier: [{ id: '10.5555/ok', type: 'doi' }],
+      }),
+    ]);
+    expect((await search({ orcid: ORCID.ilse })).data).not.toHaveProperty('notice');
+    expect((await search({ author: 'Ilse Varnholt' })).data).not.toHaveProperty('notice');
+    expect((await search({ dois: ['10.5555/ok'] })).data).not.toHaveProperty('notice');
+    expect((await search({ author: 'Nobody Matching' })).data.notice).not.toMatch(
+      /on this page.*no single author/i,
+    );
+  });
+
+  it('documents cross-author counting in enrichment.total', () => {
+    expect(searchArticlesTool.enrichment?.total.description).toMatch(
+      /author.*orcid.*affiliation.*no single author/i,
+    );
+  });
+});
+
+describe('query, title, and author tool wiring (#29, #30, #31, #23, #36, #37)', () => {
+  it('keeps and/or literal in title while expanding it to OR in query (#31)', async () => {
+    serve([
+      sparseRecord('andor-title', { title: 'Depression and/or anxiety in clinics' }),
+      sparseRecord('anxiety-only', { title: 'Anxiety in clinics' }),
+    ]);
+    const byQuery = await search({ query: 'depression and/or anxiety' });
+    expect(byQuery.data.query_read_as).toBe('(depression OR anxiety)');
+    expect(byQuery.data.total).toBe(2);
+    expect(byQuery.data).not.toHaveProperty('notice');
+
+    const byTitle = await search({ title: 'depression and/or anxiety' });
+    expect(byTitle.data.query_read_as).toBe('title: depression AND and/or AND anxiety');
+    expect(byTitle.data.total).toBe(1);
+    expect(byTitle.data).not.toHaveProperty('notice');
+  });
+
+  it('expands conjunction spellings on title via composeQueryClause (#30)', async () => {
+    serve([sparseRecord('rd', { title: 'Research and development trends' })]);
+    const { data } = await search({ title: '"research & development"' });
+    expect(data.index_query).toContain('bibjson.title:"research and development"');
+    expect(data.index_query).toContain('bibjson.title:"research & development"');
+    expect(data.index_query).toContain('bibjson.title:"research &amp; development"');
+    expect(data.total).toBe(1);
+  });
+
+  it('matches initial variants in matched_authors without false unmatched notice (#29)', async () => {
+    tools.serve({}, () =>
+      Response.json({
+        results: [
+          sparseRecord('pa', { author: [{ name: 'John PA Ioannidis' }], title: 'Meta-research' }),
+        ],
+        total: 1,
+      }),
+    );
+    const { data } = await search({ author: 'John P. A. Ioannidis' });
+    expect(data.articles[0]?.matched_authors).toEqual(['John PA Ioannidis']);
+    expect(data).not.toHaveProperty('notice');
+  });
+
+  it('fails with non-retryable record_too_large when a single record exceeds 16 MB (#23)', async () => {
+    tools.serve({}, oversizedResponse);
+    const failure = await failing({ query: 'boson', limit: 1 });
+    expectFailure(failure, 'record_too_large', {
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      recovery:
+        'A single article record exceeded the 16 MB limit. Narrow the filters or choose another sort order to skip it; lowering limit will not help.',
+      retryable: false,
+    });
+  });
+
+  it('emits a partial-page notice with next_cursor when the call deadline runs out (#23)', async () => {
+    let calls = 0;
+    tools.serve({}, (request) => {
+      calls++;
+      const url = new URL(request.url);
+      const pageSize = Number(url.searchParams.get('pageSize') ?? 50);
+      if (calls === 1) return oversizedResponse();
+      if (calls === 2) {
+        return Response.json({
+          results: Array.from({ length: pageSize }, (_, i) =>
+            sparseRecord(`row-${i}`, { title: `Boson ${i}` }),
+          ),
+          total: 20,
+        });
+      }
+      return hang(request);
+    });
+    const { data, text } = await search({ limit: 4, query: 'boson', sort: 'added_newest' });
+    expect(data.articles).toHaveLength(2);
+    expect(data.next_cursor).toBeDefined();
+    expect(data.notice).toMatch(/2 of 4 articles.*time ran out.*next_cursor/i);
+    expect(text).toContain(data.notice);
+  });
+
+  it('carries updated tool and input descriptions (#27, #29, #30, #36, #37)', () => {
+    expect(searchArticlesTool.description).toContain(
+      'Retractions are not marked, so check a DOI with Crossref before relying on the article.',
+    );
+    const shape = searchArticlesTool.input.shape;
+    expect(shape.query.description).toContain('saude OR saúde');
+    expect(shape.title.description).not.toMatch(/accent|keyword/i);
+    expect(shape.affiliation.description).not.toContain('unlike in the other inputs');
+    expect(shape.author.description).toMatch(/initials/i);
+    expect(shape.country.description).toMatch(/three-letter/i);
+    expect(shape.country.description).toMatch(/dotted/i);
+    expect(shape.include.description).toContain('affiliation_numbers');
   });
 });

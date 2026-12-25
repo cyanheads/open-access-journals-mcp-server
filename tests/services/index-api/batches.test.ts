@@ -29,7 +29,7 @@ const dois: KeyQuery = {
 /** Characters in the URL of a batch, on the last page it could have. */
 function urlChars(query: KeyQuery, keys: readonly string[]): number {
   const path = encodeURIComponent(lookupQuery(query, keys));
-  return `https://doaj.org/api/v4/search/${query.target}/${path}?page=20&pageSize=50&sort=id.exact:asc`
+  return `https://doaj.org/api/v4/search/${query.target}/${path}?page=1000&pageSize=1&sort=id.exact:asc`
     .length;
 }
 

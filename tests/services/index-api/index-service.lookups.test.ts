@@ -22,6 +22,7 @@ import {
   type RawRecord,
   type SearchAnswer,
 } from '../../helpers/fixtures.js';
+import { serveWeighted } from '../../helpers/oversized.js';
 import { type SimulatedIndex, simulateIndex, sparseRecord } from '../../helpers/simulated-index.js';
 import { hang, hostRoute, useUpstream } from '../../helpers/upstream.js';
 
@@ -446,5 +447,310 @@ describe('a total no lookup can have', () => {
     const failure = clock.settle(service.findArticlesByDoi(['10.5555/a'], startCall()));
     await expect(failure).rejects.toMatchObject(UNAVAILABLE);
     expect(upstream.calls).toHaveLength(1);
+  });
+});
+
+describe('adaptive page halving in identifier batches', () => {
+  const withDoi = (seed: string, doi: string) =>
+    sparseRecord(seed, { identifier: [{ id: doi, type: 'doi' }] });
+
+  it('halves pageSize on a DOI batch whose records exceed 16 MB', async () => {
+    const dois = Array.from({ length: 6 }, (_, index) => `10.5555/collab.${index}`);
+    const records = dois.map((doi, index) => withDoi(`c-${index}`, doi));
+    // Each record weighs 7 MB -> >2 records overflow 16 MB; size 1 or 2 fits.
+    serveWeighted(upstream, records, () => 7_000_000);
+    const lookup = await byDoi(dois);
+    expect([...lookup.found.keys()].toSorted()).toEqual(dois.toSorted());
+    expect(lookup.unread).toEqual([]);
+    expect(lookup).not.toHaveProperty('failure');
+  });
+
+  it('fails with non-retryable record_too_large when a single DOI record exceeds 16 MB', async () => {
+    const doi = '10.5555/huge';
+    const index = serveWeighted(upstream, [withDoi('huge', doi)], () => 17_000_000);
+    await expect(byDoi([doi])).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'record_too_large', retryable: false },
+    });
+    expect(index.seen.map(({ pageSize }) => pageSize)).toEqual([50, 25, 12, 6, 3, 1]);
+  });
+});
+
+describe('primary-first non-blocking side reads', () => {
+  const MANY_SIDE = Array.from({ length: 600 }, (_, i) => issnOf(i + 1));
+
+  it('dispatches staggered primary requests ahead of queued side reads and caps side reads to 1 concurrent', async () => {
+    const index = simulateIndex([PLOS_ONE]);
+    const events: { kind: 'primary' | 'side'; startedAt: number }[] = [];
+    let activeSide = 0;
+    let maxActiveSide = 0;
+    let releaseFirstSide: (() => void) | undefined;
+
+    upstream.route(
+      hostRoute('doaj.org', (request) => {
+        const query = decodeURIComponent(new URL(request.url).pathname);
+        const isPrimary = query.includes('bibjson.title:"primary"');
+        events.push({ kind: isPrimary ? 'primary' : 'side', startedAt: clock.elapsedMs() });
+        if (!isPrimary) {
+          activeSide++;
+          maxActiveSide = Math.max(maxActiveSide, activeSide);
+          if (!releaseFirstSide) {
+            return new Promise<Response>((resolve) => {
+              releaseFirstSide = () => {
+                activeSide--;
+                resolve(index.respond(request));
+              };
+            });
+          }
+          activeSide--;
+        }
+        return index.respond(request);
+      }),
+    );
+
+    const primaryPlan = planSearch(
+      'journals',
+      { clauses: [{ clause: 'bibjson.title:"primary"', input: 'query' }] },
+      'id',
+    );
+
+    // Kick off a 3-batch side read at t=0: batch 1 starts immediately and stays open; batches 2 & 3 wait.
+    const side = service.findJournalsByIssn(MANY_SIDE, startCall(), { sideRead: true });
+    await clock.advance(100);
+    // Stagger 3 primary calls while batch 1 is still open and batches 2 & 3 are queued.
+    const p1 = service.search(primaryPlan, { limit: 1 }, startCall());
+    await clock.advance(200); // t=300
+    const p2 = service.search(primaryPlan, { limit: 1 }, startCall());
+    await clock.advance(300); // t=600 (p1 started at 500)
+    const p3 = service.search(primaryPlan, { limit: 1 }, startCall());
+    await clock.advance(1_500); // t=2100 (p2 at 1000, p3 at 1500)
+
+    // All three primaries finished on their exact unblocked 500 ms slots while side batch 1 was still in flight!
+    await Promise.all([p1, p2, p3]);
+    expect(
+      events.filter(({ kind }) => kind === 'primary').map(({ startedAt }) => startedAt),
+    ).toEqual([500, 1_000, 1_500]);
+    expect(maxActiveSide).toBe(1);
+
+    // Now release side batch 1; remaining side batches complete cleanly.
+    releaseFirstSide?.();
+    const sideResult = await clock.settle(side);
+    expect(sideResult.unread).toEqual([]);
+    expect(maxActiveSide).toBe(1);
+  });
+
+  it('sheds side reads immediately during a primary 429 cooldown without stealing slots', async () => {
+    const index = simulateIndex([PLOS_ONE]);
+    let primaryHits = 0;
+    const seenSideUrls: string[] = [];
+
+    upstream.route(
+      hostRoute('doaj.org', (request) => {
+        const query = decodeURIComponent(new URL(request.url).pathname);
+        if (query.includes('bibjson.title:"primary"')) {
+          primaryHits++;
+          if (primaryHits === 1) {
+            return new Response('', { headers: { 'retry-after': '10' }, status: 429 });
+          }
+          return index.respond(request);
+        }
+        seenSideUrls.push(request.url);
+        return index.respond(request);
+      }),
+    );
+
+    const primaryPlan = planSearch(
+      'journals',
+      { clauses: [{ clause: 'bibjson.title:"primary"', input: 'query' }] },
+      'id',
+    );
+    const primary = service.search(primaryPlan, { limit: 1 }, startCall());
+    await clock.advance(100); // primary hit 429 at t=0, cooldown active until t=10_000
+
+    // Side read arriving during primary cooldown is shed immediately without any upstream request.
+    const shed = await clock.settle(
+      service.findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true }),
+    );
+    expect(shed.unread).toEqual(['2447-018X']);
+    expect(shed.failure).toMatchObject({ data: { reason: 'rate_limited' } });
+    expect(seenSideUrls).toHaveLength(0);
+
+    // Primary recovers after its 10 s cooldown.
+    await clock.settle(primary);
+    expect(primaryHits).toBe(2);
+
+    // After cooldown expires, a fresh side read succeeds.
+    await clock.advance(500);
+    const after = await clock.settle(
+      service.findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true }),
+    );
+    expect(after.unread).toEqual([]);
+    expect(seenSideUrls).toHaveLength(1);
+  });
+
+  it('pauses only side reads on a side-read 429 without delaying or shedding concurrent primary calls', async () => {
+    const index = simulateIndex([PLOS_ONE]);
+    const primaryStarts: number[] = [];
+    let sideRequests = 0;
+
+    upstream.route(
+      hostRoute('doaj.org', (request) => {
+        const query = decodeURIComponent(new URL(request.url).pathname);
+        if (query.includes('bibjson.title:"primary"')) {
+          primaryStarts.push(clock.elapsedMs());
+          return index.respond(request);
+        }
+        sideRequests++;
+        if (sideRequests === 1) {
+          // 429 with no Retry-After -> triggers 5 s side-read pause floor.
+          return new Response('', { status: 429 });
+        }
+        return index.respond(request);
+      }),
+    );
+
+    // First side read hits 429 at t=0.
+    const firstSide = await clock.settle(
+      service.findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true }),
+    );
+    expect(firstSide.unread).toEqual(['2447-018X']);
+    expect(firstSide.failure).toMatchObject({ data: { reason: 'rate_limited', retryAfter: 5 } });
+    expect(sideRequests).toBe(1);
+
+    // Primary calls arriving right after are NOT delayed by the side-read 429 pause!
+    const primaryPlan = planSearch(
+      'journals',
+      { clauses: [{ clause: 'bibjson.title:"primary"', input: 'query' }] },
+      'id',
+    );
+    const p1 = service.search(primaryPlan, { limit: 1 }, startCall());
+    const p2 = service.search(primaryPlan, { limit: 1 }, startCall());
+    // A second side read during the 5 s pause sheds immediately with 0 upstream requests.
+    const secondSide = await service.findJournalsByIssn(['2447-018X'], startCall(), {
+      sideRead: true,
+    });
+    expect(secondSide.unread).toEqual(['2447-018X']);
+    expect(secondSide.failure).toMatchObject({ data: { reason: 'rate_limited' } });
+    expect(sideRequests).toBe(1);
+
+    await clock.settle(Promise.all([p1, p2]));
+    expect(primaryStarts).toEqual([500, 1_000]);
+
+    // Once the 5 s side-read pause expires, side reads run again.
+    await clock.advance(4_500); // t=5500 > 5000
+    const thirdSide = await clock.settle(
+      service.findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true }),
+    );
+    expect(thirdSide.unread).toEqual([]);
+    expect(sideRequests).toBe(2);
+  });
+
+  it('caps the side-read 429 pause at 60 s even when Retry-After is larger', async () => {
+    const index = simulateIndex([PLOS_ONE]);
+    let sideRequests = 0;
+    upstream.route(
+      hostRoute('doaj.org', (request) => {
+        sideRequests++;
+        return sideRequests === 1
+          ? new Response('', { headers: { 'retry-after': '120' }, status: 429 })
+          : index.respond(request);
+      }),
+    );
+
+    await clock.settle(service.findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true }));
+    await clock.advance(59_000);
+    const stillPaused = await service.findJournalsByIssn(['2447-018X'], startCall(), {
+      sideRead: true,
+    });
+    expect(stillPaused.unread).toEqual(['2447-018X']);
+    expect(sideRequests).toBe(1);
+
+    await clock.advance(1_500); // t=60_500 > 60_000
+    const resumed = await clock.settle(
+      service.findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true }),
+    );
+    expect(resumed.unread).toEqual([]);
+    expect(sideRequests).toBe(2);
+  });
+
+  it('sheds already-queued side reads when a primary hits 429, and honors abort and dispose while queued', async () => {
+    const index = simulateIndex([PLOS_ONE]);
+    let releasePrimary: (() => void) | undefined;
+    let primaryHits = 0;
+    const seenSide: string[] = [];
+
+    upstream.route(
+      hostRoute('doaj.org', (request) => {
+        const query = decodeURIComponent(new URL(request.url).pathname);
+        if (query.includes('bibjson.title:"primary"')) {
+          primaryHits++;
+          if (primaryHits === 1) {
+            return new Promise<Response>((resolve) => {
+              releasePrimary = () =>
+                resolve(new Response('', { headers: { 'retry-after': '8' }, status: 429 }));
+            });
+          }
+          return index.respond(request);
+        }
+        seenSide.push(request.url);
+        return index.respond(request);
+      }),
+    );
+
+    const primaryPlan = planSearch(
+      'journals',
+      { clauses: [{ clause: 'bibjson.title:"primary"', input: 'query' }] },
+      'id',
+    );
+    // Primary starts at t=0 and stays open.
+    const primary = service.search(primaryPlan, { limit: 1 }, startCall());
+    await clock.advance(100);
+
+    // Side read 1 queues waiting for the 500 ms gap; side read 2 queues and gets aborted by its caller.
+    const queuedSide = service.findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true });
+    const abortController = new AbortController();
+    const abortReason = new Error('caller gone');
+    const abortedSide = service
+      .findJournalsByIssn(['2447-018X'], startCall({ signal: abortController.signal }), {
+        sideRead: true,
+      })
+      .catch((error: unknown) => error);
+    await clock.advance(50);
+    abortController.abort(abortReason);
+    expect(await abortedSide).toBe(abortReason);
+
+    // Primary completes with 429 at t=150 -> already-queued side read sheds immediately without sending.
+    releasePrimary?.();
+    const queuedResult = await queuedSide;
+    expect(queuedResult.unread).toEqual(['2447-018X']);
+    expect(queuedResult.failure).toMatchObject({ data: { reason: 'rate_limited' } });
+    expect(seenSide).toHaveLength(0);
+
+    await clock.settle(primary);
+    expect(primaryHits).toBe(2);
+  });
+
+  it('rejects queued side reads with RequestCancelled on dispose', async () => {
+    const index = simulateIndex([PLOS_ONE]);
+    upstream.route(hostRoute('doaj.org', index.respond));
+    // Start a primary at t=0 so the next side read waits in #sideReadQueue for the 500 ms gap.
+    await clock.settle(
+      service.search(
+        planSearch(
+          'journals',
+          { clauses: [{ clause: 'bibjson.title:"p"', input: 'query' }] },
+          'id',
+        ),
+        { limit: 1 },
+        startCall(),
+      ),
+    );
+    await clock.advance(100);
+    const queued = service
+      .findJournalsByIssn(['2447-018X'], startCall(), { sideRead: true })
+      .catch((error: unknown) => error);
+    service.dispose();
+    const result = await queued;
+    expect(result).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
   });
 });

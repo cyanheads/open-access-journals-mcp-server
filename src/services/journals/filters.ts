@@ -11,8 +11,9 @@ import { isWithin } from '@/services/files/subject-path.js';
 import { ISSN_FIELD } from '@/services/index-api/batches.js';
 import { dropWildcards, repairText, repairWords } from '@/services/index-api/caller-text.js';
 import type { AuthorCriteria } from '@/services/index-api/mappers.js';
-import { withSpellings } from '@/services/index-api/name-spellings.js';
+import { containsExactAccentPhrases, withSpellings } from '@/services/index-api/name-spellings.js';
 import { isSearchable, phrase, type QueryClause } from '@/services/index-api/query-text.js';
+import { authorClause, parseAuthorTerms } from './author-initials.js';
 import { issnsIn, normalizeIssn, normalizeOrcid } from './identifiers.js';
 import { containsPhrases } from './title-key.js';
 import {
@@ -43,6 +44,7 @@ export interface PolicyFilterInput {
   author_keeps_copyright?: boolean | undefined;
   country?: readonly string[] | undefined;
   fees?: Fees | undefined;
+  institution?: readonly string[] | undefined;
   language?: readonly string[] | undefined;
   license?: readonly License[] | undefined;
   max_apc?: number | undefined;
@@ -131,6 +133,7 @@ interface PolicyFilterValues {
   author_keeps_copyright: boolean;
   country: readonly CodedName[];
   fees: Fees;
+  institution: readonly string[];
   language: readonly CodedName[];
   license: readonly License[];
   max_apc: { amount: number; currency: string };
@@ -252,6 +255,17 @@ const POLICY_FILTERS: {
       matches: (row) => holdsName(row.publisher ?? ''),
     };
   },
+  institution: (names) => {
+    const spellings = withSpellings(names);
+    const clauseFor = (terms: readonly string[]) => anyOf('bibjson.institution.name', terms);
+    return {
+      applied: { institution: [...names] },
+      clause: clauseFor(spellings),
+      ...(spellings.length > names.length && { asGiven: { clause: clauseFor(names) } }),
+      matches: (row) =>
+        row.institution !== undefined && containsExactAccentPhrases(row.institution, names),
+    };
+  },
   added_since: (date) => ({
     applied: { added_since: date },
     clause: addedSince(date),
@@ -265,7 +279,7 @@ const POLICY_FILTERS: {
  *
  * Throws `unknown_filter_value` naming every country, language, and subject that
  * isn't recognized, `files_unavailable` for a subject term without `subjects`,
- * and `invalid_query` for a publisher with no letter or digit.
+ * and `invalid_query` for a publisher or institution with no letter or digit.
  */
 export function resolvePolicyFilters(
   input: PolicyFilterInput,
@@ -274,9 +288,11 @@ export function resolvePolicyFilters(
   const { country, language, subject } = resolveNames(input, subjects);
   const { apc_currency: currency, max_apc: amount } = input;
   const publisher = input.publisher && readNames('publisher', input.publisher);
+  const institution = input.institution && readNames('institution', input.institution);
   const values: { [Name in PolicyFilterName]?: PolicyFilterValues[Name] | undefined } = {
     ...input,
     country,
+    institution: institution?.names,
     language,
     max_apc: amount === undefined ? undefined : { amount, currency },
     publisher: publisher?.names,
@@ -305,7 +321,11 @@ export function resolvePolicyFilters(
       `Journals with no APC are included. Those that charge one but quote no price in ${currency} are left out.`,
     );
   }
-  if (publisher?.hasWildcard) notices.push(wildcardNotice(['publisher']));
+  const withWildcards = [
+    ...(publisher?.hasWildcard ? ['publisher'] : []),
+    ...(institution?.hasWildcard ? ['institution'] : []),
+  ];
+  if (withWildcards.length > 0) notices.push(wildcardNotice(withWildcards));
   if (subject?.notice) notices.push(subject.notice);
 
   return {
@@ -343,18 +363,15 @@ export function resolveArticleFilters(
 
   if (input.author !== undefined) {
     const author = repairWords(input.author);
-    // Word by word, because one that a wildcard splits is a phrase to the index.
-    const words = author
-      .split(/[\s,;]+/)
-      .map((word) => dropWildcards(word).text)
-      .filter(isSearchable);
-    if (words.length === 0) throw nothingToSearch('author', input.author);
+    const terms = parseAuthorTerms(author);
+    if (terms.length === 0) throw nothingToSearch('author', input.author);
     const { dropped, text } = dropWildcards(author);
     if (dropped) withWildcards.push('author');
     applied.author = text;
     matching.name = text;
+    matching.nameTerms = terms;
     clauses.push({
-      clause: `bibjson.author.name:(${words.map(phrase).join(' AND ')})`,
+      clause: authorClause(terms),
       input: 'author',
     });
   }

@@ -9,6 +9,7 @@ import {
   advance,
   asGiven,
   continuedQuery,
+  LAST_PAGE,
   longestInput,
   longestUrlChars,
   pageAt,
@@ -182,13 +183,38 @@ describe('the request that reads the next rows', () => {
     { drop: 0, offset: 0, page: 1, pageSize: 10, want: 10 },
     { drop: 0, offset: 0, page: 1, pageSize: 50, want: 50 },
     { drop: 0, offset: 0, page: 1, pageSize: 50, want: 200 },
+    { drop: 0, offset: 10, page: 2, pageSize: 10, want: 10 },
+    { drop: 0, offset: 20, page: 3, pageSize: 10, want: 10 },
+    { drop: 3, offset: 3, page: 1, pageSize: 8, want: 5 },
+    { drop: 10, offset: 10, page: 1, pageSize: 25, want: 15 },
     { drop: 43, offset: 43, page: 1, pageSize: 50, want: 7 },
     { drop: 44, offset: 44, page: 1, pageSize: 50, want: 7 },
-    { drop: 0, offset: 50, page: 2, pageSize: 50, want: 1 },
+    { drop: 0, offset: 50, page: 51, pageSize: 1, want: 1 },
+    { drop: 1, offset: 51, page: 2, pageSize: 50, want: 2 },
+    { drop: 0, offset: 100, page: 6, pageSize: 20, want: 20 },
+    { drop: 0, offset: 990, page: 100, pageSize: 10, want: 10 },
     { drop: 49, offset: 999, page: 20, pageSize: 50, want: 50 },
   ])('reads $want rows from $offset as page $page of $pageSize', ({ offset, want, ...request }) => {
     expect(pageAt(offset, want)).toEqual(request);
   });
+
+  it.each([
+    { drop: 0, maxPageSize: 5, offset: 0, page: 1, pageSize: 5, want: 10 },
+    { drop: 0, maxPageSize: 5, offset: 5, page: 2, pageSize: 5, want: 5 },
+    { drop: 0, maxPageSize: 5, offset: 10, page: 3, pageSize: 5, want: 10 },
+    { drop: 2, maxPageSize: 5, offset: 7, page: 2, pageSize: 5, want: 7 },
+    { drop: 3, maxPageSize: 4, offset: 3, page: 1, pageSize: 4, want: 5 },
+    { drop: 1, maxPageSize: 2, offset: 3, page: 2, pageSize: 2, want: 5 },
+    { drop: 0, maxPageSize: 2, offset: 1, page: 2, pageSize: 1, want: 1 },
+    { drop: 1, maxPageSize: 2, offset: 1, page: 1, pageSize: 2, want: 2 },
+    { drop: 0, maxPageSize: 1, offset: 999, page: 1_000, pageSize: 1, want: 1 },
+    { drop: 8, maxPageSize: 10, offset: 998, page: 100, pageSize: 10, want: 5 },
+  ])(
+    'caps pageSize at $maxPageSize when reading $want rows from $offset',
+    ({ maxPageSize, offset, want, ...request }) => {
+      expect(pageAt(offset, want, maxPageSize)).toEqual(request);
+    },
+  );
 });
 
 describe('building a URL', () => {
@@ -208,7 +234,22 @@ describe('building a URL', () => {
 describe('measuring the longest URL of a search', () => {
   const API = 'https://doaj.org/api/v4/search/journals/';
   const urlOf = (query: string, sort: string) =>
-    `${API}${encodeURIComponent(query)}?page=20&pageSize=50&sort=${sort}`;
+    `${API}${encodeURIComponent(query)}?page=1000&pageSize=1&sort=${sort}`;
+
+  it('reserves 21 characters for the longest halved page query (?page=1000&pageSize=1)', () => {
+    expect(LAST_PAGE).toEqual({ page: 1_000, pageSize: 1 });
+    const plan = planSearch('journals', { clauses: [{ clause: 'a:"b"', input: 'x' }] }, 'newest');
+    const longest = longestUrlChars(plan);
+    expect(
+      searchUrl('journals', 'a:"b"', 'index.date:desc', { page: 1_000, pageSize: 1 }).length,
+    ).toBe(longest);
+    expect(
+      searchUrl('journals', 'a:"b"', 'index.date:desc', { page: 100, pageSize: 10 }).length,
+    ).toBe(longest);
+    expect(
+      searchUrl('journals', 'a:"b"', 'index.date:desc', { page: 20, pageSize: 50 }).length,
+    ).toBe(longest - 1);
+  });
 
   it('counts the clause that continues a dated order', () => {
     const plan = planSearch(
@@ -251,17 +292,17 @@ describe('measuring the longest URL of a search', () => {
 
 describe('giving something up so that a search fits', () => {
   /** A clause of names whose other spellings take `more` characters. */
-  const named = (chars: number, more: number) => ({
+  const named = (chars: number, more: number, input = 'publisher') => ({
     asGiven: `a:"${'x'.repeat(chars)}"`,
     clause: `a:"${'x'.repeat(chars + more)}"`,
-    input: 'publisher',
+    input,
   });
   const LIMIT = 4_097;
   const words = (count: number) =>
     textQuery(Array.from({ length: count }, (_, at) => `lagoon${at}`).join(' '));
   const outcome = (query: SearchQuery, asked: SortName) => {
-    const { asGivenInput, plan, sort } = planToFit('journals', query, asked);
-    return { asGivenInput, fits: longestUrlChars(plan) <= LIMIT, sort };
+    const { asGivenInputs, plan, sort } = planToFit('journals', query, asked);
+    return { asGivenInputs, fits: longestUrlChars(plan) <= LIMIT, sort };
   };
 
   it('gives up nothing while everything fits', () => {
@@ -279,7 +320,7 @@ describe('giving something up so that a search fits', () => {
   it('gives up the spellings before the names, in the order asked for', () => {
     const query = { ...words(3), clauses: [named(100, 4_000)] };
     expect(outcome(query, 'best_match')).toEqual({
-      asGivenInput: 'publisher',
+      asGivenInputs: ['publisher'],
       fits: true,
       sort: 'best_match',
     });
@@ -291,7 +332,7 @@ describe('giving something up so that a search fits', () => {
     const query = { ...words(27), clauses: [named(100, 4_000)] };
     expect(outcome({ ...query, clauses: [] }, 'best_match').sort).toBe('added_newest');
     expect(outcome(query, 'best_match')).toEqual({
-      asGivenInput: 'publisher',
+      asGivenInputs: ['publisher'],
       fits: true,
       sort: 'added_newest',
     });
@@ -301,7 +342,7 @@ describe('giving something up so that a search fits', () => {
     'keeps sort %s, which no other is shorter than',
     (sort) => {
       expect(outcome({ clauses: [named(100, 4_000)] }, sort)).toEqual({
-        asGivenInput: 'publisher',
+        asGivenInputs: ['publisher'],
         fits: true,
         sort,
       });
@@ -312,13 +353,13 @@ describe('giving something up so that a search fits', () => {
     const room = LIMIT - longestUrlChars(planSearch('journals', { clauses: [named(9, 0)] }, 'id'));
     const spelled = (more: number) => outcome({ clauses: [named(9, more)] }, 'id');
     expect(spelled(room)).toEqual({ fits: true, sort: 'id' });
-    expect(spelled(room + 1)).toEqual({ asGivenInput: 'publisher', fits: true, sort: 'id' });
+    expect(spelled(room + 1)).toEqual({ asGivenInputs: ['publisher'], fits: true, sort: 'id' });
   });
 
   it('ends with the names as given when nothing fits', () => {
     const query = { ...words(3), clauses: [named(5_000, 100)] };
     expect(outcome(query, 'best_match')).toEqual({
-      asGivenInput: 'publisher',
+      asGivenInputs: ['publisher'],
       fits: false,
       sort: 'added_newest',
     });
@@ -326,14 +367,95 @@ describe('giving something up so that a search fits', () => {
     expect(outcome(plain, 'id')).toEqual({ fits: false, sort: 'id' });
   });
 
-  it('keeps every clause without other spellings', () => {
+  it('keeps every clause without other spellings and collects all spelled inputs in order', () => {
     const other = { clause: 'b:true', input: 'waiver' };
-    const query = { clauses: [other, named(3, 9), other] };
-    expect(asGiven(query)).toEqual({
-      input: 'publisher',
+    const query = { clauses: [other, named(3, 9, 'publisher'), other] };
+    const reduced = asGiven(query);
+    expect(reduced).toEqual({
+      inputs: ['publisher'],
       query: { clauses: [other, { clause: 'a:"xxx"', input: 'publisher' }, other] },
     });
+    expect(asGiven(reduced!.query)).toBeUndefined();
     expect(asGiven({ clauses: [other] })).toBeUndefined();
+  });
+
+  it('collects text.asGiven first, then distinct clause inputs in order', () => {
+    const baseText = textQuery('rice').text!;
+    const expandedText = {
+      anywhere: `${baseText.anywhere} OR bibjson.keywords:"rice's"`,
+      asGiven: baseText,
+      inTitle: baseText.inTitle,
+      input: 'query',
+      titleTerms: baseText.titleTerms,
+    };
+    const query: SearchQuery = {
+      clauses: [
+        named(3, 9, 'publisher'),
+        { clause: 'b:true', input: 'waiver' },
+        named(4, 8, 'institution'),
+        named(2, 5, 'publisher'),
+      ],
+      text: expandedText,
+    };
+    const reduced = asGiven(query);
+    expect(reduced).toEqual({
+      inputs: ['query', 'publisher', 'institution'],
+      query: {
+        clauses: [
+          { clause: 'a:"xxx"', input: 'publisher' },
+          { clause: 'b:true', input: 'waiver' },
+          { clause: 'a:"xxxx"', input: 'institution' },
+          { clause: 'a:"xx"', input: 'publisher' },
+        ],
+        text: baseText,
+      },
+    });
+    expect(asGiven(reduced!.query)).toBeUndefined();
+  });
+
+  it('falls back on text.asGiven alone, yielding best_match before spellings', () => {
+    const shortText = textQuery('rice').text!;
+    const longInTitle = `(index.title:"${'a'.repeat(1_800)}")`;
+    const longAnywhere = `(${longInTitle} OR bibjson.keywords:"${'b'.repeat(800)}")`;
+    const mediumQuery: SearchQuery = {
+      clauses: [],
+      text: {
+        anywhere: longAnywhere,
+        asGiven: shortText,
+        inTitle: longInTitle,
+        input: 'query',
+        titleTerms: longInTitle,
+      },
+    };
+    // In best_match, segment 2 repeats titleTerms and exceeds 4,097; in added_newest it fits with spellings.
+    expect(outcome(mediumQuery, 'best_match')).toEqual({ fits: true, sort: 'added_newest' });
+
+    const hugeQuery: SearchQuery = {
+      clauses: [],
+      text: {
+        anywhere: `(index.title:"${'a'.repeat(4_100)}")`,
+        asGiven: shortText,
+        inTitle: `(index.title:"${'a'.repeat(4_100)}")`,
+        input: 'query',
+        titleTerms: `(index.title:"${'a'.repeat(4_100)}")`,
+      },
+    };
+    expect(outcome(hugeQuery, 'best_match')).toEqual({
+      asGivenInputs: ['query'],
+      fits: true,
+      sort: 'best_match',
+    });
+  });
+
+  it('names both publisher and institution when both drop spellings', () => {
+    const query: SearchQuery = {
+      clauses: [named(100, 2_200, 'publisher'), named(100, 2_200, 'institution')],
+    };
+    expect(outcome(query, 'id')).toEqual({
+      asGivenInputs: ['publisher', 'institution'],
+      fits: true,
+      sort: 'id',
+    });
   });
 });
 

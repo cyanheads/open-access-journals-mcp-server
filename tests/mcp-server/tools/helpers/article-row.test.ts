@@ -18,11 +18,9 @@ const [html = ''] = toHtml([
   articleRowLines({
     abstract: ABSTRACT,
     added_on: '2026-06-30',
+    affiliations: [HOSTILE, 'Skerry Marine Station'],
     author_count: 2,
-    author_details: [
-      { affiliations: [HOSTILE, 'Skerry Marine Station'], name: HOSTILE, orcid: '1*2*3' },
-      {},
-    ],
+    author_details: [{ affiliation_numbers: [1, 2], name: HOSTILE, orcid: '1*2*3' }, {}],
     authors: [HOSTILE, 'Ilse Varnholt'],
     doi: '10.5555/(sici)1<2::aid-a_b_c>3.0.co;2-#',
     full_text: [
@@ -69,12 +67,34 @@ describe('values that mean something in Markdown', () => {
     });
   });
 
-  it('keep each author on a line of their own', () => {
+  it('keep each affiliation in a numbered list and each author on a line of their own', () => {
+    const [, affiliationsList = ''] =
+      /<strong>Affiliations:<\/strong>\n<ol>\n(.*?)<\/ol>/s.exec(html) ?? [];
+    expect(
+      [...affiliationsList.matchAll(/<li>(.*?)<\/li>/gs)].map(([, text = '']) => textOf(text)),
+    ).toEqual([HOSTILE, 'Skerry Marine Station']);
+
     const [, list = ''] = /<strong>Author details:<\/strong>\n<ul>\n(.*?)<\/ul>/s.exec(html) ?? [];
     expect([...list.matchAll(/<li>(.*?)<\/li>/gs)].map(([, text = '']) => textOf(text))).toEqual([
-      `${HOSTILE} · ORCID iD 1*2*3 · affiliations: ${HOSTILE} | Skerry Marine Station`,
+      `${HOSTILE} · ORCID iD 1*2*3 · affiliations: 1, 2`,
       'not recorded · ORCID iD not recorded · affiliations: not recorded',
     ]);
+  });
+
+  it('omits Affiliations when no author has an affiliation', () => {
+    const [withoutAffiliations = ''] = toHtml([
+      articleRowLines({
+        added_on: '2026-06-30',
+        author_count: 1,
+        author_details: [{ name: 'Ilse Varnholt' }],
+        authors: ['Ilse Varnholt'],
+        full_text: [],
+        journal: { issns: [] },
+        record_url: RECORD,
+      }).join('\n'),
+    ]);
+    expect(withoutAffiliations).not.toContain('Affiliations:');
+    expect(withoutAffiliations).toContain('affiliations: not recorded');
   });
 
   it('keep the abstract in one quotation, every line break included', () => {
@@ -88,6 +108,6 @@ describe('values that mean something in Markdown', () => {
       decodeURI(href).replaceAll('&amp;', '&'),
     );
     expect(targets).toEqual([PAPER, RECORD]);
-    expect(html).not.toMatch(/<(?!\/?(?:a|blockquote|br|li|p|strong|ul)\b)/);
+    expect(html).not.toMatch(/<(?!\/?(?:a|blockquote|br|li|ol|p|strong|ul)\b)/);
   });
 });

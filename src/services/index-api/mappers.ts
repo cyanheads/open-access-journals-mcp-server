@@ -4,6 +4,7 @@
  * @module services/index-api/mappers
  */
 
+import { type AuthorNameTerm, parseAuthorTerms } from '@/services/journals/author-initials.js';
 import { canonicalIssns, normalizeDoi, normalizeOrcid } from '@/services/journals/identifiers.js';
 import { monthNumber } from '@/services/journals/month-name.js';
 import { highestPrices } from '@/services/journals/prices.js';
@@ -73,8 +74,10 @@ export interface ArticleRow {
   abstract?: string;
   /** The day of the first deposit. A changed or a returned record keeps it. */
   added_on: string;
+  /** Distinct plain-text affiliations in order of first appearance. Absent unless `include` has `authors` and at least one exists. */
+  affiliations?: string[];
   author_count: number;
-  author_details?: { affiliations?: string[]; name?: string; orcid?: string }[];
+  author_details?: { affiliation_numbers?: number[]; name?: string; orcid?: string }[];
   /** The first {@link LISTED_AUTHORS} names. */
   authors: string[];
   doi?: string;
@@ -103,6 +106,8 @@ export interface AuthorCriteria {
   affiliations?: readonly string[] | undefined;
   /** Every word in the name, in any order. */
   name?: string | undefined;
+  /** Parsed name terms (words and initial groups). Derived from `name` when absent. */
+  nameTerms?: readonly AuthorNameTerm[] | undefined;
   /** Canonical form, without the resolver prefix. */
   orcid?: string | undefined;
 }
@@ -226,7 +231,7 @@ export function toArticleRow(
     }),
     author_count: authors.length,
     authors: firstNames(authors),
-    ...(include.includes('authors') && { author_details: authors.map(toAuthorDetail) }),
+    ...(include.includes('authors') && mapAuthorDetails(authors)),
     ...(matching && { matched_authors: matchedAuthors(authors, matching) }),
     journal: {
       ...compact({ title: journal.title }),
@@ -284,12 +289,54 @@ export function recordDois({ bibjson }: ArticleRecord): string[] {
   );
 }
 
-function toAuthorDetail(author: ArticleAuthor) {
-  const { affiliations, name } = author;
+function mapAuthorDetails(authors: readonly ArticleAuthor[]): {
+  affiliations?: string[];
+  author_details: NonNullable<ArticleRow['author_details']>;
+} {
+  const rawCache = new Map<string, string | undefined>();
+  const numberByClean = new Map<string, number>();
+  const affiliations: string[] = [];
+
+  const cleanAffiliation = (raw: string): string | undefined => {
+    if (rawCache.has(raw)) return rawCache.get(raw);
+    const cleaned = textOf(raw);
+    rawCache.set(raw, cleaned);
+    return cleaned;
+  };
+
+  const numberFor = (raw: string): number | undefined => {
+    const cleaned = cleanAffiliation(raw);
+    if (cleaned === undefined) return;
+    let number = numberByClean.get(cleaned);
+    if (number === undefined) {
+      affiliations.push(cleaned);
+      number = affiliations.length;
+      numberByClean.set(cleaned, number);
+    }
+    return number;
+  };
+
+  const author_details = authors.map((author) => toAuthorDetail(author, numberFor));
+  return {
+    ...(affiliations.length > 0 && { affiliations }),
+    author_details,
+  };
+}
+
+function toAuthorDetail(author: ArticleAuthor, numberFor: (raw: string) => number | undefined) {
+  const seen = new Set<number>();
+  const affiliationNumbers: number[] = [];
+  for (const raw of author.affiliations ?? []) {
+    const number = numberFor(raw);
+    if (number !== undefined && !seen.has(number)) {
+      seen.add(number);
+      affiliationNumbers.push(number);
+    }
+  }
   return compact({
-    name: textOf(name),
+    name: textOf(author.name),
     orcid: bareOrcid(author),
-    affiliations: linesOf(affiliations),
+    affiliation_numbers: affiliationNumbers.length > 0 ? affiliationNumbers : undefined,
   });
 }
 
@@ -301,22 +348,40 @@ function bareOrcid({ orcid_id: orcid }: ArticleAuthor): string | undefined {
 /** Stands for an author who matched and has neither a name nor an iD, so that the match still shows. */
 const NAMELESS = '(no name recorded)';
 
+type AuthorNameMatcher = (words: ReadonlySet<string>, padded: string) => boolean;
+
+function authorNameMatchers(terms: readonly AuthorNameTerm[]): AuthorNameMatcher[] {
+  return terms.flatMap((term): AuthorNameMatcher[] => {
+    if (term.kind === 'word') {
+      const wanted = foldPhrase(term.word).split(' ').filter(Boolean);
+      return wanted.length > 0 ? [(words) => wanted.every((word) => words.has(word))] : [];
+    }
+    const spaced = ` ${foldPhrase(term.letters.join(' '))} `;
+    const fused = ` ${foldPhrase(term.letters.join(''))} `;
+    return [(_words, padded) => padded.includes(spaced) || padded.includes(fused)];
+  });
+}
+
 /**
  * Authors who satisfy every criterion given, by name, or by ORCID iD where the
  * record has no name. The text is compared as deposited, as the index does:
- * whole words, any case, no accents. Empty when the matches are spread over
- * several people.
+ * whole words, any case, no accents; multi-letter initials match across dotted,
+ * spaced, and joined forms contiguously within one author. Empty when the
+ * matches are spread over several people.
  */
 function matchedAuthors(
   authors: readonly ArticleAuthor[],
-  { affiliations, name, orcid }: AuthorCriteria,
+  { affiliations, name, nameTerms, orcid }: AuthorCriteria,
 ): string[] {
-  const nameWords = name ? foldPhrase(name).split(' ') : [];
+  const terms = nameTerms ?? (name ? parseAuthorTerms(name) : []);
+  const matchName = authorNameMatchers(terms);
   const holdsAffiliation = affiliations && containsPhrases(affiliations);
   return authors.flatMap((author) => {
-    const words = new Set(foldPhrase(author.name ?? '').split(' '));
+    const folded = foldPhrase(author.name ?? '');
+    const words = new Set(folded ? folded.split(' ') : []);
+    const padded = ` ${folded} `;
     const fits =
-      nameWords.every((word) => words.has(word)) &&
+      matchName.every((matches) => matches(words, padded)) &&
       (!orcid || normalizeOrcid(author.orcid_id ?? '') === orcid) &&
       (!holdsAffiliation || author.affiliations?.some(holdsAffiliation));
     return fits ? (textOf(author.name) ?? bareOrcid(author) ?? NAMELESS) : [];

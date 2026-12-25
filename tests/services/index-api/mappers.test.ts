@@ -222,11 +222,12 @@ describe('an article row', () => {
       articleRow(fixtureRecord(ORCID_PAIR), { include: ['abstract', 'authors', 'keywords'] }),
     ).toStrictEqual({
       abstract: 'Background: An invented abstract about teaching.\n\nResults: Invented as well.',
+      affiliations: ['Department of Imaginary Studies, University of Example, Brazil'],
       author_count: 2,
       author_details: [
         { name: 'Marisol Quennell', orcid: '0000-0002-1825-0097' },
         {
-          affiliations: ['Department of Imaginary Studies, University of Example, Brazil'],
+          affiliation_numbers: [1],
           name: 'Tobias Ferrand-Oyelaran',
           orcid: '0000-0000-0000-0001',
         },
@@ -298,9 +299,77 @@ describe('an article row', () => {
   it('adds the abstract, authors, and keywords only when asked', () => {
     const row = articleRow(fixtureRecord(TOPIC));
     expect(row).not.toHaveProperty('abstract');
+    expect(row).not.toHaveProperty('affiliations');
     expect(row).not.toHaveProperty('author_details');
     expect(row).not.toHaveProperty('keywords');
     expect(row).not.toHaveProperty('matched_authors');
+  });
+
+  it('deduplicates affiliations into a 1-based article list and omits it when none exist', () => {
+    const author = [
+      {
+        affiliations: [
+          'Texas A&amp;M University',
+          'CERN, Geneva; University of Example',
+          '<b>Texas A&M</b> University',
+        ],
+        name: 'First Author',
+      },
+      {
+        affiliations: ['Texas A&amp;M University', '<p></p>'],
+        name: 'Second Author',
+      },
+      {
+        affiliations: ['<p></p>'],
+        name: 'Third Author',
+      },
+    ];
+    const row = articleRow(sparseRecord('dedup', { author }), { include: ['authors'] });
+    expect(row.affiliations).toEqual([
+      'Texas A&M University',
+      'CERN, Geneva; University of Example',
+    ]);
+    expect(row.author_details).toStrictEqual([
+      { affiliation_numbers: [1, 2], name: 'First Author' },
+      { affiliation_numbers: [1], name: 'Second Author' },
+      { name: 'Third Author' },
+    ]);
+
+    // Omitted when include omits authors.
+    const withoutAuthors = articleRow(sparseRecord('dedup', { author }));
+    expect(withoutAuthors).not.toHaveProperty('affiliations');
+    expect(withoutAuthors).not.toHaveProperty('author_details');
+
+    // Omitted when include has authors but no author has a non-empty cleaned affiliation.
+    const onlyMarkup = articleRow(
+      sparseRecord('empty-aff', { author: [{ affiliations: ['<p></p>'], name: 'Solo' }] }),
+      { include: ['authors'] },
+    );
+    expect(onlyMarkup).not.toHaveProperty('affiliations');
+    expect(onlyMarkup.author_details).toStrictEqual([{ name: 'Solo' }]);
+  });
+
+  it('deduplicates thousands of authors sharing 200 affiliations into compact numbers', () => {
+    const pool = Array.from({ length: 200 }, (_, index) => `Institute ${index + 1}, Country`);
+    const author = Array.from({ length: 2_538 }, (_, index) => ({
+      affiliations: [pool[index % pool.length]!],
+      name: `Author ${index + 1}`,
+    }));
+    const row = articleRow(sparseRecord('collab', { author }), { include: ['authors'] });
+    expect(row.affiliations).toEqual(pool);
+    expect(row.author_details).toHaveLength(2_538);
+    expect(row.author_details?.[0]).toStrictEqual({
+      affiliation_numbers: [1],
+      name: 'Author 1',
+    });
+    expect(row.author_details?.[199]).toStrictEqual({
+      affiliation_numbers: [200],
+      name: 'Author 200',
+    });
+    expect(row.author_details?.[200]).toStrictEqual({
+      affiliation_numbers: [1],
+      name: 'Author 201',
+    });
   });
 
   it('lists the first ten names and counts everyone', () => {
@@ -414,10 +483,8 @@ describe('article text that holds markup', () => {
 
   it('leaves what the cleaning empties absent, and still counts the author', () => {
     const row = articleRow(sparseRecord('marked', MARKED), { include: every });
-    expect(row.author_details).toStrictEqual([
-      { affiliations: ['Texas A&M University'], name: 'Zoë Varga' },
-      {},
-    ]);
+    expect(row.affiliations).toEqual(['Texas A&M University']);
+    expect(row.author_details).toStrictEqual([{ affiliation_numbers: [1], name: 'Zoë Varga' }, {}]);
     expect(row.author_count).toBe(2);
     const emptied = { abstract: '<p></p>', keywords: ['<br/>'], title: '<!-- a -->' };
     const bare = articleRow(sparseRecord('emptied', emptied), { include: every });
@@ -585,5 +652,112 @@ describe('the authors who match a search', () => {
       articleRow(sparseRecord('deposited', { author: [texan] }), { matching }).matched_authors;
     expect(named({ affiliations: ['Texas A&amp;M University'] })).toEqual(['Ilse Varga']);
     expect(named({ affiliations: ['Texas amp'] })).toEqual([]);
+  });
+
+  describe('multi-letter initials', () => {
+    const deposited = [
+      { name: 'John P. A. Ioannidis' },
+      { name: 'John P.A. Ioannidis' },
+      { name: 'John P A Ioannidis' },
+      { name: 'John PA Ioannidis' },
+      { name: 'John A. P. Ioannidis' },
+      { name: 'John P. X. A. Ioannidis' },
+      { name: 'John Paul Ioannidis' },
+    ];
+    const matchDeposited = (name: string) =>
+      articleRow(sparseRecord('initials', { author: deposited }), { matching: { name } })
+        .matched_authors;
+
+    it.each([
+      'John P. A. Ioannidis',
+      'John P.A. Ioannidis',
+      'John P.A Ioannidis',
+      'John PA Ioannidis',
+    ])(
+      'matches all written initial forms for %j and rejects reversed, split, or prefix names',
+      (query) => {
+        expect(matchDeposited(query)).toEqual([
+          'John P. A. Ioannidis',
+          'John P.A. Ioannidis',
+          'John P A Ioannidis',
+          'John PA Ioannidis',
+        ]);
+      },
+    );
+
+    it.each(['J.P.A. Ioannidis', 'J. P. A. Ioannidis', 'J. P.A. Ioannidis', 'JPA Ioannidis'])(
+      'matches three-letter initial groups for %j across forms',
+      (query) => {
+        const authors = [
+          { name: 'J. P. A. Ioannidis' },
+          { name: 'J.P.A. Ioannidis' },
+          { name: 'J P A Ioannidis' },
+          { name: 'JPA Ioannidis' },
+          { name: 'Ioannidis, J. P. A.' },
+          { name: 'Ioannidis, JPA' },
+          { name: 'J. A. P. Ioannidis' },
+          { name: 'J. P. Ioannidis' },
+        ];
+        expect(
+          articleRow(sparseRecord('jpa', { author: authors }), { matching: { name: query } })
+            .matched_authors,
+        ).toEqual([
+          'J. P. A. Ioannidis',
+          'J.P.A. Ioannidis',
+          'J P A Ioannidis',
+          'JPA Ioannidis',
+          'Ioannidis, J. P. A.',
+          'Ioannidis, JPA',
+        ]);
+      },
+    );
+
+    it('matches accented Latin and Cyrillic initial groups across forms', () => {
+      const latin = [
+        { name: 'É. Á. García' },
+        { name: 'E. A. Garcia' },
+        { name: 'EA García' },
+        { name: 'Á. É. García' },
+      ];
+      expect(
+        articleRow(sparseRecord('accented', { author: latin }), {
+          matching: { name: 'É. Á. García' },
+        }).matched_authors,
+      ).toEqual(['É. Á. García', 'E. A. Garcia', 'EA García']);
+
+      const cyrillic = [
+        { name: 'А. С. Пушкин' },
+        { name: 'А.С. Пушкин' },
+        { name: 'АС Пушкин' },
+        { name: 'С. А. Пушкин' },
+      ];
+      expect(
+        articleRow(sparseRecord('cyrillic', { author: cyrillic }), {
+          matching: { name: 'А. С. Пушкин' },
+        }).matched_authors,
+      ).toEqual(['А. С. Пушкин', 'А.С. Пушкин', 'АС Пушкин']);
+    });
+
+    it('rejects initials split across two co-authors', () => {
+      const split = [{ name: 'John P. Smith' }, { name: 'A. Ioannidis' }];
+      expect(
+        articleRow(sparseRecord('split', { author: split }), {
+          matching: { name: 'John P. A. Ioannidis' },
+        }).matched_authors,
+      ).toEqual([]);
+    });
+
+    it('keeps a single initial as a single whole-word match', () => {
+      const authors = [
+        { name: 'John P. Ioannidis' },
+        { name: 'John P. A. Ioannidis' },
+        { name: 'John Paul Ioannidis' },
+      ];
+      expect(
+        articleRow(sparseRecord('single', { author: authors }), {
+          matching: { name: 'John P. Ioannidis' },
+        }).matched_authors,
+      ).toEqual(['John P. Ioannidis', 'John P. A. Ioannidis']);
+    });
   });
 });

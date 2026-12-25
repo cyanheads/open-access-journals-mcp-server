@@ -79,8 +79,8 @@ interface SampleRead extends VenueSample {
 }
 
 export interface VenueSearch extends Omit<SampleRead, 'journals'> {
-  /** Input whose names were searched only as given. Absent when every spelling was. */
-  asGivenInput?: string;
+  /** Inputs whose text or names were searched only as given. Absent when every spelling was. */
+  asGivenInputs?: readonly string[];
   /** Journals in the sample, before the filters. */
   journalsSeen: number;
   /** Every journal that fits, in order. */
@@ -98,7 +98,7 @@ export async function findVenues(
   services: VenueServices,
   call: IndexCall,
 ): Promise<VenueSearch> {
-  const { articles, asGivenInput, clauses } = fitNames(topic, [
+  const { articles, asGivenInputs, clauses } = fitNames(topic, [
     ...filters.clauses,
     stillPublishing(services.now()),
   ]);
@@ -113,26 +113,92 @@ export async function findVenues(
   if (failure) throw failure;
   return {
     ...read,
-    ...(asGivenInput !== undefined && { asGivenInput }),
+    ...(asGivenInputs !== undefined && { asGivenInputs }),
     journalsSeen: journals.length,
     venues: joinVenues(journals, found, filters.liveRowFits),
   };
 }
 
 /**
- * The article query and the journal conditions with every spelling of a name,
- * or, when either has no room for them, both with the names as given. The two
- * have to agree: a journal sampled for one spelling must not fail for another.
+ * The article query and the journal conditions with every spelling of a text or
+ * name, or, when either has no room for them, only the inputs whose spellings
+ * had to drop. `publisher` sits in both queries, so the two always agree on it:
+ * a journal sampled for one spelling must not fail for another.
  */
 function fitNames(topic: SearchQuery, clauses: readonly QueryClause[]) {
-  const given = asGiven({ clauses });
-  const fits = hasRoomForIssns(clauses) && isSendable(planSearch('articles', topic, SAMPLE_SORT));
-  if (fits || !given) return { articles: topic, clauses };
+  const dropped = new Set<string>();
+  let articles = topic;
+  let journalClauses = clauses;
+
+  // Journal lookup carries no topic text, so only journal-clause spellings can help it fit.
+  if (!hasRoomForIssns(journalClauses)) {
+    const given = asGiven({ clauses: journalClauses });
+    if (given) {
+      for (const name of given.inputs) dropped.add(name);
+      journalClauses = given.query.clauses;
+      articles = dropClauseSpellings(articles, dropped);
+    }
+  }
+
+  // Article sample can drop topic spellings independently of publisher/institution spellings.
+  if (!isSendable(planSearch('articles', articles, SAMPLE_SORT))) {
+    const withoutTopic = withoutTopicSpellings(articles);
+    const articleClauseGiven = asGiven({ clauses: articles.clauses });
+    if (withoutTopic && isSendable(planSearch('articles', withoutTopic.query, SAMPLE_SORT))) {
+      dropped.add(withoutTopic.input);
+      articles = withoutTopic.query;
+    } else if (articleClauseGiven) {
+      const synced = new Set(articleClauseGiven.inputs);
+      const onlyClauses = dropClauseSpellings(articles, synced);
+      if (isSendable(planSearch('articles', onlyClauses, SAMPLE_SORT))) {
+        for (const name of synced) dropped.add(name);
+        articles = onlyClauses;
+        journalClauses = stripClauseSpellings(journalClauses, synced);
+      } else {
+        if (withoutTopic) dropped.add(withoutTopic.input);
+        for (const name of synced) dropped.add(name);
+        articles = dropClauseSpellings(withoutTopic?.query ?? articles, synced);
+        journalClauses = stripClauseSpellings(journalClauses, synced);
+      }
+    } else if (withoutTopic) {
+      dropped.add(withoutTopic.input);
+      articles = withoutTopic.query;
+    }
+  }
+
+  const ordered: string[] = [];
+  if (topic.text && dropped.has(topic.text.input)) ordered.push(topic.text.input);
+  for (const clause of clauses) {
+    if (dropped.has(clause.input) && !ordered.includes(clause.input)) ordered.push(clause.input);
+  }
   return {
-    articles: asGiven(topic)?.query ?? topic,
-    asGivenInput: given.input,
-    clauses: given.query.clauses,
+    articles,
+    ...(ordered.length > 0 && { asGivenInputs: ordered }),
+    clauses: journalClauses,
   };
+}
+
+function withoutTopicSpellings(
+  query: SearchQuery,
+): { input: string; query: SearchQuery } | undefined {
+  const { text } = query;
+  if (text?.asGiven === undefined) return;
+  return { input: text.input, query: { clauses: query.clauses, text: text.asGiven } };
+}
+
+function dropClauseSpellings(query: SearchQuery, names: ReadonlySet<string>): SearchQuery {
+  return { ...query, clauses: stripClauseSpellings(query.clauses, names) };
+}
+
+function stripClauseSpellings(
+  clauses: readonly QueryClause[],
+  names: ReadonlySet<string>,
+): QueryClause[] {
+  return clauses.map((part) =>
+    part.asGiven !== undefined && names.has(part.input)
+      ? { clause: part.asGiven, input: part.input }
+      : part,
+  );
 }
 
 async function readSample(

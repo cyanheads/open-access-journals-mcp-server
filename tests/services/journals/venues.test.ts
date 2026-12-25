@@ -5,12 +5,19 @@
  * @module tests/services/journals/venues.test
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { TtlCache } from '@/services/http/ttl-cache.js';
+import { createIndexService } from '@/services/index-api/index-service.js';
 import type { ArticleRow } from '@/services/index-api/mappers.js';
+import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
 import { type JournalRecord, JournalRecordSchema } from '@/services/index-api/records.js';
-import type { SampledJournal } from '@/services/journals/venue-sample.js';
-import { groupByJournal, joinVenues } from '@/services/journals/venues.js';
-import { sparseRecord } from '../../helpers/simulated-index.js';
+import { resolvePolicyFilters } from '@/services/journals/filters.js';
+import type { SampledJournal, VenueSample } from '@/services/journals/venue-sample.js';
+import { findVenues, groupByJournal, joinVenues } from '@/services/journals/venues.js';
+import { FIFTY_INSTITUTIONS } from '../../fixtures/search/institution-names.js';
+import { startCall } from '../../helpers/call-context.js';
+import { useFakeClock } from '../../helpers/fake-clock.js';
+import { simulateDirectory, sparseRecord } from '../../helpers/simulated-index.js';
 
 const [ONE, TWO, THREE, FOUR] = ['0000-0019', '0000-0027', '0000-0035', '0000-0043'];
 const ENDS_IN_X = '0000-006X';
@@ -135,5 +142,149 @@ describe('joining journal records', () => {
       ['b', 1],
       ['a', 1],
     ]);
+  });
+});
+
+describe('findVenues URL-length spelling fallback (fitNames)', () => {
+  const clock = useFakeClock();
+  const disposers: (() => void)[] = [];
+  afterEach(() => {
+    for (const dispose of disposers.splice(0)) dispose();
+  });
+
+  const runFind = async (
+    topicText: string,
+    filterInput: { institution?: string[]; publisher?: string[] } = {},
+  ) => {
+    const dir = simulateDirectory({
+      articles: [
+        sparseRecord('a1', {
+          journal: { issns: [ONE], publisher: 'Science and Technology' },
+          keywords: ['reef', "women's", 'research and development', 'topic0 & reef'],
+          title: 'Reef women’s research & development',
+          year: '2026',
+        }),
+      ],
+      journals: [
+        sparseRecord('j1', {
+          eissn: ONE,
+          institution: { name: 'Arts and Sciences' },
+          publisher: { name: 'Science and Technology' },
+          title: 'Reef Journal',
+        }),
+      ],
+    });
+    const index = createIndexService({
+      fetch: async (url) => dir.respond(new Request(url)),
+      now: clock.now,
+    });
+    disposers.push(() => index.dispose());
+    const samples = new TtlCache<VenueSample>({ maxEntries: 10, now: clock.now, ttlMs: 60_000 });
+    const parsed = parseQueryText(topicText);
+    if (!parsed) throw new Error('topic failed to parse');
+    const filters = resolvePolicyFilters({ apc_currency: 'USD', ...filterInput }, undefined);
+    const call = startCall();
+    const result = await clock.settle(
+      findVenues(
+        {
+          filters,
+          sample: 10,
+          topic: {
+            clauses: filters.articleClauses,
+            text: textCondition(parsed, 'articles', 'topic'),
+          },
+        },
+        { index, now: clock.now, samples },
+        call,
+      ),
+    );
+    return { dir, result };
+  };
+
+  it('drops topic spellings independently when topic alone overflows the article URL', async () => {
+    // 14 phrases with "&" expand 3x across 3 fields, overflowing 4,097 chars unless asGiven is used.
+    const topic = Array.from({ length: 14 }, (_, i) => `"topic${i} & reef"`).join(' OR ');
+    const { dir, result } = await runFind(topic);
+    expect(result.asGivenInputs).toEqual(['topic']);
+    const articleQuery = dir.seen.find(({ target }) => target === 'articles')?.query ?? '';
+    expect(articleQuery).not.toContain('&amp;');
+    expect(articleQuery).toContain('"topic0 & reef"');
+  });
+
+  it('drops institution spellings alone when institution overflows journal lookup, keeping topic spellings', async () => {
+    const longInstitutions = [...FIFTY_INSTITUTIONS.slice(0, 45), 'Arts and Sciences'];
+    const { dir, result } = await runFind("women's", { institution: longInstitutions });
+    expect(result.asGivenInputs).toEqual(['institution']);
+    const articleQuery = dir.seen.find(({ target }) => target === 'articles')?.query ?? '';
+    const journalQuery = dir.seen.find(({ target }) => target === 'journals')?.query ?? '';
+    expect(articleQuery).toContain('women’s');
+    expect(journalQuery).not.toContain('Arts & Sciences');
+    expect(journalQuery).toContain('"Arts and Sciences"');
+  });
+
+  it('drops both publisher and institution when journal lookup overflows with both expanded', async () => {
+    const longNames = Array.from(
+      { length: 18 },
+      (_, i) => `Science and Society ${i} ${'x'.repeat(25)}`,
+    );
+    const { dir, result } = await runFind("women's", {
+      institution: [...longNames, 'Arts and Sciences'],
+      publisher: [...longNames, 'Science and Technology'],
+    });
+    expect(result.asGivenInputs).toEqual(['publisher', 'institution']);
+    const articleQuery = dir.seen.find(({ target }) => target === 'articles')?.query ?? '';
+    const journalQuery = dir.seen.find(({ target }) => target === 'journals')?.query ?? '';
+    // Topic stays expanded because article query fits once publisher drops.
+    expect(articleQuery).toContain('women’s');
+    expect(articleQuery).not.toContain('Science & Technology');
+    expect(journalQuery).not.toContain('Science & Technology');
+    expect(journalQuery).not.toContain('Arts & Sciences');
+  });
+
+  it('drops topic only when journal lookup fits and dropping topic alone makes articles fit', async () => {
+    const topic = Array.from({ length: 14 }, (_, i) => `"topic${i} & reef"`).join(' OR ');
+    const { dir, result } = await runFind(topic, { publisher: ['Science and Technology'] });
+    expect(result.asGivenInputs).toEqual(['topic']);
+    const articleQuery = dir.seen.find(({ target }) => target === 'articles')?.query ?? '';
+    const journalQuery = dir.seen.find(({ target }) => target === 'journals')?.query ?? '';
+    expect(articleQuery).not.toContain('"topic0 &amp; reef"');
+    // Publisher stays expanded in both article and journal queries.
+    expect(articleQuery).toContain('"Science & Technology"');
+    expect(journalQuery).toContain('"Science & Technology"');
+  });
+
+  it('drops publisher in both queries while keeping institution expanded when only articles overflow', async () => {
+    const longPlainTopic = `reef ${'OR lagoon '.repeat(13)}`;
+    const names = Array.from(
+      { length: 3 },
+      (_, i) => `Science and Technology ${i} ${'x'.repeat(230)}`,
+    );
+    const { dir, result } = await runFind(longPlainTopic, {
+      institution: ['Arts and Sciences'],
+      publisher: [...names, 'Science and Technology'],
+    });
+    expect(result.asGivenInputs).toEqual(['publisher']);
+    const articleQuery = dir.seen.find(({ target }) => target === 'articles')?.query ?? '';
+    const journalQuery = dir.seen.find(({ target }) => target === 'journals')?.query ?? '';
+    expect(articleQuery).not.toContain('"Science & Technology"');
+    expect(journalQuery).not.toContain('"Science & Technology"');
+    expect(journalQuery).toContain('"Arts & Sciences"');
+  });
+
+  it('drops both topic and publisher when both overflow', async () => {
+    const topic = Array.from({ length: 12 }, (_, i) => `"topic${i} & reef"`).join(' OR ');
+    const longPublishers = Array.from(
+      { length: 20 },
+      (_, i) => `Science and Society ${i} ${'x'.repeat(28)}`,
+    );
+    const { dir, result } = await runFind(topic, {
+      publisher: [...longPublishers, 'Science and Technology'],
+    });
+    expect(result.asGivenInputs).toEqual(['topic', 'publisher']);
+    const articleQuery = dir.seen.find(({ target }) => target === 'articles')?.query ?? '';
+    const journalQuery = dir.seen.find(({ target }) => target === 'journals')?.query ?? '';
+    expect(articleQuery).not.toContain('"topic0 &amp; reef"');
+    expect(articleQuery).not.toContain('"Science & Technology"');
+    expect(journalQuery).not.toContain('"Science & Technology"');
   });
 });

@@ -139,6 +139,7 @@ describe('the policy filters', () => {
       author_keeps_copyright: true,
       country: ['BR', 'AR'],
       fees: 'none',
+      institution: ['Chinese Academy of Sciences'],
       language: ['es'],
       license: ['CC BY', 'CC0'],
       max_apc: 500,
@@ -157,6 +158,7 @@ describe('the policy filters', () => {
         author_keeps_copyright: 'true',
         country: '["BR","AR"]',
         fees: ' none',
+        institution: 'Chinese Academy of Sciences',
         language: 'es',
         license: 'cc-by, CC0 1.0',
         max_apc: '500',
@@ -206,5 +208,29 @@ describe('the policy filters', () => {
       expect(properties?.[name], name).toMatchObject({ description: expect.stringMatching(/\w/) });
     }
     expect(properties?.apc_currency).toMatchObject({ default: 'USD' });
+    expect(properties?.institution).toMatchObject({
+      description: expect.stringMatching(/accents count.*São Paulo.*Sao Paulo/i),
+    });
+    expect(properties?.country).toMatchObject({
+      description: expect.stringMatching(/three-letter.*U\.S\.A\..*aliases/i),
+    });
+    expect(properties?.language).toMatchObject({
+      description: expect.stringMatching(/pt-BR.*zh-Hans.*not the publisher country/i),
+    });
+  });
+
+  it('read institution as a list without splitting commas and cap it at 50', () => {
+    expect(filters.parse({ institution: 'Universidade de São Paulo, Campus' })).toMatchObject({
+      institution: ['Universidade de São Paulo, Campus'],
+    });
+    expect(
+      filters.parse({ institution: '["Chinese Academy of Sciences", "University of Warsaw"]' }),
+    ).toMatchObject({
+      institution: ['Chinese Academy of Sciences', 'University of Warsaw'],
+    });
+    expect(filters.parse({ institution: '' })).toEqual({ apc_currency: 'USD' });
+    const fifty = Array.from({ length: 50 }, (_, i) => `Society ${i}`);
+    expect(filters.parse({ institution: fifty }).institution).toHaveLength(50);
+    expect(filters.safeParse({ institution: [...fifty, 'Society 50'] }).success).toBe(false);
   });
 });

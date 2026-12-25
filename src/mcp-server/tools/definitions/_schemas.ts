@@ -130,10 +130,10 @@ export const policyFilterShape = {
     'Subjects, any of which may match, narrower subjects included. Each is a term such as Surgery, a path such as Medicine: Surgery, or a Library of Congress code such as R or QA1-939. oajournals_list_reference topic subjects lists them.',
   ),
   country: namesInput(MAX_LIST_CHARS).describe(
-    "Countries of the journal's publisher, any of which may match, as two-letter codes such as BR or English names.",
+    "Countries of the journal's publisher, any of which may match, as two- or three-letter ISO 3166-1 codes such as BR or BRA, dotted initialisms such as U.S.A. or U.K., or English names and common aliases.",
   ),
   language: namesInput(MAX_LIST_CHARS).describe(
-    'Languages the journal accepts manuscripts in, any of which may match, as codes such as es or English names.',
+    'Languages the journal accepts manuscripts in, any of which may match, as two- or three-letter codes such as es or por, English names, or regional/script tags such as pt-BR or zh-Hans (a region tag matches the language, not the publisher country).',
   ),
   license: vocabularyInput(LICENSES, findLicense).describe(
     'Licenses the journal publishes under, any of which may match. Many journals offer several.',
@@ -155,6 +155,9 @@ export const policyFilterShape = {
   ),
   publisher: namesInput().describe(
     'Publisher names, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, so University Press finds every publisher with those words together. & and "and" find each other.',
+  ),
+  institution: namesInput().describe(
+    'Society or institution names recorded on the journal, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, and accents count (Universidade de São Paulo differs from Universidade de Sao Paulo). Either apostrophe finds both, and so do & and "and".',
   ),
   added_since: blankAsUnset(z.iso.date().optional()).describe(
     'Earliest date the journal was added to DOAJ, as YYYY-MM-DD. Can miss a journal that came back after a withdrawal, which can keep its first date.',

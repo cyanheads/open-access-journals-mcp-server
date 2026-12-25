@@ -107,6 +107,10 @@ describe('the instructions', () => {
   it('name every tool, and none that does not exist', () => {
     expect(toolsIn(app.instructions ?? '')).toEqual(TOOLS);
   });
+
+  it('warn that DOAJ article records do not mark retractions', () => {
+    expect(app.instructions ?? '').toMatch(/retraction.*Crossref/i);
+  });
 });
 
 describe('the published skill', () => {
