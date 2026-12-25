@@ -7,7 +7,9 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
+import { isSearchable } from '@/services/index-api/query-text.js';
 import { getClock, getFileStore } from '@/services/init-services.js';
+import { foldText } from '@/services/journals/title-key.js';
 import {
   entriesContaining,
   NO_COUNTS,
@@ -110,6 +112,13 @@ export const listReferenceTool = tool(NAME, {
         "A source file has not loaded yet. Repeat the call in a minute; oajournals_list_reference topic coverage shows each file's state.",
     },
     {
+      reason: 'invalid_query',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'contains holds no letter or digit.',
+      retryable: false,
+      recovery: 'Give at least one letter or digit in contains, or leave it out for the full list.',
+    },
+    {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The cursor is malformed, belongs to other inputs, or its list has since changed.',
@@ -121,6 +130,12 @@ export const listReferenceTool = tool(NAME, {
 
   async handler(input, ctx) {
     const { contains, cursor, topic } = input;
+    if (contains !== undefined && !isSearchable(foldText(contains))) {
+      throw ctx.fail(
+        'invalid_query',
+        `contains "${contains}" holds no letter or digit to search for.`,
+      );
+    }
     const page = limit.apply(input.limit, { input: 'limit', tool: NAME }, ctx);
     const hash = inputHash(NAME, input);
     const from = cursor

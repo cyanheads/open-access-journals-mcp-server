@@ -14,6 +14,7 @@ import { PLOS_ONE } from '../../fixtures/index-controls.js';
 import { FILES_RECOVERY, FILES_UNAVAILABLE, invalidCursor } from '../../fixtures/texts.js';
 import { CALL_BUDGET_MS } from '../../helpers/call-context.js';
 import { HOUR_MS, useFakeClock } from '../../helpers/fake-clock.js';
+import { readBack } from '../../helpers/markdown.js';
 import { type SimulatedIndex, simulateIndex, sparseRecord } from '../../helpers/simulated-index.js';
 import { answerOf, failureOf, movedTo, textOf, walkPages } from '../../helpers/tool-call.js';
 import { hang, htmlPage, isIndexRequest, refuseConnection } from '../../helpers/upstream.js';
@@ -430,6 +431,7 @@ describe('words in a title or a reason', () => {
     [{ title_contains: 'ntomol' }, ['Entomologia']],
     [{ title_contains: 'treatment retrovir' }, ['Retrovirology : Research and Treatment']],
     [{ title_contains: 'conflict & communication!' }, ['Conflict & Communication Online']],
+    [{ title_contains: '16:9' }, ['16:9 : a Danish Journal of Film Studies']],
     [{ change: 'added', title_contains: 'imgelem' }, ['İmgelem']],
     [{ change: 'added', title_contains: 'АВТОМАТИКА' }, ['Автоматика и телемеханика']],
     [{ change: 'false_claim', title_contains: 'publisher iaeme' }, ['IAEME Publication']],
@@ -471,6 +473,15 @@ describe('words in a title or a reason', () => {
     expect((await list({ reason_contains: 'not adhering to best practice' })).total).toBe(13);
     expect((await list({ reason_contains: 'valid reapplication' })).total).toBe(6);
   });
+
+  it('keep & searchable as "and" in both title_contains and reason_contains', async () => {
+    const byTitle = await list({ title_contains: '&' });
+    expect(byTitle.total).toBe(15);
+    expect(titles(byTitle)).toContain('Conflict & Communication Online');
+    const byReason = await list({ reason_contains: '&' });
+    expect(byReason.total).toBe(2);
+    expect(byReason.changes.every(({ reason }) => reason?.includes('and/or'))).toBe(true);
+  });
 });
 
 describe('no entry', () => {
@@ -485,7 +496,6 @@ describe('no entry', () => {
 
   it.each<[input: Input, notice: string]>([
     [{ title_contains: 'zymurgy' }, `${CHANGE('title_contains')} ${LOOK_UP}`],
-    [{ title_contains: '***' }, `${CHANGE('title_contains')} ${LOOK_UP}`],
     [
       { change: 'false_claim', title_contains: 'zymurgy' },
       `${CHANGE('title_contains')} ${LOOK_UP}`,
@@ -501,7 +511,6 @@ describe('no entry', () => {
       `${CHANGE('since, reason_contains')} ${REASONS}`,
     ],
     [{ reason_contains: 'plagiarism' }, `${CHANGE('reason_contains')} ${REASONS}`],
-    [{ reason_contains: '—' }, `${CHANGE('reason_contains')} ${REASONS}`],
     // The reason is on record, so the notice must not say that it isn't.
     [
       {
@@ -831,6 +840,8 @@ describe('failures', () => {
     [{ change: 'false_claim', until: '2026-01-01' }],
     [{ change: 'false_claim', reason_contains: 'practice' }],
     [{ change: 'added', reason_contains: 'practice' }],
+    [{ change: 'added', reason_contains: '—' }],
+    [{ change: 'false_claim', reason_contains: '***' }],
   ])('turn down %j, whose filter has nothing to work on', async (input) => {
     const error = await failure(input);
     const hint =
@@ -845,9 +856,38 @@ describe('failures', () => {
   });
 
   it('do not come from filters left blank', async () => {
-    const page = await list({ change: 'false_claim', reason_contains: ' ', since: '' });
+    const page = await list({
+      change: 'false_claim',
+      reason_contains: ' ',
+      since: '',
+      title_contains: '   ',
+    });
     expect(page.total).toBe(11);
+    expect((await list({ reason_contains: '', title_contains: '  ' })).total).toBe(35);
   });
+
+  it.each(['—', '...', '***', '+', '#', '\u200b', '\u00ad', '\u0301', '\u093f', 'ʻ', 'ʼ'])(
+    'turn down punctuation-only %j in title_contains and reason_contains before loading sheets',
+    async (value) => {
+      const hint =
+        'Give at least one letter or digit in title_contains or reason_contains, or leave the filter out.';
+      for (const [field, input] of [
+        ['title_contains', { title_contains: value }],
+        ['reason_contains', { reason_contains: value }],
+      ] as const) {
+        const error = await failure(input);
+        const message = `${field} "${value}" holds no letter or digit to search for.`;
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_query', recovery: { hint }, retryable: false },
+          message,
+        });
+        expect(readBack(error.text)).toContain(message);
+        expect(readBack(error.text)).toContain(hint);
+        expect(files.requested()).toEqual([]);
+      }
+    },
+  );
 
   it.each<[what: string, input: Record<string, unknown>]>([
     ['a list there is none of', { change: 'removed' }],

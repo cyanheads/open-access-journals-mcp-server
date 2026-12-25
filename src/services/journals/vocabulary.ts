@@ -296,14 +296,43 @@ const COUNTRY_ALIASES: readonly (readonly [spelling: string, code: string])[] = 
   ['Ivory Coast', 'CI'],
   ['Palestine', 'PS'],
   ['DR Congo', 'CD'],
+  ['UAE', 'AE'],
+  ['Macau', 'MO'],
+  ['Macao', 'MO'],
+  ['Burma', 'MM'],
+  ['Swaziland', 'SZ'],
+  ['Macedonia', 'MK'],
+  ['Cabo Verde', 'CV'],
+  ['East Timor', 'TL'],
+  ['DRC', 'CD'],
+  ['Republic of the Congo', 'CG'],
+  ['Vatican', 'VA'],
+  ['Holy See', 'VA'],
+  ['Zaire', 'CD'],
 ];
 
 /**
- * `Farsi`, then the ISO 639-2 codes `Intl.getCanonicalLocales` leaves alone or
+ * English names that neither the table nor `Intl.DisplayNames` holds in every
+ * runtime, then the ISO 639-2 codes `Intl.getCanonicalLocales` leaves alone or
  * maps elsewhere: the bibliographic ones, `tgl`, and `hbs`.
  */
 const LANGUAGE_ALIASES: readonly (readonly [spelling: string, code: string])[] = [
   ['Farsi', 'FA'],
+  ['Castilian', 'ES'],
+  ['Slovene', 'SL'],
+  ['Azeri', 'AZ'],
+  ['Flemish', 'NL'],
+  ['Valencian', 'CA'],
+  ['Moldovan', 'RO'],
+  ['Moldavian', 'RO'],
+  ['Sinhalese', 'SI'],
+  ['Panjabi', 'PA'],
+  ['Chichewa', 'NY'],
+  ['Chewa', 'NY'],
+  ['Oriya', 'OR'],
+  ['Greenlandic', 'KL'],
+  ['Bokmål', 'NB'],
+  ['Nynorsk', 'NN'],
   ['alb', 'SQ'],
   ['arm', 'HY'],
   ['baq', 'EU'],
@@ -337,6 +366,34 @@ const OTHER_COUNTRIES =
   'AD AG AI AQ AS AW BI BJ BL BM BQ BS BV BW BZ CC CF CG CK CV CW CX DJ DM EH ER FJ FK FM FO GD GF GG GI GL GN GP GQ GS GW GY HM HT IM IO JE JM KH KI KM KN KP KY LA LC LI LR LS MC MF MG MH MM MO MP MQ MR MS MV NC NF NR NU PF PG PM PN PW RE SB SC SD SH SJ SL SM SR ST SX SZ TC TD TF TK TM TO TV UM UZ VA VC VG VI VU WF WS YT ZM';
 const OTHER_LANGUAGES =
   'AA AB AK AS AV AY BA BI BM BO BR CE CH CO CR CU CY DV DZ EE EO FF FJ FO FY GV HO HZ IA IE IG II IK IO IU JV KG KI KJ KL KM KN KR KS KV KW LB LG LI LN LO LU MG MH ML MR MT MY NA ND NG NR NV NY OJ OM OR OS PA PI RN RW SC SD SG SM SN SO SS SU TE TG TI TN TO TS TW TY VO WO YI ZA';
+
+/** All 249 ISO 3166-1 alpha-3 codes plus `XKX` for Kosovo, paired as `alpha2:alpha3`. */
+const COUNTRY_ALPHA3 =
+  'AD:AND AE:ARE AF:AFG AG:ATG AI:AIA AL:ALB AM:ARM AO:AGO AQ:ATA AR:ARG AS:ASM AT:AUT AU:AUS AW:ABW AX:ALA AZ:AZE BA:BIH BB:BRB BD:BGD BE:BEL BF:BFA BG:BGR BH:BHR BI:BDI BJ:BEN BL:BLM BM:BMU BN:BRN BO:BOL BQ:BES BR:BRA BS:BHS BT:BTN BV:BVT BW:BWA BY:BLR BZ:BLZ CA:CAN CC:CCK CD:COD CF:CAF CG:COG CH:CHE CI:CIV CK:COK CL:CHL CM:CMR CN:CHN CO:COL CR:CRI CU:CUB CV:CPV CW:CUW CX:CXR CY:CYP CZ:CZE DE:DEU DJ:DJI DK:DNK DM:DMA DO:DOM DZ:DZA EC:ECU EE:EST EG:EGY EH:ESH ER:ERI ES:ESP ET:ETH FI:FIN FJ:FJI FK:FLK FM:FSM FO:FRO FR:FRA GA:GAB GB:GBR GD:GRD GE:GEO GF:GUF GG:GGY GH:GHA GI:GIB GL:GRL GM:GMB GN:GIN GP:GLP GQ:GNQ GR:GRC GS:SGS GT:GTM GU:GUM GW:GNB GY:GUY HK:HKG HM:HMD HN:HND HR:HRV HT:HTI HU:HUN ID:IDN IE:IRL IL:ISR IM:IMN IN:IND IO:IOT IQ:IRQ IR:IRN IS:ISL IT:ITA JE:JEY JM:JAM JO:JOR JP:JPN KE:KEN KG:KGZ KH:KHM KI:KIR KM:COM KN:KNA KP:PRK KR:KOR KW:KWT KY:CYM KZ:KAZ LA:LAO LB:LBN LC:LCA LI:LIE LK:LKA LR:LBR LS:LSO LT:LTU LU:LUX LV:LVA LY:LBY MA:MAR MC:MCO MD:MDA ME:MNE MF:MAF MG:MDG MH:MHL MK:MKD ML:MLI MM:MMR MN:MNG MO:MAC MP:MNP MQ:MTQ MR:MRT MS:MSR MT:MLT MU:MUS MV:MDV MW:MWI MX:MEX MY:MYS MZ:MOZ NA:NAM NC:NCL NE:NER NF:NFK NG:NGA NI:NIC NL:NLD NO:NOR NP:NPL NR:NRU NU:NIU NZ:NZL OM:OMN PA:PAN PE:PER PF:PYF PG:PNG PH:PHL PK:PAK PL:POL PM:SPM PN:PCN PR:PRI PS:PSE PT:PRT PW:PLW PY:PRY QA:QAT RE:REU RO:ROU RS:SRB RU:RUS RW:RWA SA:SAU SB:SLB SC:SYC SD:SDN SE:SWE SG:SGP SH:SHN SI:SVN SJ:SJM SK:SVK SL:SLE SM:SMR SN:SEN SO:SOM SR:SUR SS:SSD ST:STP SV:SLV SX:SXM SY:SYR SZ:SWZ TC:TCA TD:TCD TF:ATF TG:TGO TH:THA TJ:TJK TK:TKL TL:TLS TM:TKM TN:TUN TO:TON TR:TUR TT:TTO TV:TUV TW:TWN TZ:TZA UA:UKR UG:UGA UM:UMI US:USA UY:URY UZ:UZB VA:VAT VC:VCT VE:VEN VG:VGB VI:VIR VN:VNM VU:VUT WF:WLF WS:WSM XK:XKX YE:YEM YT:MYT ZA:ZAF ZM:ZMB ZW:ZWE';
+
+/** A run of single letters joined by periods, such as `U.S.A.`, `U.K.`, or `D.R.`. */
+const DOTTED_INITIALISM = /(?<!\p{L})[A-Za-z](?:\.[A-Za-z])+\.?(?!\p{L})/gu;
+
+/** BCP 47 primary language subtag with an optional 4-letter script and 2-letter or UN M.49 region. */
+const BCP47_LANGUAGE = /^([a-z]{2,3})(?:-([a-z]{4}))?(?:-([a-z]{2}|\d{3}))?$/i;
+
+/** ISO 15924 special/meta-script codes that name no writing system. */
+const NON_WRITING_SCRIPTS: ReadonlySet<string> = new Set([
+  'Zinh',
+  'Zmth',
+  'Zsye',
+  'Zsym',
+  'Zxxx',
+  'Zyyy',
+  'Zzzz',
+]);
+
+/** ISO 15924 private-use script range (`Qaaa`–`Qabx`), some of which ICU names (e.g. `Qaag`). */
+const PRIVATE_USE_SCRIPT = /^Qa(?:a[a-z]|b[a-x])$/;
+
+function collapseInitialisms(text: string): string {
+  return text.replace(DOTTED_INITIALISM, (match) => match.replaceAll('.', ''));
+}
 
 /** Most values one list input takes, counted after a comma-separated string is split. */
 export const MAX_LIST_VALUES = 50;
@@ -538,7 +595,13 @@ function codedVocabulary(
     accept(name.replace(/ \([^)]*\)$/, ''), code);
     accept(name, code);
   }
-  for (const code of byCode.keys()) accept(intlNames.of(code) ?? code, code);
+  for (const code of byCode.keys()) {
+    const intlName = intlNames.of(code) ?? code;
+    accept(intlName, code);
+    if (intlType === 'region' && intlName.includes('.')) {
+      accept(collapseInitialisms(intlName), code);
+    }
+  }
 
   return {
     byCode,
@@ -550,25 +613,74 @@ function codedVocabulary(
   };
 }
 
-const countries = once(() =>
-  codedVocabulary(COUNTRIES, COUNTRY_ALIASES, OTHER_COUNTRIES, 'region'),
-);
+const countries = once(() => {
+  const vocab = codedVocabulary(COUNTRIES, COUNTRY_ALIASES, OTHER_COUNTRIES, 'region');
+  const byAlpha3 = new Map<string, CodedName>();
+  for (const pair of COUNTRY_ALPHA3.split(' ')) {
+    const [alpha2, alpha3] = pair.split(':');
+    const entry = alpha2 === undefined ? undefined : vocab.byCode.get(alpha2);
+    if (entry && alpha3 !== undefined) byAlpha3.set(alpha3, entry);
+  }
+  return { ...vocab, byAlpha3 };
+});
 const languages = once(() =>
   codedVocabulary(LANGUAGES, LANGUAGE_ALIASES, OTHER_LANGUAGES, 'language'),
 );
+const scriptDisplayNames = once(
+  () => new Intl.DisplayNames(['en'], { fallback: 'none', type: 'script' }),
+);
+const regionDisplayNames = once(
+  () => new Intl.DisplayNames(['en'], { fallback: 'none', type: 'region' }),
+);
 
-function findCountry(text: string): CodedName | undefined {
-  const { byCode, bySpelling } = countries();
-  return byCode.get(text.trim().toUpperCase()) ?? bySpelling.get(titleKey(text));
+function lookupCountry(text: string): CodedName | undefined {
+  const { byAlpha3, byCode, bySpelling } = countries();
+  const upper = text.trim().toUpperCase();
+  return byCode.get(upper) ?? byAlpha3.get(upper) ?? bySpelling.get(titleKey(text));
 }
 
-function findLanguage(text: string): CodedName | undefined {
+function findCountry(text: string): CodedName | undefined {
+  const direct = lookupCountry(text);
+  if (direct || !text.includes('.')) return direct;
+  const collapsed = collapseInitialisms(text);
+  return collapsed === text ? undefined : lookupCountry(collapsed);
+}
+
+function isValidScript(script: string): boolean {
+  const titleCased = `${script.slice(0, 1).toUpperCase()}${script.slice(1).toLowerCase()}`;
+  return (
+    !NON_WRITING_SCRIPTS.has(titleCased) &&
+    !PRIVATE_USE_SCRIPT.test(titleCased) &&
+    scriptDisplayNames().of(titleCased) !== undefined
+  );
+}
+
+function isValidRegion(region: string): boolean {
+  if (/^\d{3}$/.test(region)) return regionDisplayNames().of(region) !== undefined;
+  return countries().byCode.has(region.toUpperCase());
+}
+
+function findBareLanguage(trimmed: string): CodedName | undefined {
   const { byCode, bySpelling } = languages();
-  const trimmed = text.trim();
   const known = byCode.get(trimmed.toUpperCase()) ?? bySpelling.get(titleKey(trimmed));
   if (known || !/^[a-z]{2,3}$/i.test(trimmed)) return known;
   const canonical = Intl.getCanonicalLocales(trimmed)[0];
   return canonical === undefined ? undefined : byCode.get(canonical.toUpperCase());
+}
+
+function findLanguage(text: string): CodedName | undefined {
+  const trimmed = text.trim();
+  const direct = findBareLanguage(trimmed);
+  if (direct) return direct;
+  const match = BCP47_LANGUAGE.exec(trimmed);
+  if (!match) return undefined;
+  const [, primary, script, region] = match;
+  if (!primary || (!script && !region)) return undefined;
+  const base = findBareLanguage(primary);
+  if (!base) return undefined;
+  if (script !== undefined && !isValidScript(script)) return undefined;
+  if (region !== undefined && !isValidRegion(region)) return undefined;
+  return base;
 }
 
 export function resolveCountries(values: readonly string[]): Resolution<CodedName> {

@@ -77,12 +77,12 @@ const NOTES: Readonly<Record<ReferenceTopic, readonly string[]>> = {
     "A subject shown without a code has none in DOAJ's file. Pass its value.",
   ],
   countries: [
-    "The country is the publisher's. The country input takes a value, a code, or another common English name.",
+    "The country is the publisher's. The country input takes a value, a two- or three-letter ISO 3166-1 code, a dotted initialism such as U.S.A. or U.K., or another common English name.",
     'These are the countries with listed journals. The other ISO 3166-1 codes and names are accepted too.',
   ],
   languages: [
     'These are languages journals accept manuscripts in. One journal can accept several, so counts overlap.',
-    'The language input takes a value or a code. The other ISO 639-1 codes and names are accepted too.',
+    'The language input takes a value, a two- or three-letter code, a regional or script tag such as pt-BR or zh-Hans, or another common English name. A regional tag matches the language, not the publisher country. The other ISO 639-1 codes and names are accepted too.',
   ],
   licenses: [
     'One journal can offer several licenses, so counts overlap.',
@@ -104,7 +104,7 @@ const NOTES: Readonly<Record<ReferenceTopic, readonly string[]>> = {
   coverage: [
     'DOAJ lists only fully open-access journals that applied and were accepted. Subscription and hybrid journals are never listed, so absence says nothing about quality.',
     'Conference proceedings series can record no author fees while papers reach them through paid conferences. No field marks them.',
-    'Abbreviated journal titles are not expanded. Use the full title or an ISSN.',
+    'Abbreviated journal titles are suggested as candidates, not treated as exact matches. Pass the full title or an ISSN to match directly.',
     'DOAJ has asked its users whether to retire the change log. If it stops, later withdrawals have no recorded reason, and the dates of the two logs show how far they reach.',
   ],
 };
@@ -119,7 +119,7 @@ const STATUS_MEANINGS: Readonly<Record<JournalStatus, string>> = {
   not_listed:
     "DOAJ's index, and its logs since March 2014, hold no record of the ISSN. DOAJ lists only fully open-access journals that applied and were accepted, so this is not evidence of a predatory or low-quality journal.",
   title_unmatched:
-    "Given without a valid ISSN, and no journal in DOAJ's records has exactly this title. Abbreviations are not expanded.",
+    "Given without a valid ISSN, and no journal in DOAJ's records has exactly this title. Abbreviated titles are suggested as candidates, not treated as exact matches.",
   ambiguous:
     'What was given fits more than one journal, or its title belongs to journals recorded under other ISSNs. The result names the candidates.',
   undetermined:
@@ -335,7 +335,7 @@ function coverageEntries(statuses: Readonly<Record<SourceName, SourceStatus>>): 
     {
       value: 'live_index',
       description:
-        "Read live by every tool that searches or checks, so it is current and has no date or row count here. A withdrawn journal leaves no record in it, and its article records go too. About one listed journal in six has no article records. Article records carry no license, so the journal's applies. Author names are as deposited, so one person can appear under several forms. Some articles carry a publication date in the future.",
+        "Read live by every tool that searches or checks, so it is current and has no date or row count here. A withdrawn journal leaves no record in it, and its article records go too. About one listed journal in six has no article records. Article records carry no license, so the journal's applies. Article records do not mark retractions, so check a DOI with Crossref before relying on an article. Author names are as deposited, so one person can appear under several forms. Some articles carry a publication date in the future.",
     },
     {
       value: 'journal_snapshot',

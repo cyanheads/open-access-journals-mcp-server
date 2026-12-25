@@ -243,6 +243,7 @@ describe('the values of a filter', () => {
       'Finland',
     ]);
     expect(notes.join(' ')).not.toContain('other wording');
+    expect(notes[0]).toContain('a dotted initialism such as U.S.A. or U.K.');
   });
 
   it('leave out wording the filter does not take, and count its journals in a note', async () => {
@@ -353,6 +354,9 @@ describe('statuses', () => {
     expect(new Set(meanings).size).toBe(9);
     expect(Math.min(...meanings.map((text) => text.length))).toBeGreaterThan(30);
     expect(countsAsOf).toBe('no counts');
+    const unmatched = entries.find(({ value }) => value === 'title_unmatched')?.description ?? '';
+    expect(unmatched).not.toMatch(/not expanded/i);
+    expect(unmatched).toMatch(/abbreviated titles are suggested as candidates/i);
   });
 });
 
@@ -374,9 +378,15 @@ describe('coverage', () => {
       added_log: expect.stringMatching(/^Loaded: 31 entries, .*2026-12-21\. /),
       false_claims_list: expect.stringMatching(/^Loaded: 11 rows, .*2026-12-18\. /),
       journal_snapshot: expect.stringMatching(/^Loaded: 18 journals, .*2026-11-21\. /),
-      live_index: expect.stringContaining('has no date or row count'),
+      live_index: expect.stringMatching(
+        /has no date or row count[\s\S]*do not mark retractions[\s\S]*Crossref/i,
+      ),
       withdrawal_log: expect.stringMatching(/^Loaded: 35 entries, .*2026-12-21\. /),
     });
+    expect(loaded.notes.join(' ')).not.toMatch(/not expanded/i);
+    expect(loaded.notes.join(' ')).toMatch(
+      /abbreviated journal titles are suggested as candidates/i,
+    );
   });
 
   it('tells a source that is still loading from one that failed', async () => {
@@ -501,8 +511,21 @@ describe('entries that contain words', () => {
     ['countries', 'South Korea', 'Korea, Republic of'],
     ['countries', 'Ivory Coast', "Côte d'Ivoire"],
     ['countries', 'Holland', 'Netherlands'],
+    ['countries', 'GBR', 'United Kingdom'],
+    ['countries', 'UAE', 'United Arab Emirates'],
+    ['countries', 'U.S.A.', 'United States'],
+    ['countries', 'U.K.', 'United Kingdom'],
+    ['countries', 'DRC', 'Congo, The Democratic Republic of the'],
+    ['countries', 'Macedonia', 'North Macedonia'],
+    ['countries', 'East Timor', 'Timor-Leste'],
     ['languages', 'farsi', 'Persian'],
     ['languages', 'ger', 'German'],
+    ['languages', 'pt-BR', 'Portuguese'],
+    ['languages', 'zh-Hans', 'Chinese'],
+    ['languages', 'Castilian', 'Spanish'],
+    ['languages', 'Slovene', 'Slovenian'],
+    ['languages', 'Flemish', 'Dutch'],
+    ['languages', 'Bokmål', 'Norwegian Bokmål'],
     ['licenses', 'cc-by-nc 4.0', 'CC BY-NC'],
     ['review_types', 'double-blind', 'Double anonymous peer review'],
   ])('in %s, %j finds %j, as the filter reads it', async (topic, contains, value) => {

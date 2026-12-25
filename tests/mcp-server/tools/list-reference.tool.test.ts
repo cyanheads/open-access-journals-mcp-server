@@ -261,8 +261,15 @@ describe('contains', () => {
     ['countries', 'türkiye', ['Türkiye']],
     ['countries', 'turkiye', ['Türkiye']],
     ['countries', 'islamic iran', ['Iran, Islamic Republic of']],
+    ['countries', 'GBR', ['United Kingdom']],
+    ['countries', 'UAE', ['United Arab Emirates']],
+    ['languages', 'pt-BR', ['Portuguese']],
+    ['languages', 'zh-Hans', ['Chinese']],
+    ['languages', 'Castilian', ['Spanish']],
+    ['languages', '1453', ['Modern Greek (1453-)']],
     // A code, and part of a word in the parent.
     ['subjects', 'rt1-120', ['Nursing']],
+    ['subjects', '&', ['Instruments and machines', 'Electronic computers. Computer science']],
     ['subjects', 'commerc', ['Commerce']],
     ['subjects', 'societ benevol', ['secret, benevolent, etc.']],
     ['licenses', 'by nc sa', ['CC BY-NC-SA']],
@@ -276,7 +283,7 @@ describe('contains', () => {
     expect(page).not.toHaveProperty('notice');
   });
 
-  it.each(['zymurgy', '***', '—', 'medicine zymurgy'])('finds nothing for %j', async (contains) => {
+  it.each(['zymurgy', 'medicine zymurgy'])('finds nothing for %j', async (contains) => {
     const { page, text } = await list({ contains, topic: 'subjects' });
     expect(page).toMatchObject({
       entries: [],
@@ -291,7 +298,46 @@ describe('contains', () => {
 
   it('left blank keeps every entry', async () => {
     expect((await list({ contains: '  ', topic: 'licenses' })).page.total).toBe(9);
+    expect((await list({ contains: '', topic: 'licenses' })).page.total).toBe(9);
   });
+
+  it('finds a dotted country initialism on both surfaces', async () => {
+    const { page, text } = await list({ contains: 'U.S.A.', topic: 'countries' });
+    expect(page.entries.map(({ value }) => value)).toContain('United States');
+    expect(text).toContain('**United States** · code US');
+  });
+
+  it.each(['—', '...', '***', '+', '#', '\u200b', '\u00ad', '\u0301', '\u093f', 'ʻ', 'ʼ'])(
+    'turns down punctuation-only %j before loading files',
+    async (contains) => {
+      holdFiles();
+      const hint =
+        'Give at least one letter or digit in contains, or leave it out for the full list.';
+      const message = `contains "${contains}" holds no letter or digit to search for.`;
+      const error = await failure({ contains, topic: 'subjects' });
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_query', recovery: { hint }, retryable: false },
+        message,
+      });
+      expect(readBack(error.text)).toContain(message);
+      expect(readBack(error.text)).toContain(hint);
+      expect(upstream.requested()).toEqual([]);
+    },
+  );
+
+  it.each(REFERENCE_TOPICS)(
+    'turns down punctuation-only contains for %s before loading files',
+    async (topic) => {
+      holdFiles();
+      const error = await failure({ contains: '—', topic });
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_query', retryable: false },
+      });
+      expect(upstream.requested()).toEqual([]);
+    },
+  );
 });
 
 describe('paging', () => {
@@ -430,7 +476,7 @@ describe('the limit', () => {
 
   it('joins its notice with the others', async () => {
     holdFiles();
-    const { page } = await list({ contains: '***', limit: 1_001, topic: 'countries' });
+    const { page } = await list({ contains: 'zymurgy', limit: 1_001, topic: 'countries' });
     expect(page.notice).toBe(
       `Requested limit 1001; applied 1000, the most one call takes. ${COUNTS_MISSING} Nothing in countries contains those words. Call again with a shorter contains, or without it for the full list.`,
     );

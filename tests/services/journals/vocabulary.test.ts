@@ -21,6 +21,7 @@ import {
   resolveSubjects,
   STATIC_ENTRIES,
 } from '@/services/journals/vocabulary.js';
+import { expectLinear } from '../../helpers/cpu-time.js';
 import { CSV_NAME, sample, thrownBy } from '../files/support.js';
 
 const { subjects } = parseJournalCsv(sample('journals'), CSV_NAME);
@@ -65,6 +66,340 @@ describe('countries', () => {
   it.each(['VD', 'EU', 'SU', 'ZZ', 'QO', 'UN'])('do not take %s, which is no country', (code) => {
     expect(values(resolveCountries([code]))).toEqual([code]);
   });
+
+  it.each(['Korea', 'Congo', 'Czechoslovakia', 'Yugoslavia', 'Virgin Islands', '&'])(
+    'do not take ambiguous or non-country input %j',
+    (text) => {
+      expect(values(resolveCountries([text]))).toEqual([text]);
+    },
+  );
+
+  it('accept all 250 ISO 3166-1 alpha-3 codes plus XKX in any case, and keep them out of suggestions', () => {
+    const alpha3Pairs: readonly (readonly [alpha2: string, alpha3: string])[] = [
+      ['AD', 'AND'],
+      ['AE', 'ARE'],
+      ['AF', 'AFG'],
+      ['AG', 'ATG'],
+      ['AI', 'AIA'],
+      ['AL', 'ALB'],
+      ['AM', 'ARM'],
+      ['AO', 'AGO'],
+      ['AQ', 'ATA'],
+      ['AR', 'ARG'],
+      ['AS', 'ASM'],
+      ['AT', 'AUT'],
+      ['AU', 'AUS'],
+      ['AW', 'ABW'],
+      ['AX', 'ALA'],
+      ['AZ', 'AZE'],
+      ['BA', 'BIH'],
+      ['BB', 'BRB'],
+      ['BD', 'BGD'],
+      ['BE', 'BEL'],
+      ['BF', 'BFA'],
+      ['BG', 'BGR'],
+      ['BH', 'BHR'],
+      ['BI', 'BDI'],
+      ['BJ', 'BEN'],
+      ['BL', 'BLM'],
+      ['BM', 'BMU'],
+      ['BN', 'BRN'],
+      ['BO', 'BOL'],
+      ['BQ', 'BES'],
+      ['BR', 'BRA'],
+      ['BS', 'BHS'],
+      ['BT', 'BTN'],
+      ['BV', 'BVT'],
+      ['BW', 'BWA'],
+      ['BY', 'BLR'],
+      ['BZ', 'BLZ'],
+      ['CA', 'CAN'],
+      ['CC', 'CCK'],
+      ['CD', 'COD'],
+      ['CF', 'CAF'],
+      ['CG', 'COG'],
+      ['CH', 'CHE'],
+      ['CI', 'CIV'],
+      ['CK', 'COK'],
+      ['CL', 'CHL'],
+      ['CM', 'CMR'],
+      ['CN', 'CHN'],
+      ['CO', 'COL'],
+      ['CR', 'CRI'],
+      ['CU', 'CUB'],
+      ['CV', 'CPV'],
+      ['CW', 'CUW'],
+      ['CX', 'CXR'],
+      ['CY', 'CYP'],
+      ['CZ', 'CZE'],
+      ['DE', 'DEU'],
+      ['DJ', 'DJI'],
+      ['DK', 'DNK'],
+      ['DM', 'DMA'],
+      ['DO', 'DOM'],
+      ['DZ', 'DZA'],
+      ['EC', 'ECU'],
+      ['EE', 'EST'],
+      ['EG', 'EGY'],
+      ['EH', 'ESH'],
+      ['ER', 'ERI'],
+      ['ES', 'ESP'],
+      ['ET', 'ETH'],
+      ['FI', 'FIN'],
+      ['FJ', 'FJI'],
+      ['FK', 'FLK'],
+      ['FM', 'FSM'],
+      ['FO', 'FRO'],
+      ['FR', 'FRA'],
+      ['GA', 'GAB'],
+      ['GB', 'GBR'],
+      ['GD', 'GRD'],
+      ['GE', 'GEO'],
+      ['GF', 'GUF'],
+      ['GG', 'GGY'],
+      ['GH', 'GHA'],
+      ['GI', 'GIB'],
+      ['GL', 'GRL'],
+      ['GM', 'GMB'],
+      ['GN', 'GIN'],
+      ['GP', 'GLP'],
+      ['GQ', 'GNQ'],
+      ['GR', 'GRC'],
+      ['GS', 'SGS'],
+      ['GT', 'GTM'],
+      ['GU', 'GUM'],
+      ['GW', 'GNB'],
+      ['GY', 'GUY'],
+      ['HK', 'HKG'],
+      ['HM', 'HMD'],
+      ['HN', 'HND'],
+      ['HR', 'HRV'],
+      ['HT', 'HTI'],
+      ['HU', 'HUN'],
+      ['ID', 'IDN'],
+      ['IE', 'IRL'],
+      ['IL', 'ISR'],
+      ['IM', 'IMN'],
+      ['IN', 'IND'],
+      ['IO', 'IOT'],
+      ['IQ', 'IRQ'],
+      ['IR', 'IRN'],
+      ['IS', 'ISL'],
+      ['IT', 'ITA'],
+      ['JE', 'JEY'],
+      ['JM', 'JAM'],
+      ['JO', 'JOR'],
+      ['JP', 'JPN'],
+      ['KE', 'KEN'],
+      ['KG', 'KGZ'],
+      ['KH', 'KHM'],
+      ['KI', 'KIR'],
+      ['KM', 'COM'],
+      ['KN', 'KNA'],
+      ['KP', 'PRK'],
+      ['KR', 'KOR'],
+      ['KW', 'KWT'],
+      ['KY', 'CYM'],
+      ['KZ', 'KAZ'],
+      ['LA', 'LAO'],
+      ['LB', 'LBN'],
+      ['LC', 'LCA'],
+      ['LI', 'LIE'],
+      ['LK', 'LKA'],
+      ['LR', 'LBR'],
+      ['LS', 'LSO'],
+      ['LT', 'LTU'],
+      ['LU', 'LUX'],
+      ['LV', 'LVA'],
+      ['LY', 'LBY'],
+      ['MA', 'MAR'],
+      ['MC', 'MCO'],
+      ['MD', 'MDA'],
+      ['ME', 'MNE'],
+      ['MF', 'MAF'],
+      ['MG', 'MDG'],
+      ['MH', 'MHL'],
+      ['MK', 'MKD'],
+      ['ML', 'MLI'],
+      ['MM', 'MMR'],
+      ['MN', 'MNG'],
+      ['MO', 'MAC'],
+      ['MP', 'MNP'],
+      ['MQ', 'MTQ'],
+      ['MR', 'MRT'],
+      ['MS', 'MSR'],
+      ['MT', 'MLT'],
+      ['MU', 'MUS'],
+      ['MV', 'MDV'],
+      ['MW', 'MWI'],
+      ['MX', 'MEX'],
+      ['MY', 'MYS'],
+      ['MZ', 'MOZ'],
+      ['NA', 'NAM'],
+      ['NC', 'NCL'],
+      ['NE', 'NER'],
+      ['NF', 'NFK'],
+      ['NG', 'NGA'],
+      ['NI', 'NIC'],
+      ['NL', 'NLD'],
+      ['NO', 'NOR'],
+      ['NP', 'NPL'],
+      ['NR', 'NRU'],
+      ['NU', 'NIU'],
+      ['NZ', 'NZL'],
+      ['OM', 'OMN'],
+      ['PA', 'PAN'],
+      ['PE', 'PER'],
+      ['PF', 'PYF'],
+      ['PG', 'PNG'],
+      ['PH', 'PHL'],
+      ['PK', 'PAK'],
+      ['PL', 'POL'],
+      ['PM', 'SPM'],
+      ['PN', 'PCN'],
+      ['PR', 'PRI'],
+      ['PS', 'PSE'],
+      ['PT', 'PRT'],
+      ['PW', 'PLW'],
+      ['PY', 'PRY'],
+      ['QA', 'QAT'],
+      ['RE', 'REU'],
+      ['RO', 'ROU'],
+      ['RS', 'SRB'],
+      ['RU', 'RUS'],
+      ['RW', 'RWA'],
+      ['SA', 'SAU'],
+      ['SB', 'SLB'],
+      ['SC', 'SYC'],
+      ['SD', 'SDN'],
+      ['SE', 'SWE'],
+      ['SG', 'SGP'],
+      ['SH', 'SHN'],
+      ['SI', 'SVN'],
+      ['SJ', 'SJM'],
+      ['SK', 'SVK'],
+      ['SL', 'SLE'],
+      ['SM', 'SMR'],
+      ['SN', 'SEN'],
+      ['SO', 'SOM'],
+      ['SR', 'SUR'],
+      ['SS', 'SSD'],
+      ['ST', 'STP'],
+      ['SV', 'SLV'],
+      ['SX', 'SXM'],
+      ['SY', 'SYR'],
+      ['SZ', 'SWZ'],
+      ['TC', 'TCA'],
+      ['TD', 'TCD'],
+      ['TF', 'ATF'],
+      ['TG', 'TGO'],
+      ['TH', 'THA'],
+      ['TJ', 'TJK'],
+      ['TK', 'TKL'],
+      ['TL', 'TLS'],
+      ['TM', 'TKM'],
+      ['TN', 'TUN'],
+      ['TO', 'TON'],
+      ['TR', 'TUR'],
+      ['TT', 'TTO'],
+      ['TV', 'TUV'],
+      ['TW', 'TWN'],
+      ['TZ', 'TZA'],
+      ['UA', 'UKR'],
+      ['UG', 'UGA'],
+      ['UM', 'UMI'],
+      ['US', 'USA'],
+      ['UY', 'URY'],
+      ['UZ', 'UZB'],
+      ['VA', 'VAT'],
+      ['VC', 'VCT'],
+      ['VE', 'VEN'],
+      ['VG', 'VGB'],
+      ['VI', 'VIR'],
+      ['VN', 'VNM'],
+      ['VU', 'VUT'],
+      ['WF', 'WLF'],
+      ['WS', 'WSM'],
+      ['XK', 'XKX'],
+      ['YE', 'YEM'],
+      ['YT', 'MYT'],
+      ['ZA', 'ZAF'],
+      ['ZM', 'ZMB'],
+      ['ZW', 'ZWE'],
+    ];
+    expect(alpha3Pairs).toHaveLength(250);
+    for (const [alpha2, alpha3] of alpha3Pairs) {
+      expect(codes(resolveCountries([alpha3]))).toEqual([alpha2]);
+      expect(codes(resolveCountries([alpha3.toLowerCase()]))).toEqual([alpha2]);
+      expect(countryCode(` ${alpha3[0]}${alpha3.slice(1).toLowerCase()} `)).toBe(alpha2);
+    }
+    // `AND` resolves Andorra, while `&` (which folds to "and") must never resolve to `AD`.
+    expect(resolveCountries(['&'])).toMatchObject({
+      resolved: [],
+      unknown: [{ value: '&' }],
+    });
+    // Three-letter codes stay out of suggestions.
+    const suggestions = resolveCountries(['BRZ']).unknown[0]?.suggestions ?? [];
+    expect(suggestions.every((term) => term.length > 3)).toBe(true);
+  });
+
+  it.each([
+    ['U.S.A.', 'US', 'United States'],
+    ['u.s.a.', 'US', 'United States'],
+    ['U.S.', 'US', 'United States'],
+    ['U.K.', 'GB', 'United Kingdom'],
+    ['U.A.E.', 'AE', 'United Arab Emirates'],
+    ['D.R. Congo', 'CD', 'Congo, The Democratic Republic of the'],
+    ['D.R.C.', 'CD', 'Congo, The Democratic Republic of the'],
+    ['St. Lucia', 'LC', undefined],
+    ['St.Lucia', 'LC', undefined],
+    ['U.S. Virgin Islands', 'VI', undefined],
+    ['US Virgin Islands', 'VI', undefined],
+    ['U.S. Outlying Islands', 'UM', undefined],
+    ['US Outlying Islands', 'UM', undefined],
+  ])('reads dotted or collapsed name %j as %s', (text, code, name) => {
+    const { resolved, unknown } = resolveCountries([text]);
+    expect(unknown).toEqual([]);
+    expect(codes({ resolved })).toEqual([code]);
+    if (name !== undefined) expect(resolved[0]?.name).toBe(name);
+  });
+
+  it.each([
+    ['UAE', 'AE', 'United Arab Emirates'],
+    ['Macau', 'MO', undefined],
+    ['Macao', 'MO', undefined],
+    ['Burma', 'MM', undefined],
+    ['Swaziland', 'SZ', undefined],
+    ['Macedonia', 'MK', 'North Macedonia'],
+    ['Cabo Verde', 'CV', undefined],
+    ['East Timor', 'TL', 'Timor-Leste'],
+    ['DRC', 'CD', 'Congo, The Democratic Republic of the'],
+    ['Republic of the Congo', 'CG', undefined],
+    ['Vatican', 'VA', undefined],
+    ['Holy See', 'VA', undefined],
+    ['Zaire', 'CD', 'Congo, The Democratic Republic of the'],
+  ])('reads alias %j as %s', (text, code, name) => {
+    const { resolved, unknown } = resolveCountries([text]);
+    expect(unknown).toEqual([]);
+    expect(codes({ resolved })).toEqual([code]);
+    if (name !== undefined) expect(resolved[0]?.name).toBe(name);
+  });
+
+  it.each<[name: string, build: (chars: number) => string]>([
+    ['repeated single-letter dots ending in a word', (chars) => `${'a.'.repeat(chars / 2)}ab`],
+    ['repeated single-letter pairs without a closer', (chars) => `${'a.a.'.repeat(chars / 4)}z`],
+    ['long dotted line ending in a newline', (chars) => `${'a.'.repeat(chars / 2)}\ny`],
+    ['line breaks throughout dotted text', (chars) => `a.${'  \r\n'.repeat(chars / 4)}b.`],
+  ])(
+    'handles dotted lookup misses in linear time for %s',
+    (_, build) => {
+      expectLinear((chars) => {
+        const text = build(chars);
+        return () => countryCode(text);
+      });
+    },
+    0,
+  );
 
   it('list the 142 countries of the journal file, each accepted by its own name and code', () => {
     expect(STATIC_ENTRIES.countries).toHaveLength(142);
@@ -133,7 +468,84 @@ describe('languages', () => {
     }
   });
 
-  it.each(['zz', 'xyz', 'Klingonese'])('do not take %s', (text) => {
+  it.each([
+    ['Castilian', 'ES', 'Spanish'],
+    ['Slovene', 'SL', 'Slovenian'],
+    ['Azeri', 'AZ', 'Azerbaijani'],
+    ['Flemish', 'NL', 'Dutch'],
+    ['Valencian', 'CA', 'Catalan'],
+    ['Moldovan', 'RO', 'Romanian'],
+    ['Moldavian', 'RO', 'Romanian'],
+    ['Sinhalese', 'SI', 'Sinhala'],
+    ['Panjabi', 'PA', undefined],
+    ['Chichewa', 'NY', undefined],
+    ['Chewa', 'NY', undefined],
+    ['Oriya', 'OR', undefined],
+    ['Greenlandic', 'KL', undefined],
+    ['Bokmål', 'NB', 'Norwegian Bokmål'],
+    ['Bokmal', 'NB', 'Norwegian Bokmål'],
+    ['Nynorsk', 'NN', 'Norwegian Nynorsk'],
+  ])('reads alias %j as %s', (text, code, name) => {
+    const { resolved, unknown } = resolveLanguages([text]);
+    expect(unknown).toEqual([]);
+    expect(codes({ resolved })).toEqual([code]);
+    if (name !== undefined) expect(resolved[0]?.name).toBe(name);
+  });
+
+  it.each([
+    ['pt-BR', 'PT', 'Portuguese'],
+    ['en-US', 'EN', 'English'],
+    ['zh-CN', 'ZH', 'Chinese'],
+    ['zh-Hans', 'ZH', 'Chinese'],
+    ['zh-hans', 'ZH', 'Chinese'],
+    ['ZH-HANS', 'ZH', 'Chinese'],
+    ['zh-Hant', 'ZH', 'Chinese'],
+    ['zh-Hant-TW', 'ZH', 'Chinese'],
+    ['sr-Latn', 'SR', 'Serbian'],
+    ['sr-Cyrl', 'SR', 'Serbian'],
+    ['az-Arab', 'AZ', 'Azerbaijani'],
+    ['mn-Zanb', 'MN', 'Mongolian'],
+    ['sr-latn-rs', 'SR', 'Serbian'],
+    ['es-419', 'ES', 'Spanish'],
+    ['en-001', 'EN', 'English'],
+    ['por-BR', 'PT', 'Portuguese'],
+    ['ger-DE', 'DE', 'German'],
+    ['tgl-PH', 'TL', 'Tagalog'],
+    ['hbs-Latn', 'SH', 'Serbo-Croatian'],
+    ['Serbo-Croatian', 'SH', 'Serbo-Croatian'],
+  ])('reads BCP 47 tag or hyphenated name %j as %s', (text, code, name) => {
+    expect(resolveLanguages([text])).toEqual({ resolved: [{ code, name }], unknown: [] });
+  });
+
+  it.each([
+    'zz',
+    'xyz',
+    'Klingonese',
+    'Gaelic',
+    '&',
+    'en-invalid',
+    'xx-US',
+    'en-ZZ',
+    'en-1234',
+    'no-NB',
+    'en-Zzzz',
+    'en-zzzz',
+    'en-Zyyy',
+    'en-Zinh',
+    'en-Zxxx',
+    'en-Zmth',
+    'en-Zsym',
+    'en-Zsye',
+    'my-Qaag',
+    'en-Qaaa',
+    'en-Xxxx',
+    'pt-BR-extra',
+    'es-999',
+    'es-000',
+    'en-EU',
+    'en-SU',
+    'en-VD',
+  ])('do not take %s', (text) => {
     expect(values(resolveLanguages([text]))).toEqual([text]);
   });
 });
@@ -294,6 +706,12 @@ describe('lists', () => {
     expect(
       codes(resolveCountries(['Korea, Republic of, BR, Iran, Islamic Republic of', 'fr'])),
     ).toEqual(['KR', 'BR', 'IR', 'FR']);
+    expect(
+      codes(resolveCountries(['Korea, Republic of, BRA, U.K., U.S.A., Burma, US Virgin Islands'])),
+    ).toEqual(['KR', 'BR', 'GB', 'US', 'MM', 'VI']);
+    expect(
+      codes(resolveLanguages(['pt-BR, Castilian, ger-DE, zh-Hans, Serbo-Croatian, es-419'])),
+    ).toEqual(['PT', 'ES', 'DE', 'ZH', 'SH']);
   });
 
   it('keep each value once, in the order given', () => {

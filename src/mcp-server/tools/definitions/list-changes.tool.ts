@@ -16,8 +16,9 @@ import type { FalseClaimsList } from '@/services/files/false-claims.js';
 import type { SourceRead } from '@/services/files/file-store.js';
 import { callDeadline } from '@/services/http/deadline.js';
 import type { IndexCall } from '@/services/index-api/index-service.js';
+import { isSearchable } from '@/services/index-api/query-text.js';
 import { getClock, getFileStore, getIndexService } from '@/services/init-services.js';
-import { containsWords } from '@/services/journals/title-key.js';
+import { containsWords, foldText } from '@/services/journals/title-key.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
 import { writeNotice } from './_notices.js';
@@ -203,6 +204,14 @@ export const listChangesTool = tool(NAME, {
         'Use since and until only with withdrawn or added, and reason_contains only with withdrawn.',
     },
     {
+      reason: 'invalid_query',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'title_contains or reason_contains holds no letter or digit.',
+      retryable: false,
+      recovery:
+        'Give at least one letter or digit in title_contains or reason_contains, or leave the filter out.',
+    },
+    {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The cursor is malformed or belongs to other inputs.',
@@ -221,6 +230,18 @@ export const listChangesTool = tool(NAME, {
     }
     if (change !== 'withdrawn' && reason_contains !== undefined) {
       throw ctx.fail('conflicting_filters', 'Only withdrawals have a reason to filter by.');
+    }
+    if (title_contains !== undefined && !isSearchable(foldText(title_contains))) {
+      throw ctx.fail(
+        'invalid_query',
+        `title_contains "${title_contains}" holds no letter or digit to search for.`,
+      );
+    }
+    if (reason_contains !== undefined && !isSearchable(foldText(reason_contains))) {
+      throw ctx.fail(
+        'invalid_query',
+        `reason_contains "${reason_contains}" holds no letter or digit to search for.`,
+      );
     }
     const page = limit.apply(input.limit, { input: 'limit', tool: NAME }, ctx);
     const hash = inputHash(NAME, input);
