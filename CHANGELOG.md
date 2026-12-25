@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.0](changelog/0.2.x/0.2.0.md) — 2026-12-24 · ⚠️ Breaking
+
+Adds institution filtering, similar and abbreviated journal candidates with homepages and live status, alpha-3 and BCP 47 filter codes, query-syntax notices, and 16 MB adaptive paging; moves article author affiliations to an article-level list (breaking).
+
 ## [0.1.2](changelog/0.1.x/0.1.2.md) — 2026-12-22
 
 Journal search can return each journal's policies, article search can filter by date added, and text matching now handles curly quotes, decomposed accents, and other spellings of a name.

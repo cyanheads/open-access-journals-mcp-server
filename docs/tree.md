@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 04:33:31
+Generated on: 2026-12-25 05:21:40
 
 ```text
 open-access-journals-mcp-server/
@@ -25,6 +25,7 @@ open-access-journals-mcp-server/
 │   └── settings.json
 ├── changelog/
 │   ├── 0.1.x/
+│   ├── 0.2.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
