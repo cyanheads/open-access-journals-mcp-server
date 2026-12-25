@@ -10,8 +10,10 @@ import {
   foldText,
   shorterTitleKeys,
   titleKey,
+  unbracketedTitleKey,
   withoutSmallWords,
 } from '@/services/journals/title-key.js';
+import { expectLinear } from '../../helpers/cpu-time.js';
 
 describe('foldText', () => {
   it.each([
@@ -175,4 +177,66 @@ describe('containsWords', () => {
   it.each(['', '  ', '---'])('lets nothing pass for %j', (contains) => {
     expect(containsWords(contains)('---')).toBe(false);
   });
+});
+
+describe('unbracketedTitleKey', () => {
+  it.each<[title: string, key: string]>([
+    ['Int J Mol Sci (Basel)', 'int j mol sci'],
+    ['J Med Internet Res (JMIR)', 'j med internet res'],
+    ['Int J Mol Sci (Basel) (Online).', 'int j mol sci'],
+    ['Int J Mol Sci [electronic resource](Basel)', 'int j mol sci'],
+    ['Int J Mol Sci (Basel (Switzerland))', 'int j mol sci'],
+    ['Int J Mol Sci (a (b) (c))', 'int j mol sci'],
+    ['Int J Mol Sci\uff08Basel\uff09', 'int j mol sci'],
+    ['Int J Mol Sci  \r\n (Basel)', 'int j mol sci'],
+    ['The J Med (Basel)', 'j med'],
+    ['J. Med. (Basel). (Online).', 'j med'],
+    ['Int J Mol Sci: Basel', 'int j mol sci basel'],
+    ['Genes (Basel) Reports', 'genes basel reports'],
+    ['Genes (Basel', 'genes basel'],
+    ['Genes Basel)', 'genes basel'],
+    ['Genes (a (b (c)))', 'genes a b c'],
+    ['Genes [a [b]]', 'genes a b'],
+    ['Genes (Basel)..', 'genes basel'],
+    ['The (Basel)', 'the'],
+    ['(Basel)', ''],
+    ['', ''],
+  ])('of %j is %j', (title, key) => {
+    expect(unbracketedTitleKey(title)).toBe(key);
+  });
+
+  const WORST_CASES: readonly (readonly [name: string, build: (chars: number) => string])[] = [
+    ['repeated round openers without a closer', (chars) => '('.repeat(chars)],
+    ['repeated square openers without a closer', (chars) => '['.repeat(chars)],
+    ['nested round openers', (chars) => '(('.repeat(chars / 2)],
+    ['deeply nested round brackets', (chars) => '('.repeat(chars / 2) + ')'.repeat(chars / 2)],
+    ['overlapping round prefixes', (chars) => ' (a '.repeat(chars / 4)],
+    ['overlapping square prefixes', (chars) => ' [a '.repeat(chars / 4)],
+    ['unclosed opener with a long run', (chars) => `(${'a '.repeat(chars / 2)}`],
+    ['repeated closers without an opener', (chars) => `a${')'.repeat(chars - 1)}`],
+    ['long line ending in a newline', (chars) => `${'(a) '.repeat(chars / 4)}\ny`],
+    ['line breaks throughout', (chars) => `a${'  \r\n'.repeat(chars / 4)}(b)`],
+  ];
+
+  it.each(WORST_CASES)(
+    'unbracketedTitleKey runs in linear time for %s',
+    (_, build) => {
+      expectLinear((chars) => {
+        const text = build(chars);
+        return () => unbracketedTitleKey(text);
+      });
+    },
+    0,
+  );
+
+  it.each(WORST_CASES)(
+    'shorterTitleKeys runs in linear time for %s',
+    (_, build) => {
+      expectLinear((chars) => {
+        const text = build(chars);
+        return () => shorterTitleKeys(text);
+      });
+    },
+    0,
+  );
 });

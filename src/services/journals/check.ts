@@ -18,6 +18,7 @@ import { FALSE_CLAIMS_SHEET, type FalseClaimsList } from '@/services/files/false
 import { type FileStore, JOURNAL_CSV_URL, type SourceRead } from '@/services/files/file-store.js';
 import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
 import {
+  findAbbreviatedTitles,
   findReducedTitles,
   findTitlesContaining,
   TitleIndex,
@@ -32,9 +33,11 @@ import {
   guidanceFor,
   type HistorySource,
   type JournalStatus,
+  listedCandidate,
   type MatchedBy,
   needsPredecessors,
   type RecordedRows,
+  type SimilarMatchKind,
   titleCandidates,
   type Verdict,
 } from '@/services/journals/check-decision.js';
@@ -44,7 +47,7 @@ import {
   type JournalDetail,
 } from '@/services/journals/describe-journal.js';
 import { normalizeIssn } from '@/services/journals/identifiers.js';
-import { shorterTitleKeys, titleKey } from '@/services/journals/title-key.js';
+import { shorterTitleKeys, titleKey, unbracketedTitleKey } from '@/services/journals/title-key.js';
 
 /** The most entries one call answers. A full result is about three times as long as a summary. */
 export const ENTRIES_PROCESSED = {
@@ -68,6 +71,8 @@ export type DeferReason = (typeof DEFER_REASONS)[number];
 
 /** Titles suggested when no journal has exactly the one given. */
 const SIMILAR_TITLES = 5;
+/** Most distinct new candidate ISSNs looked up live in Stage 5 per call. */
+const CANDIDATE_LIVE_ISSNS_CAP = 500;
 /** Entries read, and later answered, before other calls get a turn. */
 const ENTRIES_PER_TURN = 20;
 
@@ -144,10 +149,12 @@ export interface CheckReport {
 
 /** What an entry asks, in the form it is looked up. */
 interface Question {
+  /** `titleKey` with trailing bracketed parts dropped, for abbreviation matching. */
+  abbreviatedKey: string;
   /** `titleKey` of the title. Absent when there is none, or nothing in it to compare. */
   givenTitle?: string;
   issns: readonly string[];
-  /** `shorterTitleKeys` of a title given without a valid ISSN. */
+  /** `shorterTitleKeys` of a given title. */
   shorterKeys: readonly string[];
 }
 
@@ -210,6 +217,7 @@ export async function checkJournals(
   const wanted = [...cases.values()].flatMap(({ issns, titleIssns }) => [...issns, ...titleIssns]);
   const listed = readListed(await index.findJournalsByIssn(wanted, call));
   const pending: {
+    abbreviatedKey: string;
     evidence: UndecidedEvidence;
     id: string;
     predecessors: readonly string[];
@@ -218,15 +226,25 @@ export async function checkJournals(
   for (const [id, opened] of cases) {
     const evidence = gather(opened, listed, history);
     if (evidence) {
-      const { shorterKeys } = opened;
-      pending.push({ evidence, id, predecessors: predecessorIssns(evidence), shorterKeys });
+      const { abbreviatedKey, shorterKeys } = opened;
+      pending.push({
+        abbreviatedKey,
+        evidence,
+        id,
+        predecessors: predecessorIssns(evidence),
+        shorterKeys,
+      });
     } else outcomes.set(id, { deferred: 'deadline' });
   }
 
   const asked = pending.flatMap(({ predecessors }) => predecessors);
   const successors = await index.findSuccessors(asked, call);
   const unreadPredecessors = new Set(successors.unread);
-  for (const [position, { evidence, id, predecessors, shorterKeys }] of pending.entries()) {
+  const decided: DecidedItem[] = [];
+  for (const [
+    position,
+    { abbreviatedKey, evidence, id, predecessors, shorterKeys },
+  ] of pending.entries()) {
     // Titles nobody lists are searched for by word, and a thousand of common words take seconds.
     if (position % ENTRIES_PER_TURN === 0) await setImmediate();
     const complete: Evidence = {
@@ -236,7 +254,53 @@ export async function checkJournals(
         ? ['predecessors', ...evidence.unread]
         : evidence.unread,
     };
-    outcomes.set(id, { answer: answer(complete, shorterKeys, history, detail) });
+    decided.push(prepareDecision(id, complete, shorterKeys, abbreviatedKey, history));
+  }
+
+  // Stage 5: optional live lookup for candidate ISSNs, strictly after primary & predecessor lookups.
+  const stage3ByIssn = indexRecordsByIssn(listed.lookup.found);
+  const stage3Resolved = new Set(wanted.filter((issn) => !listed.unread.has(issn)));
+  const isResolvedInStage3 = (issn: string) => stage3Resolved.has(issn) || stage3ByIssn.has(issn);
+
+  const candidateWanted: string[] = [];
+  const candidateWantedSet = new Set<string>();
+  let capReached = false;
+  for (const item of decided) {
+    if (capReached) break;
+    const targets = candidatesNeedingLiveCheck(item, stage3Resolved);
+    for (const candidate of targets) {
+      const validIssns = candidate.issns.flatMap((issn) => normalizeIssn(issn) ?? []);
+      const needed = validIssns.filter(
+        (issn) => !isResolvedInStage3(issn) && !candidateWantedSet.has(issn),
+      );
+      if (needed.length === 0) continue;
+      if (candidateWanted.length + needed.length > CANDIDATE_LIVE_ISSNS_CAP) {
+        capReached = true;
+        break;
+      }
+      for (const issn of needed) {
+        candidateWanted.push(issn);
+        candidateWantedSet.add(issn);
+      }
+    }
+  }
+
+  const candidateLookup: KeyLookup<JournalRecord> =
+    candidateWanted.length > 0
+      ? await index.findJournalsByIssn(candidateWanted, call, { sideRead: true })
+      : { found: new Map(), unread: [] };
+
+  const liveByIssn = indexRecordsByIssn(listed.lookup.found, candidateLookup.found);
+  const candidateUnread = new Set(candidateLookup.unread);
+  const resolvedIssns = new Set([
+    ...stage3Resolved,
+    ...candidateWanted.filter((issn) => !candidateUnread.has(issn)),
+  ]);
+
+  for (const item of decided) {
+    outcomes.set(item.id, {
+      answer: buildAnswer(item, { history, detail, liveByIssn, resolvedIssns, stage3Resolved }),
+    });
   }
 
   const results: CheckResult[] = [];
@@ -261,20 +325,22 @@ export async function checkJournals(
   });
 
   const today = call.ctx.timestamp.slice(0, 10);
+  const readAnyPredecessor = asked.some((issn) => !unreadPredecessors.has(issn));
   return {
     deferred,
     results,
     sources: [
       {
         name: 'live_index',
-        checked: listed.lookup.unread.length === 0,
-        ...(wanted.length > 0 && { as_of: today }),
+        checked:
+          listed.lookup.unread.length === 0 && candidateLookup.unread.length === 0 && !capReached,
+        ...(resolvedIssns.size > 0 && { as_of: today }),
         url: JOURNAL_SEARCH_URL,
       },
       {
         name: 'predecessors',
         checked: successors.unread.length === 0,
-        ...(asked.length > 0 && { as_of: today }),
+        ...(readAnyPredecessor && { as_of: today }),
         url: JOURNAL_SEARCH_URL,
       },
       ...history.sources,
@@ -353,10 +419,22 @@ function readEntry({ issns = [], title = '' }: CheckEntry): ReadEntry {
     else invalidIssns.push(given);
   }
   const givenTitle = titleKey(title);
-  const shorterKeys = valid.size > 0 ? [] : shorterTitleKeys(title);
-  // Each shorter key begins the key of the title, so its length tells which one it is.
-  const id = [[...valid].join(' '), givenTitle, ...shorterKeys.map((key) => key.length)].join('\n');
-  const question = { issns: [...valid], shorterKeys, ...(givenTitle && { givenTitle }) };
+  const shorterKeys = givenTitle ? shorterTitleKeys(title) : [];
+  const abbreviatedKey = givenTitle ? unbracketedTitleKey(title) : '';
+  // Each shorter key begins the key of the title, so its length tells which one it is;
+  // abbreviatedKey separates trailing brackets from other separators with the same words.
+  const id = [
+    [...valid].join(' '),
+    givenTitle,
+    abbreviatedKey,
+    ...shorterKeys.map((key) => key.length),
+  ].join('\n');
+  const question: Question = {
+    abbreviatedKey,
+    issns: [...valid],
+    shorterKeys,
+    ...(givenTitle && { givenTitle }),
+  };
   return { id, invalidIssns, question };
 }
 
@@ -426,12 +504,36 @@ function readListed(lookup: KeyLookup<JournalRecord>): Listed {
   return { lookup, titles, unread: new Set(lookup.unread) };
 }
 
+/** Expands `seed` transitively across all rows in `history` sharing any normalized ISSN. */
+function expandHistoryByIssns(seed: RecordedRows, history: History): RecordedRows {
+  const seen = new Set(issnsOf(seed));
+  let frontier = [...seen];
+  const snapshot = new Set<NonNullable<History['snapshot']>['rows'][number]>();
+  const added = new Set<ChangeEntry>();
+  const withdrawn = new Set<ChangeEntry>();
+  while (frontier.length > 0) {
+    const batch = recorded(history, 'issns', frontier);
+    frontier = [];
+    for (const row of batch.snapshot) snapshot.add(row);
+    for (const row of batch.added) added.add(row);
+    for (const row of batch.withdrawn) withdrawn.add(row);
+    for (const issn of issnsOf(batch)) {
+      if (!seen.has(issn)) {
+        seen.add(issn);
+        frontier.push(issn);
+      }
+    }
+  }
+  return {
+    added: [...added],
+    snapshot: [...snapshot],
+    withdrawn: newestFirst([...withdrawn]),
+  };
+}
+
 /** `undefined` when one of the entry's lookups was not answered. */
-function gather(
-  opened: Case,
-  live: Listed,
-  { snapshot, unread, withdrawn }: History,
-): UndecidedEvidence | undefined {
+function gather(opened: Case, live: Listed, history: History): UndecidedEvidence | undefined {
+  const { snapshot, unread, withdrawn } = history;
   const { forIssns, forTitle, givenTitle, issns, recordedTitles, titleIssns } = opened;
   if ([...issns, ...titleIssns].some((issn) => live.unread.has(issn))) return;
 
@@ -444,6 +546,14 @@ function gather(
   const connected = new Set([...issns, ...[...listed, ...sameTitle].flatMap(recordIssns)]);
   const isApart = (entry: ChangeEntry) => !entry.issns.some((issn) => connected.has(issn));
   const answering = issns.length > 0 ? listed : sameTitle;
+  const titleWithdrawals = opened.withdrawnUnderTitles.filter(isApart);
+  const candidateSeed: RecordedRows = {
+    added: forTitle.added,
+    snapshot: forTitle.snapshot,
+    withdrawn: [...forTitle.withdrawn, ...titleWithdrawals],
+  };
+  const titleCandidateHistory =
+    issnsOf(candidateSeed).length > 0 ? expandHistoryByIssns(candidateSeed, history) : undefined;
   return {
     forIssns,
     forTitle,
@@ -455,7 +565,8 @@ function gather(
     sameTitle: distinctJournals(sameTitle),
     ...(snapshot && { snapshotDate: snapshot.date }),
     titleAdditions: opened.addedUnderTitles.filter(isApart),
-    titleWithdrawals: opened.withdrawnUnderTitles.filter(isApart),
+    ...(titleCandidateHistory && { titleCandidateHistory }),
+    titleWithdrawals,
     unread,
   };
 }
@@ -482,36 +593,184 @@ function eachOnce(records: readonly JournalRecord[]): JournalRecord[] {
  * DOAJ can hold one journal as two records with the same ISSNs, as its journal
  * file does for two of them. Counted apart, they would make it look ambiguous.
  */
+function distinctJournalKey(record: JournalRecord): string {
+  return recordIssns(record).sort().join(' ') || record.id;
+}
+
 function distinctJournals(records: readonly JournalRecord[]): JournalRecord[] {
   const byIssns = new Map<string, JournalRecord>();
   for (const record of records) {
-    const key = recordIssns(record).sort().join(' ') || record.id;
+    const key = distinctJournalKey(record);
     if (!byIssns.has(key)) byIssns.set(key, record);
   }
   return [...byIssns.values()];
 }
 
-function answer(
+/** Indexes every live record returned by lookup under all of its own normalized ISSNs. */
+function indexRecordsByIssn(
+  ...foundMaps: readonly ReadonlyMap<string, readonly JournalRecord[]>[]
+): ReadonlyMap<string, readonly JournalRecord[]> {
+  const byIssn = new Map<string, JournalRecord[]>();
+  const allRecords = eachOnce(foundMaps.flatMap((found) => [...found.values()].flat()));
+  for (const record of allRecords) {
+    for (const issn of recordIssns(record)) {
+      const held = byIssn.get(issn);
+      if (held) held.push(record);
+      else byIssn.set(issn, [record]);
+    }
+  }
+  return byIssn;
+}
+
+interface SimilarResult {
+  candidates: Candidate[];
+  matchKind?: SimilarMatchKind;
+  total: number;
+}
+
+interface DecidedItem {
+  falseClaim?: CheckedFalseClaim;
+  givenTitle?: string;
+  id: string;
+  otherClaimIssns?: readonly string[];
+  similar?: SimilarResult;
+  verdict: Verdict;
+}
+
+function prepareDecision(
+  id: string,
   evidence: Evidence,
   shorterKeys: readonly string[],
+  abbreviatedKey: string,
   history: History,
-  detail: JournalDetail,
-): Answer {
+): DecidedItem {
   const verdict = decide(evidence);
   const { givenTitle } = evidence;
-  const { addedOn, journal, matchedBy, titleMatches, unmatchedIssns } = verdict;
   const { falseClaim, otherClaimIssns } = findFalseClaim(history.claims, evidence, verdict);
   const similar =
-    verdict.finding === 'title_unknown' && givenTitle !== undefined
-      ? findSimilarTitles(givenTitle, shorterKeys, history)
+    givenTitle !== undefined &&
+    (verdict.finding === 'title_unknown' || verdict.finding === 'issn_unknown')
+      ? findSimilarTitles(
+          givenTitle,
+          shorterKeys,
+          abbreviatedKey,
+          history,
+          verdict.finding === 'title_unknown' ? 'full' : 'narrow',
+        )
       : undefined;
+  return {
+    ...(falseClaim && { falseClaim }),
+    ...(givenTitle !== undefined && { givenTitle }),
+    id,
+    ...(otherClaimIssns && { otherClaimIssns }),
+    ...(similar && { similar }),
+    verdict,
+  };
+}
+
+/** Candidates whose valid ISSNs were not yet resolved in Stage 3. */
+function candidatesNeedingLiveCheck(
+  item: DecidedItem,
+  stage3Resolved: ReadonlySet<string>,
+): readonly Candidate[] {
+  if (item.similar) return item.similar.candidates;
+  if (
+    item.verdict.finding === 'title_recorded_elsewhere' ||
+    item.verdict.finding === 'title_of_several'
+  ) {
+    return item.verdict.candidates.filter(
+      (candidate) =>
+        candidate.listed_now !== true &&
+        candidate.issns.some((issn) => {
+          const valid = normalizeIssn(issn);
+          return valid !== undefined && !stage3Resolved.has(valid);
+        }),
+    );
+  }
+  return [];
+}
+
+/** Upgrades history candidates with live listing info from Stage 3 and Stage 5. */
+function resolveCandidates(
+  candidates: readonly Candidate[],
+  liveByIssn: ReadonlyMap<string, readonly JournalRecord[]>,
+  resolvedIssns: ReadonlySet<string>,
+): Candidate[] {
+  const seenLive = new Set<string>();
+  const resolved: Candidate[] = [];
+  for (const candidate of candidates) {
+    if (candidate.listed_now === true) {
+      const key = candidate.issns
+        .flatMap((issn) => normalizeIssn(issn) ?? [])
+        .sort()
+        .join(' ');
+      if (key) {
+        if (seenLive.has(key)) continue;
+        seenLive.add(key);
+      }
+      resolved.push(candidate);
+      continue;
+    }
+    const validIssns = candidate.issns.flatMap((issn) => normalizeIssn(issn) ?? []);
+    const liveRecords = distinctJournals(
+      eachOnce(validIssns.flatMap((issn) => liveByIssn.get(issn) ?? [])),
+    );
+    if (liveRecords.length > 0) {
+      for (const record of liveRecords) {
+        const key = distinctJournalKey(record);
+        if (seenLive.has(key)) continue;
+        seenLive.add(key);
+        resolved.push(listedCandidate(record));
+      }
+      continue;
+    }
+    if (validIssns.length > 0 && validIssns.every((issn) => resolvedIssns.has(issn))) {
+      resolved.push({ ...candidate, listed_now: false });
+      continue;
+    }
+    const { listed_now: _, ...unchecked } = candidate;
+    resolved.push(unchecked);
+  }
+  return resolved;
+}
+
+function buildAnswer(
+  item: DecidedItem,
+  {
+    detail,
+    history,
+    liveByIssn,
+    resolvedIssns,
+    stage3Resolved,
+  }: {
+    detail: JournalDetail;
+    history: History;
+    liveByIssn: ReadonlyMap<string, readonly JournalRecord[]>;
+    resolvedIssns: ReadonlySet<string>;
+    stage3Resolved: ReadonlySet<string>;
+  },
+): Answer {
+  const { falseClaim, givenTitle, otherClaimIssns, similar, verdict } = item;
+  const { addedOn, journal, matchedBy, titleMatches, unmatchedIssns } = verdict;
+  const needsStage5Resolution =
+    similar !== undefined || candidatesNeedingLiveCheck(item, stage3Resolved).length > 0;
+  const candidates = needsStage5Resolution
+    ? resolveCandidates(similar?.candidates ?? verdict.candidates, liveByIssn, resolvedIssns)
+    : [...verdict.candidates];
+  const uncheckedCandidateIssns = candidates.some(
+    (candidate) =>
+      candidate.listed_now === undefined &&
+      candidate.issns.some((issn) => normalizeIssn(issn) !== undefined),
+  );
   const guidance = guidanceFor(verdict, {
-    byShorterTitle: similar?.byShorterTitle,
     falseClaimBy: falseClaim?.matched_by,
     otherClaimIssns,
+    similarMatch: similar?.matchKind,
     titleGiven: givenTitle !== undefined,
+    uncheckedCandidateIssns,
   });
-  const candidates = similar?.candidates ?? verdict.candidates;
+  const emitCandidatesTotal =
+    similar !== undefined && (verdict.finding === 'title_unknown' || similar.total > 0);
   // A listed verdict stands without the journal file, but part of the full detail comes from it.
   const lacksFileFacts = detail === 'full' && verdict.status === 'listed' && !history.snapshot;
   const unchecked = new Set<HistorySource>([
@@ -524,8 +783,8 @@ function answer(
     ...(journal && { journal: describeJournal(journal, history.snapshot, detail) }),
     ...(unmatchedIssns.length > 0 && { unmatched_issns: [...unmatchedIssns] }),
     ...(titleMatches !== undefined && { title_matches: titleMatches }),
-    ...(candidates.length > 0 && { candidates: [...candidates] }),
-    ...(similar && { candidates_total: similar.total }),
+    ...(candidates.length > 0 && { candidates }),
+    ...(emitCandidatesTotal && { candidates_total: similar.total }),
     ...(verdict.withdrawals.length > 0 && {
       withdrawals: verdict.withdrawals.map(describeWithdrawal),
     }),
@@ -580,19 +839,57 @@ function identifiedIssns(
   return issnsOf(forTitle);
 }
 
-/** Journals of the titles that hold every word given or, when none does, of a title it could stand for. */
-function findSimilarTitles(key: string, shorterKeys: readonly string[], history: History) {
+/**
+ * Journals of similar titles on record. In `full` mode (`title_unmatched`),
+ * tries word containment, then small-word / shorter-form cuts, then
+ * abbreviation matching. In `narrow` mode (`not_listed`), skips word
+ * containment so broad subscription titles stay free of noise.
+ */
+function findSimilarTitles(
+  key: string,
+  shorterKeys: readonly string[],
+  abbreviatedKey: string,
+  history: History,
+  mode: 'full' | 'narrow',
+): SimilarResult {
   const indexes = [
     history.snapshot?.titles,
     history.added?.titles,
     history.withdrawn?.titles,
   ].filter((titles) => titles !== undefined);
-  const holding = findTitlesContaining(key, indexes, SIMILAR_TITLES);
-  const { keys, total } =
-    holding.total > 0 ? holding : findReducedTitles({ key, shorterKeys }, indexes, SIMILAR_TITLES);
+
+  let matchKind: SimilarMatchKind | undefined;
+  let keys: readonly string[] = [];
+  let total = 0;
+
+  if (mode === 'full') {
+    const holding = findTitlesContaining(key, indexes, SIMILAR_TITLES);
+    if (holding.total > 0) {
+      ({ keys, total } = holding);
+      matchKind = 'containing';
+    }
+  }
+  if (total === 0) {
+    const reduced = findReducedTitles({ key, shorterKeys }, indexes, SIMILAR_TITLES);
+    if (reduced.total > 0) {
+      ({ keys, total } = reduced);
+      matchKind = 'shorter';
+    }
+  }
+  if (total === 0) {
+    const abbreviated = findAbbreviatedTitles(abbreviatedKey, indexes, SIMILAR_TITLES);
+    if (abbreviated.total > 0) {
+      ({ keys, total } = abbreviated);
+      matchKind = 'abbreviation';
+    }
+  }
+
   return {
-    byShorterTitle: holding.total === 0 && total > 0,
-    candidates: keys.flatMap((key) => titleCandidates(recorded(history, 'titles', [key]))),
+    candidates: keys.flatMap((matchedKey) => {
+      const matched = recorded(history, 'titles', [matchedKey]);
+      return titleCandidates(matched, expandHistoryByIssns(matched, history));
+    }),
+    ...(matchKind && { matchKind }),
     total,
   };
 }

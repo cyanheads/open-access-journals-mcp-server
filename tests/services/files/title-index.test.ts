@@ -5,12 +5,13 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  findAbbreviatedTitles,
   findReducedTitles,
   findTitlesContaining,
   RowIndex,
   TitleIndex,
 } from '@/services/files/title-index.js';
-import { shorterTitleKeys, titleKey } from '@/services/journals/title-key.js';
+import { shorterTitleKeys, titleKey, unbracketedTitleKey } from '@/services/journals/title-key.js';
 
 function titlesOf(...titles: string[]): TitleIndex<string> {
   const index = new TitleIndex<string>();
@@ -296,5 +297,91 @@ describe('findReducedTitles', () => {
     const indexes = [titlesOf('Law'), titlesOf('Genes')];
     expect(reduce('Genes (Basel)', indexes)).toEqual({ keys: ['genes'], total: 1 });
     expect(reduce('Genes (Basel)', [])).toEqual({ keys: [], total: 0 });
+  });
+});
+
+describe('findAbbreviatedTitles', () => {
+  const recorded = titlesOf(
+    'BMC Urology',
+    'Journal of Korean Medical Science',
+    'Anais da Academia Brasileira de Ciências',
+    'International Journal of Molecular Sciences',
+    'Journal of Medical Internet Research',
+    'Japanese Clinical Medicine',
+    'Journal of Clinical Medicine',
+    'Journal of Section A',
+    'Journal of Section E',
+    'Alpha Medical',
+    'Cell',
+    'BMJ Open',
+    'J',
+  );
+  const abbrev = (title: string, indexes: readonly TitleIndex<string>[] = [recorded], limit = 5) =>
+    findAbbreviatedTitles(unbracketedTitleKey(title), indexes, limit);
+
+  it.each<[title: string, keys: string[]]>([
+    ['BMC Urol', ['bmc urology']],
+    ['J Korean Med Sci', ['journal of korean medical science']],
+    ['J. Korean Med. Sci.', ['journal of korean medical science']],
+    ['J of Korean Med Sci', ['journal of korean medical science']],
+    ['An Acad Bras Cienc', ['anais da academia brasileira de ciencias']],
+    ['An. Acad. Bras. Cienc.', ['anais da academia brasileira de ciencias']],
+    ['Int J Mol Sci (Basel)', ['international journal of molecular sciences']],
+    ['J Med Internet Res (JMIR)', ['journal of medical internet research']],
+    ['J Clin Med', ['japanese clinical medicine', 'journal of clinical medicine']],
+    ['J Sect A', ['journal of section a']],
+    ['J Sect E', ['journal of section e']],
+  ])('matches %j as %j', (title, keys) => {
+    expect(abbrev(title)).toEqual({ keys, total: keys.length });
+  });
+
+  it.each([
+    'A M',
+    'A of B',
+    'Of Science',
+    'Cell',
+    'BMJ',
+    'JAMA',
+    'J (Basel)',
+    'N Engl J Med',
+    'Phys Rev Lett',
+    'J Am Chem Soc',
+    'Int J Mol Sci: Basel',
+    '(Basel)',
+    '---',
+    '',
+  ])('leaves %j unmatched', (title) => {
+    expect(abbrev(title)).toEqual({ keys: [], total: 0 });
+  });
+
+  it('orders closest first, respects limit, and deduplicates across indexes', () => {
+    const first = titlesOf('Journal of Clinical Medicine', 'Journal of Clinical Medicine Reports');
+    const second = titlesOf('Japanese Clinical Medicine', 'Journal of Clinical Medicine');
+    expect(abbrev('J Clin Med', [first, second], 2)).toEqual({
+      keys: ['japanese clinical medicine', 'journal of clinical medicine'],
+      total: 2,
+    });
+    expect(abbrev('J Clin Med', [first, second], 1)).toEqual({
+      keys: ['japanese clinical medicine'],
+      total: 2,
+    });
+  });
+
+  it('tries verbatim words across all indexes before falling back to withoutSmallWords', () => {
+    const first = titlesOf('Academia Brasileira de Ciências');
+    const second = titlesOf('Anais da Academia Brasileira de Ciências');
+    expect(abbrev('An Acad Bras Cienc', [first, second])).toEqual({
+      keys: ['anais da academia brasileira de ciencias'],
+      total: 1,
+    });
+  });
+
+  it('sees a title added after the first abbreviation lookup', () => {
+    const index = titlesOf('BMC Urology');
+    expect(index.keysForAbbreviation(['bmc', 'urol'])).toEqual(['bmc urology']);
+    index.add('BMC Urologica', 'BMC Urologica');
+    expect(index.keysForAbbreviation(['bmc', 'urol'])).toEqual(['bmc urology', 'bmc urologica']);
+    expect(index.keysForAbbreviation(['bmc'])).toEqual([]);
+    expect(index.keysForAbbreviation(['b', 'u'])).toEqual([]);
   });
 });

@@ -85,7 +85,7 @@ export function withoutSmallWords(key: string): string {
 /** What sets a subtitle, a parallel title, or a publisher apart from the title in front of it. */
 const SEPARATOR = / ?[:/=,] ?| [-–] | ?— ?/g;
 /** A bracketed part, which can hold another, and the full stop behind it. */
-const BRACKETED = / ?(?:\((?:[^()]|\([^()]*\))*\)|\[[^[\]]*\])\.?/g;
+const BRACKETED = / ?(?:\([^()]*(?:\([^()]*\)[^()]*)*\)|\[[^[\]]*\])\.?/g;
 /** Words that make what follows a comma the end of a list, as in `Genes, chromosomes & cancer`. */
 const CONJUNCTIONS: ReadonlySet<string> = new Set(['and', 'et', 'y', 'e', 'und', 'i', 'dan', 've']);
 
@@ -100,14 +100,20 @@ export function shorterTitleKeys(title: string): string[] {
   const parts = [...text.matchAll(SEPARATOR), ...text.matchAll(BRACKETED)].sort(
     (a, b) => a.index - b.index,
   );
-  // Each stretch is folded once. Folding what every cut leaves would take the square of the time.
-  let folded = foldText(text.slice(0, parts[0]?.index));
+  // Each stretch is folded once and joined once at the end, so work stays linear in title length.
+  const head = foldText(text.slice(0, parts[0]?.index));
+  const foldedParts: string[] = head ? [head] : [];
+  let foldedLen = head.length;
   const cuts = parts.map(({ 0: part, index }, i) => {
     const words = foldText(text.slice(index, parts[i + 1]?.index));
-    const cut = { index, left: folded.length, part, words: words.split(' ') };
-    folded = [folded, words].filter(Boolean).join(' ');
+    const cut = { index, left: foldedLen, part, words: words.split(' ') };
+    if (words) {
+      foldedLen += (foldedLen > 0 ? 1 : 0) + words.length;
+      foldedParts.push(words);
+    }
     return cut;
   });
+  const folded = foldedParts.join(' ');
 
   const start = folded.startsWith('the ') ? 4 : 0;
   const keys: string[] = [];
@@ -128,6 +134,44 @@ export function shorterTitleKeys(title: string): string[] {
     shortest = left;
   }
   return keys;
+}
+
+/**
+ * `titleKey` of `title` without any trailing bracketed parts (`(...)` or
+ * `[...]`, after NFKC normalization, matching {@link shorterTitleKeys}).
+ */
+export function unbracketedTitleKey(title: string): string {
+  const text = title.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  let end = text.length;
+  while (end > 0) {
+    let i = end;
+    if (text[i - 1] === '.') i--;
+    const closer = i > 0 ? text[i - 1] : '';
+    if (closer === ']') {
+      let j = i - 2;
+      while (j >= 0 && text[j] !== '[' && text[j] !== ']') j--;
+      if (j < 0 || text[j] !== '[') break;
+      end = j;
+    } else if (closer === ')') {
+      let depth = 1;
+      let j = i - 2;
+      while (j >= 0 && depth > 0) {
+        if (text[j] === ')') {
+          depth++;
+          if (depth > 2) break;
+        } else if (text[j] === '(') {
+          depth--;
+        }
+        j--;
+      }
+      if (depth !== 0) break;
+      end = j + 1;
+    } else {
+      break;
+    }
+    while (end > 0 && text[end - 1] === ' ') end--;
+  }
+  return titleKey(text.slice(0, end));
 }
 
 /**

@@ -392,6 +392,7 @@ describe('what an entry is told', () => {
           'Added on Date': '2021-08-16T00:00:00Z',
           'Journal ISSN (print version)': FIRST,
           'Journal title': ANNALS,
+          'Journal URL': 'https://annals.example/',
           Publisher: 'Placeholder Press',
         },
       ],
@@ -401,12 +402,19 @@ describe('what an entry is told', () => {
     expect(results).toEqual([
       {
         candidates: [
-          { added_on: '2021-08-16', issns: [FIRST], publisher: 'Placeholder Press', title: ANNALS },
-          { issns: [SECOND], title: ANNALS, withdrawn_on: '2023-02-01' },
+          {
+            added_on: '2021-08-16',
+            homepage: 'https://annals.example/',
+            issns: [FIRST],
+            listed_now: false,
+            publisher: 'Placeholder Press',
+            title: ANNALS,
+          },
+          { issns: [SECOND], listed_now: false, title: ANNALS, withdrawn_on: '2023-02-01' },
         ],
         candidates_total: 1,
         guidance:
-          'No journal in DOAJ\'s records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title. No title on record holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher and ISSNs before taking one for the journal you mean: unrelated journals share short titles.',
+          'No journal in DOAJ\'s records has exactly this title; abbreviated titles are only suggested as candidates, not treated as exact matches. Call oajournals_check_journals with the ISSN or the full title. No title on record holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher, ISSNs, and homepage before taking one for the journal you mean: unrelated journals share short titles.',
         input: { title: 'Placeholder Annals (Basel, Switzerland)' },
         input_index: 0,
         status: 'title_unmatched',
@@ -414,7 +422,7 @@ describe('what an entry is told', () => {
       {
         candidates_total: 0,
         guidance:
-          "No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.",
+          "No journal in DOAJ's records has exactly this title; abbreviated titles are only suggested as candidates, not treated as exact matches. Call oajournals_check_journals with the ISSN or the full title.",
         input: { title: LETTERS },
         input_index: 1,
         status: 'title_unmatched',
@@ -887,6 +895,7 @@ describe('a batch that fills every field', () => {
         alternative_title: 'Lettere_di_Prova',
         pissn: '0000-0094',
         publisher: { name: 'Placeholder & Daughters' },
+        ref: { journal: 'https://example.org/letters' },
       }),
     ],
     withdrawn: [
@@ -944,5 +953,135 @@ describe('a batch that fills every field', () => {
     expect(without('CLOCKSS')).toEqual(['result.journal.policy.preservation_services[]: CLOCKSS']);
     expect(without('1234.5')).toEqual(['result.journal.fees.apc_prices[].amount: 1234.5']);
     expect(without('waiver policy no')).toEqual(['result.journal.fees.waiver: false']);
+  });
+});
+
+describe('similar-title candidates on not_listed, cross-title withdrawals, abbreviations, and live candidate homepages', () => {
+  it('renders candidate homepage as a Markdown link and keeps structuredContent and content[] in parity across #20, #24, #32, and #33', async () => {
+    serve({
+      added: [
+        ['Security issues', FIRST, '14-May-2019'],
+        ['BMC Urology', SECOND, '1-May-2014'],
+      ],
+      listed: [
+        listedJournal(
+          'BMC Urology',
+          {
+            eissn: SECOND,
+            publisher: { name: 'BMC' },
+            ref: { journal: 'https://bmcurol.example/journal' },
+          },
+          '2014-05-01T00:00:00Z',
+        ),
+      ],
+      withdrawn: [
+        ['Security issue', FIRST, '17-September-2019', 'Journal not adhering to Best practice'],
+      ],
+    });
+
+    const { isError, structured, text } = await call({
+      journals: [
+        { issns: [UNKNOWN], title: 'Security issues (Online)' },
+        { title: 'BMC Urol' },
+        { issns: [UNKNOWN], title: 'BMC Urol' },
+        { issns: [UNKNOWN], title: 'Security' },
+      ],
+    });
+    expect(isError).toBe(false);
+    const report = structured as unknown as Report;
+    expect(missingFromText(report, text)).toEqual([]);
+
+    expect(report.results[0]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-05-14',
+          issns: [FIRST],
+          listed_now: false,
+          title: 'Security issues',
+          withdrawn_on: '2019-09-17',
+        },
+      ],
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+    expect(report.results[1]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2014-05-01',
+          homepage: 'https://bmcurol.example/journal',
+          issns: [SECOND],
+          listed_now: true,
+          publisher: 'BMC',
+          title: 'BMC Urology',
+        },
+      ],
+      candidates_total: 1,
+      status: 'title_unmatched',
+    });
+    expect(report.results[2]?.status).toBe('not_listed');
+    expect(report.results[2]?.candidates?.[0]?.homepage).toBe('https://bmcurol.example/journal');
+    expect(report.results[3]?.status).toBe('not_listed');
+    expect(report.results[3]).not.toHaveProperty('candidates');
+    expect(report.results[3]).not.toHaveProperty('candidates_total');
+
+    // Homepage renders as a Markdown link via addressLink()
+    expect(text).toContain(
+      'homepage: [https://bmcurol.example/journal](<https://bmcurol.example/journal>)',
+    );
+    expect(text).toContain('Journals with a similar title (titles in all: 1)');
+  });
+
+  it('keeps structuredContent and content[] in parity when Stage 5 candidate live lookup fails', async () => {
+    const { live } = serve({
+      journalFile: [
+        {
+          'Added on Date': '2020-05-01T00:00:00Z',
+          'Journal ISSN (print version)': FIRST,
+          'Journal title': 'Offline Annals',
+          'Journal URL': 'https://offline-annals.example/',
+          Publisher: 'Offline Press',
+        },
+      ],
+    });
+    live.issns = refused;
+
+    const { isError, structured, text } = await call({
+      journals: [{ title: 'Offline Annals (Online)' }],
+    });
+    expect(isError).toBe(false);
+    const report = structured as unknown as Report;
+    expect(missingFromText(report, text)).toEqual([]);
+    expect(report.deferred).toEqual([]);
+    expect(report.sources[0]).toMatchObject({ checked: false, name: 'live_index' });
+    expect(report.results[0]?.candidates?.[0]).not.toHaveProperty('listed_now');
+    expect(report.results[0]?.candidates?.[0]?.homepage).toBe('https://offline-annals.example/');
+    expect(text).toContain('listed now: not checked');
+    expect(text).toContain('live_index:** could not be read in full');
+  });
+
+  it('tool and schema descriptions reflect abbreviation suggestions and cross-title candidate dates', () => {
+    expect(checkJournalsTool.description).not.toContain('abbreviations are not expanded');
+    expect(checkJournalsTool.description).not.toContain('abbreviated titles are not expanded');
+    const outputSchema = z.toJSONSchema(checkJournalsTool.output) as {
+      properties?: {
+        results?: {
+          items?: {
+            properties?: { candidates?: unknown; candidates_total?: { description?: string } };
+          };
+        };
+      };
+    };
+    const candidatesJson = JSON.stringify(
+      outputSchema.properties?.results?.items?.properties?.candidates,
+    );
+    const candidatesTotalDescription =
+      outputSchema.properties?.results?.items?.properties?.candidates_total?.description;
+    const inputJson = JSON.stringify(z.toJSONSchema(checkJournalsTool.input));
+    expect(inputJson).not.toContain('abbreviations are not expanded');
+    expect(candidatesJson).not.toContain('under this title');
+    expect(candidatesJson).toContain('homepage');
+    expect(candidatesTotalDescription).toBe(
+      'For title_unmatched: how many titles on record contain every word given or, when none does, how many match in the way guidance describes. For not_listed when a similar or abbreviated title matches: how many match in the way guidance describes. It counts titles, and one title can have several journals in candidates. Absent otherwise.',
+    );
   });
 });

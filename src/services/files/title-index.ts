@@ -55,8 +55,31 @@ function indexWords(keys: Iterable<string>): ReadonlyMap<string, readonly string
   return holders;
 }
 
+/** One recorded title indexed under the initials of its non-small words. */
+interface InitialsEntry {
+  key: string;
+  words: readonly string[];
+}
+
+/** First code point of each word, joined into one bucket key. */
+function initialsOf(words: readonly string[]): string {
+  let out = '';
+  for (const word of words) {
+    const code = word.codePointAt(0);
+    if (code !== undefined) out += String.fromCodePoint(code);
+  }
+  return out;
+}
+
+/** An abbreviation must have at least two words and at least one word longer than one character. */
+function isAbbreviationWords(words: readonly string[]): boolean {
+  return words.length >= 2 && words.some((word) => word.length > 1);
+}
+
 /** Rows by title. Keys are `titleKey` forms, and a title without one is not indexed. */
 export class TitleIndex<T> {
+  /** Keys bucketed by the initials of their non-small words. */
+  #initials: ReadonlyMap<string, readonly InitialsEntry[]> | undefined;
   /** Keys by what is left of them without small words. */
   #loose: RowIndex<string> | undefined;
   readonly #rows = new RowIndex<T>();
@@ -66,6 +89,7 @@ export class TitleIndex<T> {
     const key = titleKey(title);
     if (key === '') return;
     this.#rows.add(key, row);
+    this.#initials = undefined;
     this.#loose = undefined;
     this.#words = undefined;
   }
@@ -77,6 +101,33 @@ export class TitleIndex<T> {
 
   has(key: string): boolean {
     return this.#rows.has(key);
+  }
+
+  /**
+   * Keys whose non-small words have the same count as `words` and start with
+   * each word at the same position. The first call builds the initials index.
+   */
+  keysForAbbreviation(words: readonly string[]): string[] {
+    if (!isAbbreviationWords(words)) return [];
+    if (!this.#initials) {
+      const buckets = new Map<string, InitialsEntry[]>();
+      for (const held of this.#rows.keys()) {
+        const reduced = withoutSmallWords(held).split(' ');
+        const bucketKey = initialsOf(reduced);
+        const entries = buckets.get(bucketKey);
+        if (entries) entries.push({ key: held, words: reduced });
+        else buckets.set(bucketKey, [{ key: held, words: reduced }]);
+      }
+      this.#initials = buckets;
+    }
+    const bucket = this.#initials.get(initialsOf(words)) ?? [];
+    return bucket
+      .filter(
+        (entry) =>
+          entry.words.length === words.length &&
+          words.every((word, i) => entry.words[i]?.startsWith(word) ?? false),
+      )
+      .map((entry) => entry.key);
   }
 
   /**
@@ -154,6 +205,10 @@ function isCloser(a: string, b: string): boolean {
   return a.length === b.length ? a < b : a.length < b.length;
 }
 
+function compareCloser(a: string, b: string): number {
+  return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+}
+
 /**
  * Titles on record that a longer or looser title could stand for: those that
  * differ from `key` only in small words or, when there are none, the first of
@@ -167,10 +222,32 @@ export function findReducedTitles(
   const loose = new Set(indexes.flatMap((index) => index.keysLike(key)));
   const shorter = shorterKeys.find((left) => indexes.some((index) => index.has(left)));
   const keys =
-    loose.size > 0
-      ? [...loose].sort((a, b) => (isCloser(a, b) ? -1 : 1))
-      : shorter === undefined
-        ? []
-        : [shorter];
+    loose.size > 0 ? [...loose].sort(compareCloser) : shorter === undefined ? [] : [shorter];
   return { keys: keys.slice(0, limit), total: keys.length };
+}
+
+/**
+ * Titles on record that an abbreviated title key could stand for. Tries the
+ * given words verbatim first (so an abbreviation like `An` for *Anais* is not
+ * dropped as an English small word) and falls back to `withoutSmallWords(key)`
+ * only when verbatim finds nothing.
+ */
+export function findAbbreviatedTitles(
+  key: string,
+  indexes: readonly TitleIndex<unknown>[],
+  limit: number,
+): TitleMatches {
+  if (key === '') return { keys: [], total: 0 };
+  const search = (words: readonly string[]): string[] => {
+    if (!isAbbreviationWords(words)) return [];
+    return [...new Set(indexes.flatMap((index) => index.keysForAbbreviation(words)))].sort(
+      compareCloser,
+    );
+  };
+  let matches = search(key.split(' '));
+  if (matches.length === 0) {
+    const reduced = withoutSmallWords(key);
+    if (reduced !== key) matches = search(reduced.split(' '));
+  }
+  return { keys: matches.slice(0, limit), total: matches.length };
 }

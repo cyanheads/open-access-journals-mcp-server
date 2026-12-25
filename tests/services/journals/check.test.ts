@@ -600,6 +600,7 @@ describe('a title nothing has exactly', () => {
     expect(candidates).toContainEqual({
       added_on: '2015-05-03',
       issns: [FIRST],
+      listed_now: false,
       title: 'Placeholder Annals of Botany',
       withdrawn_on: '2025-05-03',
     });
@@ -607,6 +608,7 @@ describe('a title nothing has exactly', () => {
       added_on: '2017-05-03',
       alternative_title: 'Placeholder Annals A',
       issns: [THIRD],
+      listed_now: false,
       publisher: 'Placeholder Press',
       title: 'Prova',
     });
@@ -643,17 +645,19 @@ describe('a title nothing has exactly', () => {
     {
       added_on: '2017-05-03',
       issns: [FIRST, SECOND],
+      listed_now: false,
       publisher: 'Placeholder Press',
       title: 'Placeholder Annals',
     },
     {
       added_on: '2015-05-03',
       issns: [THIRD],
+      listed_now: false,
       title: 'Placeholder Annals',
       withdrawn_on: '2025-05-03',
     },
     { issns: [], title: 'Placeholder Annals', withdrawn_on: '2024-05-04' },
-    { added_on: '2016-05-04', issns: [FOURTH], title: 'Placeholder Annals' },
+    { added_on: '2016-05-04', issns: [FOURTH], listed_now: false, title: 'Placeholder Annals' },
   ];
 
   it.each([
@@ -734,13 +738,20 @@ describe('a title nothing has exactly', () => {
     expect(result.guidance).toContain("DOAJ's false-claims list names this journal");
   });
 
-  it('is left out of an answer about an ISSN', async () => {
+  it('suggests narrow similar titles on not_listed and skips word containment', async () => {
     serve(SHARED);
     const title = 'Placeholder Annals (Online)';
     const unlisted = await checkOne({ issns: [UNKNOWN], title });
-    expect(unlisted.status).toBe('not_listed');
-    expect(unlisted).not.toHaveProperty('candidates');
-    expect(unlisted).not.toHaveProperty('candidates_total');
+    expect(unlisted).toMatchObject({
+      candidates: JOURNALS,
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+    // Word containment alone is left out of not_listed.
+    const broad = await checkOne({ issns: [UNKNOWN], title: 'Placeholder' });
+    expect(broad.status).toBe('not_listed');
+    expect(broad).not.toHaveProperty('candidates');
+    expect(broad).not.toHaveProperty('candidates_total');
     // With no valid ISSN the title is all there is to go by.
     expect(await checkOne({ issns: ['0000-0018'], title })).toMatchObject({
       candidates: JOURNALS,
@@ -1023,6 +1034,33 @@ describe('the sources of a report', () => {
       ['journal_snapshot', true, '2026-11-21'],
     ]);
   });
+
+  it('omits as_of on predecessors when every predecessor lookup fails', async () => {
+    const { live } = serve({
+      added: [['Shared Predecessor', FIRST, '1-January-2016']],
+    });
+    live.predecessors = refused;
+    // Duplicate predecessor ISSNs across two entries must still count 0 read when the lookup fails.
+    const { sources } = await check([{ issns: [FIRST] }, { title: 'Shared Predecessor' }]);
+    expect(sources[1]).toMatchObject({ checked: false, name: 'predecessors' });
+    expect(sources[1]).not.toHaveProperty('as_of');
+  });
+
+  it('keeps as_of on predecessors when some predecessor lookups succeed and another fails', async () => {
+    const { index: simulated, live } = serve();
+    const many = Array.from({ length: 70 }, (_, entry) => ({
+      issns: [0, 1, 2, 3].map((i) => issnOf(1_000 + entry * 4 + i)),
+    }));
+    const lastIssn = issnOf(1_000 + 70 * 4 - 1);
+    live.predecessors = (request) =>
+      readLookup(request).issns.includes(lastIssn) ? refused(request) : simulated.respond(request);
+    const { sources } = await check(many);
+    expect(sources[1]).toMatchObject({
+      as_of: '2026-12-22',
+      checked: false,
+      name: 'predecessors',
+    });
+  });
 });
 
 describe('a long list of titles', () => {
@@ -1048,5 +1086,586 @@ describe('a long list of titles', () => {
     const many = await turnsFor(1_000);
     watching = false;
     expect(many - few).toBeGreaterThanOrEqual(40);
+  });
+});
+
+describe('narrow similar titles on not_listed (#20), cross-title history (#24), abbreviations (#32), and candidate live listing (#33)', () => {
+  it('#20: suggests narrow similar titles on not_listed and skips word containment', async () => {
+    serve({
+      journalFile: [
+        {
+          'Added on Date': '2016-05-01T00:00:00Z',
+          'Journal EISSN (online version)': SECOND,
+          'Journal title': 'Frontiers in Psychology',
+          'Journal URL': 'https://www.frontiersin.org/journals/psychology',
+          Publisher: 'Frontiers Media S.A.',
+        },
+        {
+          'Added on Date': '2018-01-01T00:00:00Z',
+          'Journal EISSN (online version)': THIRD,
+          'Journal title': 'Nature Communications',
+          'Journal URL': 'https://www.nature.com/ncomms',
+          Publisher: 'Nature Portfolio',
+        },
+      ],
+      listed: [
+        listedJournal(
+          'Frontiers in Psychology',
+          {
+            eissn: SECOND,
+            publisher: { name: 'Frontiers Media S.A.' },
+            ref: { journal: 'https://www.frontiersin.org/journals/psychology' },
+          },
+          '2016-05-01T00:00:00Z',
+        ),
+      ],
+      withdrawn: [
+        ['Sustainability', FIRST, '26-March-2024', 'Journal not adhering to Best practice'],
+      ],
+    });
+
+    const { results } = await check([
+      { issns: [UNKNOWN], title: 'Sustainability (Switzerland)' },
+      { issns: [UNKNOWN], title: 'Frontiers of Psychology' },
+      { issns: [UNKNOWN], title: 'Nature' },
+    ]);
+
+    expect(results[0]).toMatchObject({
+      candidates: [
+        { issns: [FIRST], listed_now: false, title: 'Sustainability', withdrawn_on: '2024-03-26' },
+      ],
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+    expect(results[0]?.guidance).toContain('similar title');
+    expect(results[0]?.guidance).toContain('homepage');
+
+    expect(results[1]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2016-05-01',
+          homepage: 'https://www.frontiersin.org/journals/psychology',
+          issns: [SECOND],
+          listed_now: true,
+          publisher: 'Frontiers Media S.A.',
+          title: 'Frontiers in Psychology',
+        },
+      ],
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+
+    expect(results[2]?.status).toBe('not_listed');
+    expect(results[2]).not.toHaveProperty('candidates');
+    expect(results[2]).not.toHaveProperty('candidates_total');
+  });
+
+  it('#20: attaches no false claim through a shorter title on not_listed', async () => {
+    serve({
+      added: [['Frasa', FIRST, '3-May-2015']],
+      claims: [['Frasa', SECOND]],
+    });
+    const result = await checkOne({ issns: [UNKNOWN], title: 'Frasa (Online)' });
+    expect(result).toMatchObject({
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+    expect(result).not.toHaveProperty('false_claim');
+    expect(result.guidance).not.toContain(SECOND);
+    expect(result.guidance).not.toContain('false-claims');
+  });
+
+  it('#24: merges withdrawals logged under another title into similar-title, row 10, and row 12 candidates', async () => {
+    serve({
+      added: [
+        ['Security issues', FIRST, '14-May-2019'],
+        ['Shared Name', SECOND, '1-January-2017'],
+        ['Shared Name Alt', `${THIRD}, ${FOURTH}`, '10-January-2018'],
+      ],
+      journalFile: [
+        {
+          'Added on Date': '2018-01-10T00:00:00Z',
+          'Journal EISSN (online version)': FOURTH,
+          'Journal ISSN (print version)': THIRD,
+          'Journal title': 'Shared Name Alt',
+          'Journal URL': 'https://shared-alt.example/',
+          Publisher: 'Alt Press',
+        },
+      ],
+      listed: [listedJournal('Shared Name', { pissn: SECOND })],
+      withdrawn: [
+        ['Security issue', FIRST, '17-September-2019', 'Journal not adhering to Best practice'],
+        ['Shared Name', THIRD, '1-June-2020', 'Ceased publishing'],
+        ['Shared Name Alt', FOURTH, '2-July-2022', 'Website URL no longer works'],
+        ['Shared Name', '', '5-March-2019', 'Ceased publishing'],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'Security issues (Online)' },
+      { issns: [UNKNOWN], title: 'Security issues' },
+      { title: 'Shared Name' },
+    ]);
+
+    expect(results[0]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-05-14',
+          issns: [FIRST],
+          listed_now: false,
+          title: 'Security issues',
+          withdrawn_on: '2019-09-17',
+        },
+      ],
+      status: 'title_unmatched',
+    });
+
+    expect(results[1]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-05-14',
+          issns: [FIRST],
+          listed_now: false,
+          title: 'Security issues',
+          withdrawn_on: '2019-09-17',
+        },
+      ],
+      status: 'ambiguous',
+    });
+
+    expect(results[2]).toMatchObject({
+      candidates: [
+        { issns: [SECOND], listed_now: true, title: 'Shared Name' },
+        {
+          added_on: '2018-01-10',
+          homepage: 'https://shared-alt.example/',
+          issns: [THIRD, FOURTH],
+          listed_now: false,
+          publisher: 'Alt Press',
+          title: 'Shared Name Alt',
+          withdrawn_on: '2022-07-02',
+        },
+        { issns: [], title: 'Shared Name', withdrawn_on: '2019-03-05' },
+      ],
+      status: 'ambiguous',
+    });
+    expect(results[2]?.candidates?.[2]).not.toHaveProperty('listed_now');
+  });
+
+  it('#32: matches abbreviated titles, handles small words, strips trailing brackets without dedup collisions, and honors guards', async () => {
+    serve({
+      added: [
+        ['Journal of Korean Medical Science', FIRST, '9-September-2019'],
+        ['Anais da Academia Brasileira de Ciências', SECOND, '1-January-2016'],
+        ['International Journal of Molecular Sciences', THIRD, '1-March-2015'],
+        ['Japanese Clinical Medicine', FOURTH, '1-February-2017'],
+        ['Journal of Clinical Medicine', issnOf(101), '1-April-2017'],
+        ['BMC Urology', issnOf(102), '1-May-2014'],
+        ['J', issnOf(103), '1-June-2018'],
+      ],
+      listed: [
+        listedJournal(
+          'BMC Urology',
+          {
+            eissn: issnOf(102),
+            publisher: { name: 'BMC' },
+            ref: { journal: 'https://bmcurol.example/' },
+          },
+          '2014-05-01T00:00:00Z',
+        ),
+      ],
+      withdrawn: [
+        [
+          'Journal of Korean Medical Science',
+          FIRST,
+          '7-December-2026',
+          'Journal not adhering to Best practice',
+        ],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'BMC Urol' },
+      { title: 'J. Korean Med. Sci.' },
+      { title: 'J of Korean Med Sci' },
+      { title: 'An Acad Bras Cienc' },
+      { title: 'Int J Mol Sci (Basel)' },
+      { title: 'Int J Mol Sci: Basel' },
+      { title: 'J Clin Med' },
+      { title: 'A M' },
+      { title: 'Cell' },
+      { title: 'J (Basel)' },
+      { issns: [UNKNOWN], title: 'J Korean Med Sci' },
+    ]);
+
+    expect(results[0]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2014-05-01',
+          homepage: 'https://bmcurol.example/',
+          issns: [issnOf(102)],
+          listed_now: true,
+          publisher: 'BMC',
+          title: 'BMC Urology',
+        },
+      ],
+      candidates_total: 1,
+      status: 'title_unmatched',
+    });
+    expect(results[0]?.guidance).toContain('abbreviation');
+
+    expect(results[1]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-09-09',
+          issns: [FIRST],
+          listed_now: false,
+          title: 'Journal of Korean Medical Science',
+          withdrawn_on: '2026-12-07',
+        },
+      ],
+      candidates_total: 1,
+      status: 'title_unmatched',
+    });
+
+    expect(results[2]?.candidates?.[0]?.title).toBe('Journal of Korean Medical Science');
+    expect(results[3]?.candidates?.[0]?.title).toBe('Anais da Academia Brasileira de Ciências');
+    expect(results[4]?.candidates?.[0]?.title).toBe('International Journal of Molecular Sciences');
+    expect(results[5]).toMatchObject({ candidates_total: 0, status: 'title_unmatched' });
+    expect(results[5]).not.toHaveProperty('candidates');
+
+    expect(results[6]?.candidates_total).toBe(2);
+    expect(results[6]?.candidates?.map(({ title }) => title)).toEqual([
+      'Japanese Clinical Medicine',
+      'Journal of Clinical Medicine',
+    ]);
+
+    expect(results[7]).toMatchObject({ candidates_total: 0, status: 'title_unmatched' });
+    expect(results[8]).toMatchObject({ candidates_total: 0, status: 'title_unmatched' });
+    // J (Basel) resolves via shorter-form reduction, not abbreviation.
+    expect(results[9]).toMatchObject({ candidates_total: 1, status: 'title_unmatched' });
+    expect(results[9]?.candidates?.[0]?.title).toBe('J');
+    expect(results[9]?.guidance).not.toContain('reading the title as an abbreviation');
+
+    // #20 + #32 combined
+    expect(results[10]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-09-09',
+          issns: [FIRST],
+          listed_now: false,
+          title: 'Journal of Korean Medical Science',
+          withdrawn_on: '2026-12-07',
+        },
+      ],
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+    expect(results[10]?.guidance).toContain('abbreviation');
+  });
+
+  it('#33: enriches candidates with live listing and homepage, reuses Stage 3 ISSNs, deduplicates live records, and drops withdrawn_on when listed', async () => {
+    const { asked } = serve({
+      added: [
+        ['Medicina', SECOND, '1-January-2016'],
+        ['Medicina', THIRD, '1-June-2014'],
+      ],
+      journalFile: [
+        {
+          'Added on Date': '2016-10-25T00:00:00Z',
+          'Journal EISSN (online version)': SECOND,
+          'Journal title': 'Medicina',
+          'Journal URL': 'https://www.mdpi.com/journal/medicina',
+          Publisher: 'MDPI AG',
+        },
+      ],
+      listed: [
+        listedJournal(
+          'Medicina',
+          {
+            eissn: SECOND,
+            pissn: FIRST,
+            publisher: { name: 'MDPI AG' },
+            ref: { journal: 'https://www.mdpi.com/journal/medicina' },
+          },
+          '2016-10-25T00:00:00Z',
+        ),
+      ],
+      withdrawn: [
+        ['Medicina', SECOND, '1-June-2018', 'Ceased publishing'],
+        ['Medicina', THIRD, '30-August-2021', 'Ceased publishing'],
+      ],
+    });
+
+    const { results, sources } = await check([
+      { issns: [FIRST] },
+      { title: 'Medicina (Kaunas, Lithuania)' },
+    ]);
+
+    expect(results[0]?.status).toBe('listed');
+    expect(results[1]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2016-10-25',
+          homepage: 'https://www.mdpi.com/journal/medicina',
+          issns: [FIRST, SECOND],
+          listed_now: true,
+          publisher: 'MDPI AG',
+          title: 'Medicina',
+        },
+        {
+          added_on: '2014-06-01',
+          issns: [THIRD],
+          listed_now: false,
+          title: 'Medicina',
+          withdrawn_on: '2021-08-30',
+        },
+      ],
+      candidates_total: 1,
+      status: 'title_unmatched',
+    });
+    expect(results[1]?.candidates?.[0]).not.toHaveProperty('withdrawn_on');
+    expect(results[1]?.candidates?.[1]).not.toHaveProperty('homepage');
+    // FIRST and SECOND were already resolved via Stage 3 record, so Stage 5 asks only for THIRD.
+    expect(asked('issns')).toEqual([[FIRST], [THIRD]]);
+    expect(sources[0]).toMatchObject({ as_of: '2026-12-22', checked: true, name: 'live_index' });
+  });
+
+  it('#33: caps Stage 5 at 500 distinct ISSNs, keeps candidate ISSNs whole, and handles side-read failure without deferring', async () => {
+    // 499 single-ISSN candidates + 1 two-ISSN candidate (would exceed 500 if added)
+    const added: [string, string, string][] = Array.from({ length: 499 }, (_, i) => [
+      `Cap Journal ${i}`,
+      issnOf(2_000 + i),
+      '1-January-2020',
+    ]);
+    const twoA = issnOf(3_000);
+    const twoB = issnOf(3_001);
+    added.push(['Cap Journal Overflow', `${twoA}, ${twoB}`, '1-January-2020']);
+
+    const { asked } = serve({ added });
+    const entries: CheckEntry[] = [
+      ...Array.from({ length: 499 }, (_, i) => ({ title: `Cap Journal ${i} (Online)` })),
+      { title: 'Cap Journal Overflow (Online)' },
+    ];
+    const report = await check(entries);
+
+    const queried = asked('issns').flat();
+    expect(queried).toHaveLength(499);
+    expect(queried).not.toContain(twoA);
+    expect(queried).not.toContain(twoB);
+    expect(report.deferred).toEqual([]);
+    expect(report.results[0]?.candidates?.[0]?.listed_now).toBe(false);
+    expect(report.results[499]?.candidates?.[0]).not.toHaveProperty('listed_now');
+    expect(report.results[499]?.guidance).toContain('oajournals_check_journals');
+    expect(report.sources[0]).toMatchObject({
+      as_of: '2026-12-22',
+      checked: false,
+      name: 'live_index',
+    });
+  });
+
+  it('#33: side-read failure leaves live_index checked: false, omits as_of when 0 ISSNs were read, omits listed_now, keeps snapshot homepage, and never defers', async () => {
+    const { live } = serve({
+      journalFile: [
+        {
+          'Added on Date': '2020-05-01T00:00:00Z',
+          'Journal ISSN (print version)': FIRST,
+          'Journal title': 'Offline Candidate',
+          'Journal URL': 'https://offline.example/',
+          Publisher: 'Offline Press',
+        },
+      ],
+    });
+    live.issns = refused;
+
+    const { deferred, results, sources } = await check([{ title: 'Offline Candidate (Online)' }]);
+    expect(deferred).toEqual([]);
+    expect(results[0]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2020-05-01',
+          homepage: 'https://offline.example/',
+          issns: [FIRST],
+          publisher: 'Offline Press',
+          title: 'Offline Candidate',
+        },
+      ],
+      candidates_total: 1,
+      status: 'title_unmatched',
+    });
+    expect(results[0]?.candidates?.[0]).not.toHaveProperty('listed_now');
+    expect(results[0]?.guidance).toContain('oajournals_check_journals');
+    expect(sources[0]).toMatchObject({ checked: false, name: 'live_index' });
+    expect(sources[0]).not.toHaveProperty('as_of');
+  });
+
+  it('#33 / #24: does not duplicate a pre-existing listed_now candidate when a bridged history candidate resolves to the same live record', async () => {
+    const fifth = issnOf(505);
+    serve({
+      added: [
+        ['Shared Title', `${FIRST}, ${SECOND}`, '1-January-2016'],
+        ['Shared Title Other', `${THIRD}, ${FIRST}, ${FOURTH}`, '1-January-2017'],
+        ['Shared Title', fifth, '1-January-2018'],
+      ],
+      listed: [
+        {
+          ...listedJournal(
+            'Shared Title',
+            { eissn: SECOND, pissn: FIRST, ref: { journal: 'https://shared-one.example/' } },
+            '2016-01-01T00:00:00Z',
+          ),
+          id: recordId('shared-one'),
+        },
+        {
+          ...listedJournal(
+            'Shared Title',
+            { pissn: fifth, ref: { journal: 'https://shared-two.example/' } },
+            '2018-01-01T00:00:00Z',
+          ),
+          id: recordId('shared-two'),
+        },
+      ],
+      withdrawn: [['Shared Title', THIRD, '1-June-2020', 'Ceased publishing']],
+    });
+
+    const { results } = await check([{ title: 'Shared Title' }]);
+    expect(results[0]?.status).toBe('ambiguous');
+    expect(results[0]?.candidates).toHaveLength(2);
+    expect(results[0]?.candidates).toEqual(
+      expect.arrayContaining([
+        {
+          added_on: '2016-01-01',
+          homepage: 'https://shared-one.example/',
+          issns: [FIRST, SECOND],
+          listed_now: true,
+          title: 'Shared Title',
+        },
+        {
+          added_on: '2018-01-01',
+          homepage: 'https://shared-two.example/',
+          issns: [fifth],
+          listed_now: true,
+          title: 'Shared Title',
+        },
+      ]),
+    );
+  });
+
+  it('#33: deduplicates two history groups that resolve to the same live record, and enriches PLoS ONE from the sample CSV', async () => {
+    serve({
+      added: [
+        ['Twin Journal', FIRST, '1-January-2015'],
+        ['Twin Journal', SECOND, '1-January-2016'],
+      ],
+      listed: [
+        listedJournal(
+          'Twin Journal',
+          { eissn: SECOND, pissn: FIRST, ref: { journal: 'https://twin.example/' } },
+          '2016-05-01T00:00:00Z',
+        ),
+      ],
+    });
+    const { results, sources } = await check([
+      { title: 'Twin Journal (Online)' },
+      { title: 'PLoS ONE (Online)' },
+    ]);
+    expect(results[0]?.candidates).toEqual([
+      {
+        added_on: '2016-05-01',
+        homepage: 'https://twin.example/',
+        issns: [FIRST, SECOND],
+        listed_now: true,
+        title: 'Twin Journal',
+      },
+    ]);
+    expect(results[1]?.candidates).toEqual([
+      {
+        added_on: '2007-03-30',
+        alternative_title: 'PLOS ONE',
+        homepage: 'https://journals.plos.org/plosone/',
+        issns: ['1932-6203'],
+        listed_now: true,
+        publisher: 'Public Library of Science (PLoS)',
+        title: 'PLoS ONE',
+      },
+    ]);
+    expect(sources[0]).toMatchObject({ as_of: '2026-12-22', checked: true, name: 'live_index' });
+  });
+
+  it('#20 + #24 + #32 + #33 combined: unlisted ISSN + abbreviated bracketed title + cross-title withdrawal + live listing', async () => {
+    serve({
+      added: [
+        ['Journal of Korean Medical Science', FIRST, '9-September-2019'],
+        ['BMC Urology', SECOND, '1-May-2014'],
+      ],
+      listed: [
+        listedJournal(
+          'BMC Urology',
+          {
+            eissn: SECOND,
+            publisher: { name: 'BMC' },
+            ref: { journal: 'https://bmcurol.example/' },
+          },
+          '2014-05-01T00:00:00Z',
+        ),
+      ],
+      withdrawn: [
+        [
+          'Korean Medical Science Journal',
+          FIRST,
+          '7-December-2026',
+          'Journal not adhering to Best practice',
+        ],
+        ['BMC Urology', SECOND, '1-May-2016', 'Ceased publishing'],
+      ],
+    });
+    const { results } = await check([
+      { issns: [UNKNOWN], title: 'J Korean Med Sci (Seoul)' },
+      { issns: [UNKNOWN], title: 'BMC Urol (London)' },
+    ]);
+    expect(results[0]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-09-09',
+          issns: [FIRST],
+          listed_now: false,
+          title: 'Journal of Korean Medical Science',
+          withdrawn_on: '2026-12-07',
+        },
+      ],
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+    expect(results[1]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2014-05-01',
+          homepage: 'https://bmcurol.example/',
+          issns: [SECOND],
+          listed_now: true,
+          publisher: 'BMC',
+          title: 'BMC Urology',
+        },
+      ],
+      candidates_total: 1,
+      status: 'not_listed',
+    });
+    expect(results[1]?.candidates?.[0]).not.toHaveProperty('withdrawn_on');
+  });
+
+  it('#20 + #32: unread HistorySource leaves status undetermined with no candidates or candidates_total', async () => {
+    const { files: served } = serve({
+      added: [['Journal of Korean Medical Science', FIRST, '9-September-2019']],
+    });
+    served['withdrawn-archived'] = refused;
+    const { results } = await check([
+      { issns: [UNKNOWN], title: 'J Korean Med Sci' },
+      { title: 'J Korean Med Sci' },
+    ]);
+    for (const result of results) {
+      expect(result.status).toBe('undetermined');
+      expect(result).not.toHaveProperty('candidates');
+      expect(result).not.toHaveProperty('candidates_total');
+    }
   });
 });

@@ -83,7 +83,7 @@ const entrySchema = z
         'Every ISSN known for the journal, print and electronic, such as 1932-6203. Any one of them can match.',
       ),
       title: blankAsUnset(z.string().max(500).optional()).describe(
-        'Full journal title. Case, accents, punctuation, and a leading "the" are ignored, and abbreviations are not expanded.',
+        'Full journal title. Case, accents, punctuation, and a leading "the" are ignored; abbreviated titles are suggested as candidates rather than matched directly.',
       ),
     }),
   )
@@ -114,23 +114,27 @@ const candidateSchema = z
       .describe(
         "Publisher's name. Absent when only the logs hold the journal, because they don't name one.",
       ),
+    homepage: z
+      .string()
+      .optional()
+      .describe(
+        'Journal homepage URL. Absent when only the logs hold the journal, or when merged records disagree.',
+      ),
     listed_now: z
       .boolean()
       .optional()
       .describe(
-        'Whether DOAJ lists it now. Absent when that was not looked up: for title_unmatched, and for a log entry without an ISSN.',
+        'Whether DOAJ lists it now. Absent when a log entry has no valid ISSN, or when the live lookup for similar-title candidates could not finish or reached its 500-ISSN limit.',
       ),
     added_on: z
       .string()
       .optional()
-      .describe(
-        'Date DOAJ last added it, YYYY-MM-DD. Absent when none is on record under this title.',
-      ),
+      .describe('Date DOAJ last added it, YYYY-MM-DD. Absent when none is on record.'),
     withdrawn_on: z
       .string()
       .optional()
       .describe(
-        'Date of its latest withdrawal logged under this title, YYYY-MM-DD. Absent when listed_now is true, and when none with a date is logged. Where listed_now is absent, the journal can be listed again: check its ISSN.',
+        'Date of its latest logged withdrawal, YYYY-MM-DD. Absent when listed_now is true, and when none with a date is logged. Where listed_now is absent, the journal can be listed again: check its ISSN.',
       ),
   })
   .describe('One journal.');
@@ -212,13 +216,13 @@ const resultSchema = z
       .array(candidateSchema)
       .optional()
       .describe(
-        'Journals the entry might mean. For title_unmatched, those recorded under the titles closest to the one given, five titles at most; otherwise all of them. Journals that share a title are separate candidates. Absent when there are none.',
+        'Journals the entry might mean. For title_unmatched and not_listed with similar titles, those recorded under the titles closest to the one given, five titles at most; otherwise all of them. Journals that share a title are separate candidates. Absent when there are none.',
       ),
     candidates_total: z
       .number()
       .optional()
       .describe(
-        'For title_unmatched: how many titles on record contain every word given or, when none does, how many match in the looser way that guidance then describes. It counts titles, and one title can have several journals in candidates.',
+        'For title_unmatched: how many titles on record contain every word given or, when none does, how many match in the way guidance describes. For not_listed when a similar or abbreviated title matches: how many match in the way guidance describes. It counts titles, and one title can have several journals in candidates. Absent otherwise.',
       ),
     withdrawals: z
       .array(withdrawalSchema)
@@ -262,7 +266,7 @@ const countsSchema = z.object(
 export const checkJournalsTool = tool(NAME, {
   title: 'Check journals against DOAJ',
   description:
-    "Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded. A match on DOAJ's list of false claims is flagged beside it. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its full title too: DOAJ's records often hold only one of its ISSNs, and abbreviated titles are not expanded. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.",
+    "Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded. A match on DOAJ's list of false claims is flagged beside it. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its full title too: DOAJ's records often hold only one of its ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -354,6 +358,15 @@ export const checkJournalsTool = tool(NAME, {
       retryable: true,
       thrownBy: 'service',
       recovery: 'Repeat the call once. If it fails again, send fewer journals in one call.',
+    },
+    {
+      reason: 'record_too_large',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'A single DOAJ journal record exceeded the 16 MB answer limit.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'A single record exceeded the 16 MB limit. Send the other journals without that entry.',
     },
   ],
 
@@ -485,8 +498,16 @@ function withdrawalText(entry: z.infer<typeof withdrawalSchema>): string {
 }
 
 function candidateText(candidate: z.infer<typeof candidateSchema>): string {
-  const { added_on, alternative_title, issns, listed_now, publisher, title, withdrawn_on } =
-    candidate;
+  const {
+    added_on,
+    alternative_title,
+    homepage,
+    issns,
+    listed_now,
+    publisher,
+    title,
+    withdrawn_on,
+  } = candidate;
   return [
     `**${recorded(title)}**`,
     ...(alternative_title === undefined
@@ -494,6 +515,7 @@ function candidateText(candidate: z.infer<typeof candidateSchema>): string {
       : [`alternative title: ${recorded(alternative_title)}`]),
     `ISSN ${recordedList(issns)}`,
     `publisher: ${recorded(publisher)}`,
+    ...(homepage === undefined ? [] : [`homepage: ${addressLink(homepage)}`]),
     `listed now: ${listed_now === undefined ? 'not checked' : recorded(listed_now)}`,
     `added: ${recorded(added_on)}`,
     ...(withdrawn_on === undefined ? [] : [`withdrawn: ${recorded(withdrawn_on)}`]),

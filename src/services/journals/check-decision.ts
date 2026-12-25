@@ -9,6 +9,7 @@ import { type ChangeEntry, newestFirst } from '@/services/files/change-log.js';
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
 import { recordIssns } from '@/services/index-api/mappers.js';
 import type { JournalRecord } from '@/services/index-api/records.js';
+import { normalizeIssn } from '@/services/journals/identifiers.js';
 import { groupByIssn } from '@/services/journals/issn-groups.js';
 import { titleKey } from '@/services/journals/title-key.js';
 
@@ -70,6 +71,11 @@ export interface Evidence {
   /** Additions under a title of the entry and only ISSNs that nothing else connects with it. */
   titleAdditions: readonly ChangeEntry[];
   /**
+   * Extra rows from the logs and journal file sharing a normalized ISSN with
+   * `forTitle` or `titleWithdrawals` under other titles, for candidate merging.
+   */
+  titleCandidateHistory?: RecordedRows;
+  /**
    * Withdrawals under one of the entry's titles that share no ISSN with the
    * entry, `listed`, or `sameTitle`. Newest first.
    */
@@ -105,10 +111,13 @@ const FINDINGS = {
 
 export type Finding = keyof typeof FINDINGS;
 
+export type SimilarMatchKind = 'abbreviation' | 'containing' | 'shorter';
+
 /** A journal the entry might mean. Field names are the ones callers see. */
 export interface Candidate {
   added_on?: string;
   alternative_title?: string;
+  homepage?: string;
   issns: string[];
   listed_now?: boolean;
   publisher?: string;
@@ -221,7 +230,7 @@ function decideByIssn(evidence: Evidence): Decision {
   }
   if (unread.length > 0) return { finding: 'source_unread', ...known };
   if (wasListed) return { finding: 'issn_removed', ...known };
-  const elsewhere = groupByIssn(titledRows(forTitle));
+  const elsewhere = groupByIssn(expandCandidateRows(forTitle, evidence.titleCandidateHistory));
   if (elsewhere.length > 0) {
     return {
       finding: 'title_recorded_elsewhere',
@@ -235,15 +244,18 @@ function decideByTitle(evidence: Evidence, givenTitle: string): Decision {
   const { forTitle, sameTitle, successors, titleWithdrawals, unread } = evidence;
   const withdrawn = groupByIssn(logRows(titleWithdrawals));
   if (sameTitle.length + withdrawn.length > 1) {
-    const additions = titledRows({ ...forTitle, withdrawn: [] });
+    const additions: RecordedRows = {
+      added: forTitle.added,
+      snapshot: forTitle.snapshot,
+      withdrawn: [],
+    };
     return {
       finding: 'title_of_several',
       candidates: [
         ...sameTitle.map(listedCandidate),
-        ...withdrawn.map((rows) => {
-          const added = additions.filter((row) => rows.some((other) => sharesIssn(row, other)));
-          return unlistedCandidate([...rows, ...added]);
-        }),
+        ...withdrawn.map((rows) =>
+          unlistedCandidate(expandGroupRows(rows, additions, evidence.titleCandidateHistory)),
+        ),
       ],
       unchecked: unread,
     };
@@ -350,13 +362,14 @@ function goesBy({ bibjson }: JournalRecord, key: string): boolean {
   return [bibjson.title, bibjson.alternative_title ?? ''].some((title) => titleKey(title) === key);
 }
 
-function listedCandidate(record: JournalRecord): Candidate {
-  const { alternative_title, publisher, title } = record.bibjson;
+export function listedCandidate(record: JournalRecord): Candidate {
+  const { alternative_title, publisher, ref, title } = record.bibjson;
   return {
     title,
     ...(alternative_title && { alternative_title }),
     issns: recordIssns(record),
     ...(publisher?.name && { publisher: publisher.name }),
+    ...(ref?.journal && { homepage: ref.journal }),
     listed_now: true,
     added_on: record.created_date.slice(0, 10),
   };
@@ -365,22 +378,28 @@ function listedCandidate(record: JournalRecord): Candidate {
 /** What one row of a log or of the journal file says about a journal. */
 type HistoryRow = Omit<Candidate, 'issns' | 'listed_now'> & { issns: readonly string[] };
 
+function toHistoryRow({ change, date, issns, title }: ChangeEntry): HistoryRow {
+  return {
+    issns,
+    title: title ?? '',
+    ...(date && (change === 'added' ? { added_on: date } : { withdrawn_on: date })),
+  };
+}
+
 /** For entries found by their title. One without a title can't name a candidate. */
 function logRows(entries: readonly ChangeEntry[]): HistoryRow[] {
-  return entries.flatMap(({ change, date, issns, title }) =>
-    title
-      ? {
-          issns,
-          title,
-          ...(date && (change === 'added' ? { added_on: date } : { withdrawn_on: date })),
-        }
-      : [],
-  );
+  return entries.filter((entry) => entry.title).map(toHistoryRow);
+}
+
+/** Cross-title log entries attached by ISSN to a titled seed row; a blank title still contributes dates and ISSNs. */
+function extraLogRows(entries: readonly ChangeEntry[]): HistoryRow[] {
+  return entries.map(toHistoryRow);
 }
 
 function snapshotRow({
   addedAt,
   alternativeTitle,
+  homepage,
   issns,
   publisher,
   title,
@@ -390,44 +409,148 @@ function snapshotRow({
     issns,
     title,
     ...(alternativeTitle && { alternative_title: alternativeTitle }),
+    ...(homepage && { homepage }),
     ...(publisher && { publisher }),
   };
 }
 
-/** Journal-file rows first, because they say the most about a journal. */
-function titledRows({ added, snapshot, withdrawn }: RecordedRows): HistoryRow[] {
-  return [...snapshot.map(snapshotRow), ...logRows(withdrawn), ...logRows(added)];
+function validIssnsOf(issns: readonly string[]): string[] {
+  return issns.flatMap((issn) => normalizeIssn(issn) ?? []);
 }
 
-/** The journals recorded under a title, one candidate for each. */
-export function titleCandidates(rows: RecordedRows): Candidate[] {
-  return groupByIssn(titledRows(rows)).map(mergedCandidate);
+/** Collects rows from `pool` reachable by normalized ISSN from `seedIssns`, updating `seedIssns` in place. */
+function collectReachable(
+  seedIssns: Set<string>,
+  pool: RecordedRows | undefined,
+  exclude?: {
+    added?: ReadonlySet<ChangeEntry>;
+    snapshot?: ReadonlySet<SnapshotRow>;
+    withdrawn?: ReadonlySet<ChangeEntry>;
+  },
+): { added: ChangeEntry[]; snapshot: SnapshotRow[]; withdrawn: ChangeEntry[] } {
+  if (!pool || seedIssns.size === 0) return { added: [], snapshot: [], withdrawn: [] };
+  const snapTaken = new Set<SnapshotRow>();
+  const addedTaken = new Set<ChangeEntry>();
+  const withdrawnTaken = new Set<ChangeEntry>();
+  const snapshot: SnapshotRow[] = [];
+  const added: ChangeEntry[] = [];
+  const withdrawn: ChangeEntry[] = [];
+  let grew = true;
+  const absorb = (rowIssns: readonly string[]): boolean => {
+    const normalized = validIssnsOf(rowIssns);
+    if (!normalized.some((issn) => seedIssns.has(issn))) return false;
+    for (const issn of normalized) {
+      if (!seedIssns.has(issn)) {
+        seedIssns.add(issn);
+        grew = true;
+      }
+    }
+    return true;
+  };
+  const collect = <T extends { issns: readonly string[] }>(
+    rows: readonly T[],
+    taken: Set<T>,
+    excluded: ReadonlySet<T> | undefined,
+    out: T[],
+  ) => {
+    for (const row of rows) {
+      if (taken.has(row) || excluded?.has(row)) continue;
+      if (absorb(row.issns)) {
+        taken.add(row);
+        out.push(row);
+      }
+    }
+  };
+  while (grew) {
+    grew = false;
+    collect(pool.snapshot, snapTaken, exclude?.snapshot, snapshot);
+    collect(pool.withdrawn, withdrawnTaken, exclude?.withdrawn, withdrawn);
+    collect(pool.added, addedTaken, exclude?.added, added);
+  }
+  return { added, snapshot, withdrawn };
 }
 
-/** A journal the live index was asked about and doesn't hold. Without an ISSN there was nothing to ask. */
+/**
+ * Journal-file rows first (canonical title and publisher), then matched-title
+ * log rows (preserving the matched title over cross-title typos), then
+ * cross-title log rows reachable by normalized ISSN.
+ */
+function expandCandidateRows(seed: RecordedRows, extra: RecordedRows | undefined): HistoryRow[] {
+  const seedIssns = new Set(
+    [...seed.snapshot, ...seed.withdrawn, ...seed.added].flatMap((row) => validIssnsOf(row.issns)),
+  );
+  const matchedExtra = collectReachable(seedIssns, extra, {
+    added: new Set(seed.added),
+    snapshot: new Set(seed.snapshot),
+    withdrawn: new Set(seed.withdrawn),
+  });
+  return [
+    ...seed.snapshot.map(snapshotRow),
+    ...matchedExtra.snapshot.map(snapshotRow),
+    ...logRows(seed.withdrawn),
+    ...logRows(seed.added),
+    ...extraLogRows(matchedExtra.withdrawn),
+    ...extraLogRows(matchedExtra.added),
+  ];
+}
+
+/** Expands one withdrawn-under-title group across `forTitle` additions/snapshot and cross-title `extra` rows. */
+function expandGroupRows(
+  group: readonly [HistoryRow, ...HistoryRow[]],
+  additions: RecordedRows,
+  extra: RecordedRows | undefined,
+): [HistoryRow, ...HistoryRow[]] {
+  const seedIssns = new Set(group.flatMap((row) => validIssnsOf(row.issns)));
+  if (seedIssns.size === 0) return [...group];
+  const matchedAdditions = collectReachable(seedIssns, additions);
+  const excludeMatched = {
+    added: new Set(matchedAdditions.added),
+    snapshot: new Set(matchedAdditions.snapshot),
+  };
+  const matchedExtra = collectReachable(seedIssns, extra, excludeMatched);
+  // Re-check additions in case extra rows bridged a second ISSN back to additions.
+  const moreAdditions = collectReachable(seedIssns, additions, excludeMatched);
+  const combined: HistoryRow[] = [
+    ...matchedAdditions.snapshot.map(snapshotRow),
+    ...moreAdditions.snapshot.map(snapshotRow),
+    ...matchedExtra.snapshot.map(snapshotRow),
+    ...group,
+    ...logRows(matchedAdditions.added),
+    ...logRows(moreAdditions.added),
+    ...extraLogRows(matchedExtra.withdrawn),
+    ...extraLogRows(matchedExtra.added),
+  ];
+  return combined as [HistoryRow, ...HistoryRow[]];
+}
+
+/** The journals recorded under a title, one candidate for each, enriched across all history rows for their ISSNs. */
+export function titleCandidates(rows: RecordedRows, extra?: RecordedRows): Candidate[] {
+  return groupByIssn(expandCandidateRows(rows, extra)).map(mergedCandidate);
+}
+
+/** A journal the live index was asked about and doesn't hold. Without a valid ISSN there was nothing to ask. */
 function unlistedCandidate(rows: readonly [HistoryRow, ...HistoryRow[]]): Candidate {
   const candidate = mergedCandidate(rows);
-  return candidate.issns.length > 0 ? { ...candidate, listed_now: false } : candidate;
+  const hasValidIssn = candidate.issns.some((issn) => normalizeIssn(issn) !== undefined);
+  return hasValidIssn ? { ...candidate, listed_now: false } : candidate;
 }
 
 function mergedCandidate(rows: readonly [HistoryRow, ...HistoryRow[]]): Candidate {
   const alternative = rows.find((row) => row.alternative_title)?.alternative_title;
   const added = newestDay(rows.flatMap((row) => row.added_on ?? []));
   const withdrawn = newestDay(rows.flatMap((row) => row.withdrawn_on ?? []));
-  // Rows that name different publishers leave open which of them is right.
+  // Rows that name different publishers or homepages leave open which of them is right.
   const [publisher, ...others] = new Set(rows.flatMap((row) => row.publisher ?? []));
+  const [homepage, ...otherHomepages] = new Set(rows.flatMap((row) => row.homepage ?? []));
   return {
     title: rows[0].title,
     ...(alternative && { alternative_title: alternative }),
     issns: [...new Set(rows.flatMap((row) => row.issns))],
     ...(publisher && others.length === 0 && { publisher }),
+    ...(homepage && otherHomepages.length === 0 && { homepage }),
     ...(added && { added_on: added }),
     ...(withdrawn && { withdrawn_on: withdrawn }),
   };
-}
-
-function sharesIssn(a: HistoryRow, b: HistoryRow): boolean {
-  return a.issns.some((issn) => b.issns.includes(issn));
 }
 
 const conjunction = new Intl.ListFormat('en', { type: 'conjunction' });
@@ -441,17 +564,20 @@ export function sourceNames(sources: readonly HistorySource[]): string {
 export function guidanceFor(
   verdict: Verdict,
   {
-    byShorterTitle = false,
     falseClaimBy,
     otherClaimIssns = [],
+    similarMatch,
     titleGiven,
+    uncheckedCandidateIssns = false,
   }: {
-    /** Whether the candidates shown were found by less than the words of the title given. */
-    byShorterTitle?: boolean | undefined;
     falseClaimBy?: MatchedBy | undefined;
     /** ISSNs of a false claim under the same title that is not this journal's. */
     otherClaimIssns?: readonly string[] | undefined;
+    /** How similar-title candidates were found, when any were. */
+    similarMatch?: SimilarMatchKind | undefined;
     titleGiven: boolean;
+    /** Whether any candidate with a valid ISSN could not be checked live. */
+    uncheckedCandidateIssns?: boolean | undefined;
   },
 ): string {
   // A false claim found by the title given is itself on record, under every word of that title.
@@ -514,12 +640,28 @@ export function guidanceFor(
       "Most log entries hold only one of a journal's ISSNs. To rule out the other, call oajournals_check_journals with the title.",
     ],
     [
-      status === 'title_unmatched',
-      "No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.",
+      status === 'not_listed' && similarMatch === 'shorter',
+      'DOAJ has no record of the ISSN given, but candidates holds journals with a similar title. Compare publisher, ISSNs, and homepage before treating one as the same journal.',
     ],
     [
-      byShorterTitle,
-      `No title ${titlesRead} holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher and ISSNs before taking one for the journal you mean: unrelated journals share short titles.`,
+      status === 'not_listed' && similarMatch === 'abbreviation',
+      'DOAJ has no record of the ISSN given, but candidates holds journals found by reading the title as an abbreviation. Compare publisher, ISSNs, and homepage before treating one as the same journal.',
+    ],
+    [
+      status === 'title_unmatched',
+      "No journal in DOAJ's records has exactly this title; abbreviated titles are only suggested as candidates, not treated as exact matches. Call oajournals_check_journals with the ISSN or the full title.",
+    ],
+    [
+      status === 'title_unmatched' && similarMatch === 'shorter',
+      `No title ${titlesRead} holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher, ISSNs, and homepage before taking one for the journal you mean: unrelated journals share short titles.`,
+    ],
+    [
+      status === 'title_unmatched' && similarMatch === 'abbreviation',
+      `No title ${titlesRead} matches the full wording, so candidates come from reading the title as an abbreviation. Compare publisher, ISSNs, and homepage before taking one for the journal you mean.`,
+    ],
+    [
+      uncheckedCandidateIssns,
+      "Live listing could not be checked for every candidate with an ISSN; call oajournals_check_journals with a candidate's ISSNs to check whether it is listed now.",
     ],
     [
       finding === 'issns_of_several',

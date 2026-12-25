@@ -16,7 +16,9 @@ import {
   type Evidence,
   guidanceFor,
   HISTORY_SOURCES,
+  listedCandidate,
   type MatchedBy,
+  titleCandidates,
   type Verdict,
 } from '@/services/journals/check-decision.js';
 import { sparseRecord } from '../../helpers/simulated-index.js';
@@ -675,6 +677,7 @@ describe('entries of one journal under a title', () => {
           inFile([OTHER, ANOTHER], {
             addedAt: '2024-02-03T04:05:06Z',
             alternativeTitle: 'Alpha Letters',
+            homepage: 'https://alpha.example/',
             publisher: 'Placeholder Press',
             title: 'ALPHA',
           }),
@@ -686,6 +689,7 @@ describe('entries of one journal under a title', () => {
       {
         added_on: '2024-02-03',
         alternative_title: 'Alpha Letters',
+        homepage: 'https://alpha.example/',
         issns: [OTHER, ANOTHER],
         listed_now: false,
         publisher: 'Placeholder Press',
@@ -694,6 +698,107 @@ describe('entries of one journal under a title', () => {
       },
       { issns: [FURTHER], listed_now: false, title: 'Alpha', withdrawn_on: '2022-01-01' },
     ]);
+  });
+
+  it('merges cross-title history rows via titleCandidateHistory on row 10 and row 12, keeps ISSN-less rows isolated, and omits conflicting homepages', () => {
+    // Row 10: matched-title log row keeps its title ahead of cross-title withdrawal, picks up blank-title withdrawal too
+    const row10 = decide(
+      withIssn({
+        givenTitle: 'security issues',
+        recordedTitles: [],
+        titleAdded: [added('2019-05-14', [OTHER], 'Security issues')],
+        titleCandidateHistory: {
+          added: [],
+          snapshot: [],
+          withdrawn: [
+            withdrawn('2019-09-17', [OTHER], 'Security issue'),
+            {
+              change: 'withdrawn',
+              date: '2020-01-10',
+              issns: [OTHER],
+              orderDate: '2020-01-10',
+              reason: 'Ceased publishing',
+              sheet: SHEET,
+            },
+          ],
+        },
+      }),
+    );
+    expect(row10.candidates).toEqual([
+      {
+        added_on: '2019-05-14',
+        issns: [OTHER],
+        listed_now: false,
+        title: 'Security issues',
+        withdrawn_on: '2020-01-10',
+      },
+    ]);
+
+    // Conflicting homepages across merged snapshot rows omit homepage
+    const conflicting = titleCandidates(
+      {
+        added: [],
+        snapshot: [
+          inFile([OTHER], { homepage: 'https://one.example/', title: 'Alpha' }),
+          inFile([OTHER], { homepage: 'https://two.example/', title: 'Alpha' }),
+        ],
+        withdrawn: [],
+      },
+      undefined,
+    );
+    expect(conflicting).toEqual([{ added_on: '2015-01-01', issns: [OTHER], title: 'Alpha' }]);
+    expect(conflicting[0]).not.toHaveProperty('homepage');
+
+    // Identical homepages across merged snapshot rows keep homepage
+    const agreeing = titleCandidates(
+      {
+        added: [],
+        snapshot: [
+          inFile([OTHER], { homepage: 'https://same.example/', title: 'Alpha' }),
+          inFile([OTHER], { homepage: 'https://same.example/', title: 'Alpha' }),
+        ],
+        withdrawn: [],
+      },
+      undefined,
+    );
+    expect(agreeing[0]?.homepage).toBe('https://same.example/');
+
+    // ISSN-less row stays isolated and misspelled-only ISSN omits listed_now
+    const isolated = decide(
+      withIssn({
+        givenTitle: 'alpha',
+        recordedTitles: [],
+        titleWithdrawn: [
+          withdrawn('2020-01-01', [], 'Alpha'),
+          withdrawn('2020-02-01', ['0000-0018'], 'Alpha'),
+        ],
+        titleCandidateHistory: {
+          added: [added('2016-01-01', [OTHER], 'Beta')],
+          snapshot: [],
+          withdrawn: [],
+        },
+      }),
+    );
+    expect(isolated.candidates).toEqual([
+      { issns: [], title: 'Alpha', withdrawn_on: '2020-01-01' },
+      { issns: ['0000-0018'], title: 'Alpha', withdrawn_on: '2020-02-01' },
+    ]);
+
+    // listedCandidate carries homepage from bibjson.ref.journal
+    const withHomepage = JournalRecordSchema.parse(
+      sparseRecord('Alpha hp', {
+        pissn: OTHER,
+        ref: { journal: 'https://alpha-live.example/' },
+        title: 'Alpha',
+      }),
+    );
+    expect(listedCandidate(withHomepage)).toEqual({
+      added_on: LISTED_ON,
+      homepage: 'https://alpha-live.example/',
+      issns: [OTHER],
+      listed_now: true,
+      title: 'Alpha',
+    });
   });
 });
 
@@ -803,10 +908,18 @@ const ADVICE = {
     "DOAJ's index, and its logs since March 2014, hold no record of any ISSN given. DOAJ lists only fully open-access journals that applied and were accepted, so this is not evidence of a predatory or low-quality journal.",
   notListedNoTitle:
     "Most log entries hold only one of a journal's ISSNs. To rule out the other, call oajournals_check_journals with the title.",
+  notListedSimilar:
+    'DOAJ has no record of the ISSN given, but candidates holds journals with a similar title. Compare publisher, ISSNs, and homepage before treating one as the same journal.',
+  notListedAbbreviated:
+    'DOAJ has no record of the ISSN given, but candidates holds journals found by reading the title as an abbreviation. Compare publisher, ISSNs, and homepage before treating one as the same journal.',
   titleUnmatched:
-    "No journal in DOAJ's records has exactly this title, and abbreviations are not expanded. Call oajournals_check_journals with the ISSN or the full title.",
+    "No journal in DOAJ's records has exactly this title; abbreviated titles are only suggested as candidates, not treated as exact matches. Call oajournals_check_journals with the ISSN or the full title.",
   shorterTitle:
-    'No title on record holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher and ISSNs before taking one for the journal you mean: unrelated journals share short titles.',
+    'No title on record holds every word given, so candidates come from a shorter form of the title, or one that differs only in small words such as "of" and "in". Compare publisher, ISSNs, and homepage before taking one for the journal you mean: unrelated journals share short titles.',
+  abbreviatedTitle:
+    'No title on record matches the full wording, so candidates come from reading the title as an abbreviation. Compare publisher, ISSNs, and homepage before taking one for the journal you mean.',
+  uncheckedCandidates:
+    "Live listing could not be checked for every candidate with an ISSN; call oajournals_check_journals with a candidate's ISSNs to check whether it is listed now.",
   issnsOfSeveral:
     'The ISSNs given belong to different listed journals, shown in candidates. Call oajournals_check_journals with one journal per entry.',
   titleListedElsewhere:
@@ -982,16 +1095,34 @@ describe('guidance', () => {
     });
   }
 
-  it('says that candidates come from a shorter title, before any false claim', () => {
+  it('says that candidates come from a shorter or abbreviated title, before any false claim', () => {
     const verdict = decide(withTitle({}));
-    expect(guidanceFor(verdict, { byShorterTitle: true, titleGiven: true })).toBe(
+    expect(guidanceFor(verdict, { similarMatch: 'shorter', titleGiven: true })).toBe(
       `${ADVICE.titleUnmatched} ${ADVICE.shorterTitle}`,
     );
     expect(
-      guidanceFor(verdict, { byShorterTitle: true, falseClaimBy: 'title', titleGiven: true }),
+      guidanceFor(verdict, { falseClaimBy: 'title', similarMatch: 'shorter', titleGiven: true }),
     ).toBe(
       // The false-claims list has a title that holds every word: the one given.
       `${ADVICE.titleUnmatched} ${ADVICE.shorterTitle.replace('on record', "in DOAJ's journal file or logs")} ${ADVICE.onFalseList} ${ADVICE.falseClaimByTitle}`,
+    );
+    expect(guidanceFor(verdict, { similarMatch: 'abbreviation', titleGiven: true })).toBe(
+      `${ADVICE.titleUnmatched} ${ADVICE.abbreviatedTitle}`,
+    );
+    expect(
+      guidanceFor(verdict, {
+        similarMatch: 'abbreviation',
+        titleGiven: true,
+        uncheckedCandidateIssns: true,
+      }),
+    ).toBe(`${ADVICE.titleUnmatched} ${ADVICE.abbreviatedTitle} ${ADVICE.uncheckedCandidates}`);
+
+    const notListed = decide(withIssn({ givenTitle: 'alpha', recordedTitles: [] }));
+    expect(guidanceFor(notListed, { similarMatch: 'shorter', titleGiven: true })).toBe(
+      `${ADVICE.notListed} ${ADVICE.notListedSimilar}`,
+    );
+    expect(guidanceFor(notListed, { similarMatch: 'abbreviation', titleGiven: true })).toBe(
+      `${ADVICE.notListed} ${ADVICE.notListedAbbreviated}`,
     );
   });
 
