@@ -121,6 +121,38 @@ describe('a number', () => {
     ['log<sub>10</sub>5', 'log10 5'],
     ['Ank<sup>A3</sup>2D3', 'AnkA3 2D3'],
     ['10<br/><sup>5</sup>', '10 5'],
+    // Live DOAJ records (#26): spaced powers of ten and fullwidth minus.
+    [
+      '1.3 × 10 <sup>1</sup>~1.3 × 10<sup>6</sup> CFU·mL<sup>−1</sup>',
+      '1.3 × 10^1~1.3 × 10^6 CFU·mL−1',
+    ],
+    ['0.501&times;10<sup>－3</sup>', '0.501×10^－3'],
+    ['0.657×10 <sup>-3</sup> mm <sup>2</sup> /s', '0.657×10^-3 mm 2 /s'],
+    // Unicode hyphen/minus and plus variants in single and split tags.
+    [
+      '10<sup>‐3</sup>, 10<sup>‑3</sup>, 10<sup>﹣3</sup>, 10<sup>－3</sup>',
+      '10^‐3, 10^‑3, 10^﹣3, 10^－3',
+    ],
+    ['10<sup>＋3</sup>, 10<sup>﹢3</sup>', '10^＋3, 10^﹢3'],
+    [
+      '10<sup>‐</sup><sup>3</sup>, 10<sup>‑</sup><sup>3</sup>, 10<sup>﹣</sup><sup>3</sup>, 10<sup>－</sup><sup>3</sup>',
+      '10^‐3, 10^‑3, 10^﹣3, 10^－3',
+    ],
+    ['1.3 × 10 <sup>－</sup><sup>3</sup>', '1.3 × 10^－3'],
+    // Spaced <sup> after multiplication sign + 10, including NBSP, tab, and inline tags.
+    [
+      '1.3 · 10 <sup>4</sup>, 1.3 ⋅ 10 <sup>4</sup>, 1.3 * 10 <sup>4</sup>',
+      '1.3 · 10^4, 1.3 ⋅ 10^4, 1.3 * 10^4',
+    ],
+    ['1.5 x 10 <sup>-4</sup> and 1.5X10 <sup>-4</sup>', '1.5 x 10^-4 and 1.5X10^-4'],
+    ['1.2 × 10\u00a0<sup>5</sup> and 1.2 × 10\t<sup>5</sup>', '1.2 × 10^5 and 1.2 × 10^5'],
+    ['1.5 × 10&thinsp;<sup>5</sup>', '1.5 × 10^5'],
+    ['1.5 × 10\u2009<sup>5</sup>', '1.5 × 10^5'],
+    ['1.5 × 10\u202f<sup>5</sup>', '1.5 × 10^5'],
+    ['1.5 × 10\u2002<sup>5</sup>', '1.5 × 10^5'],
+    ['1.5\u2009×\u200910\u202f<sup>−3</sup>', '1.5\u2009×\u200910^−3'],
+    ['1.3 × <b>10</b> <sup>1</sup>', '1.3 × 10^1'],
+    ['1.3 <i>×</i> <b>10</b> <sup><i>1</i></sup>', '1.3 × 10^1'],
   ])('stays apart from a script beside it in %j', (deposited, expected) => {
     expect(line(deposited)).toBe(expected);
   });
@@ -136,6 +168,18 @@ describe('a number', () => {
     ['<sup>18</sup>F', '18F'],
     ['10<sup/>5', '105'],
     ['10<sup></sup>5', '105'],
+    ['CD4<sup>＋</sup> and CD4<sup>－</sup>', 'CD4＋ and CD4－'],
+    ['100 <sup>13</sup>C', '100 13C'],
+    ['Table 10 <sup>1</sup> shows', 'Table 10 1 shows'],
+    ['Appendix 10 <sup>1</sup>', 'Appendix 10 1'],
+    ['10 <sup>1</sup> footnote', '10 1 footnote'],
+    ['2020 <sup>1,2</sup>', '2020 1,2'],
+    ['1.3 × 10 <sup>a</sup>', '1.3 × 10 a'],
+    ['1.3 × 100 <sup>1</sup>', '1.3 × 100 1'],
+    ['1.3 × 10\n<sup>1</sup>', '1.3 × 10\n1'],
+    ['1.5 × 10<br/><sup>5</sup>', '1.5 × 10 5'],
+    ['100\u2009<sup>13</sup>C', '100\u200913C'],
+    ['Table 10\u2009<sup>1</sup>', 'Table 10\u20091'],
   ])('has no caret in %j', (deposited, expected) => {
     expect(line(deposited)).toBe(expected);
   });
@@ -243,11 +287,21 @@ describe('the time it takes', () => {
     superscripts: ['10<sup>5</sup>'],
     'minus signs in tags of their own': ['10<sup>−</sup> '],
     'superscripts that hold only spaces': [' ', '</sup>'],
+    'spaced powers of ten': ['1.3 × 10 <sup>1</sup> '],
+    'inline spaces before a superscript': ['<i> </i>', '<sup>1</sup>'],
+    'inline thin spaces before a superscript': ['<i>\u2009</i>', '<sup>1</sup>'],
+    'long prefix before thin-spaced superscript': ['a', '1.5 × 10\u2009<sup>5</sup>'],
+    'long line ending in a break': ['§1 x', '\ny'],
+    'line breaks throughout': ['  \r\n'],
   };
   const START: Record<string, string> = {
     'an ampersand encoded over and over': '&',
     'attributes of one tag': '<a',
     'digits of one reference': '&#',
+    'inline spaces before a superscript': '1.3 × 10',
+    'inline thin spaces before a superscript': '1.3 × 10',
+    'long line ending in a break': '<i>',
+    'line breaks throughout': '<p>',
     'one opener and spaces': '<i',
     'superscripts that hold only spaces': '10<sup>',
   };

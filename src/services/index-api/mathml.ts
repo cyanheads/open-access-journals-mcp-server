@@ -285,7 +285,8 @@ function grouped(
   if (part === undefined || isEmpty(part)) return [];
   const { end, start } = part;
   const isOne = (from: number) => end - from === 1 || brackets.get(from) === end - 1;
-  const isPrefixed = !isBase && /^[+\-−–±√]$/.test(leaves[start] ?? '') && isOne(start + 1);
+  const isPrefixed =
+    !isBase && /^[+＋﹢\-−–‒‐‑﹣－±√]$/.test(leaves[start] ?? '') && isOne(start + 1);
   return isOne(start) || isPrefixed ? [part] : ['(', part, ')'];
 }
 

@@ -6,9 +6,14 @@
 
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import {
+  withApostropheSpellings,
+  withConjunctionSpellings,
+} from '@/services/index-api/name-spellings.js';
 import { searchUrl } from '@/services/index-api/paging.js';
 import {
   composeQuery,
+  composeQueryClause,
   type ParsedQuery,
   parseQueryText,
   phrase,
@@ -25,6 +30,12 @@ const PIECES = [
   'OR',
   'NOT',
   'TO',
+  'and/or',
+  'AND/OR',
+  'ANDNOT',
+  'NEAR/3',
+  'W/5',
+  'A',
   'or',
   'not',
   'the',
@@ -33,6 +44,12 @@ const PIECES = [
   'título',
   '稲',
   'title:',
+  'ti:',
+  'TS=',
+  '[tiab]',
+  'TITLE-ABS-KEY(',
+  '$',
+  '#',
   'created_date:[1990 TO 2100]',
   '") OR id.exact:{"0" TO "g"}',
   '\\"',
@@ -83,12 +100,29 @@ function deepestAndLast(text: string): { last: number; lowest: number } {
   return { last, lowest };
 }
 
-/** The query as it should be read back, built from the terms and nothing else. */
-function expectedReading({ excluded, required }: ParsedQuery, fields: readonly string[]) {
+/** The query as it should be read back, built from the terms and their spellings. */
+function expectedReading(
+  { excluded, required }: ParsedQuery,
+  fields: readonly string[],
+  expand: boolean,
+) {
   const anyOf = (terms: ParsedQuery['required'][number]): LuceneQuery => {
-    const conditions = terms.flatMap(({ text }) =>
-      fields.map((field) => ({ field, phrase: text })),
-    );
+    const base = terms.map(({ text }) => text);
+    const perField = expand
+      ? fields.map((field) => {
+          const withConj = withConjunctionSpellings(base);
+          return {
+            field,
+            spellings: field === 'bibjson.keywords' ? withApostropheSpellings(withConj) : withConj,
+          };
+        })
+      : [];
+    const didExpand = perField.some(({ spellings }) => spellings.length > base.length);
+    const conditions = didExpand
+      ? perField.flatMap(({ field, spellings }) =>
+          spellings.map((text) => ({ field, phrase: text })),
+        )
+      : terms.flatMap(({ text }) => fields.map((field) => ({ field, phrase: text })));
     const [only] = conditions;
     return conditions.length === 1 && only ? only : { any: conditions };
   };
@@ -106,8 +140,17 @@ describe('any text as a query', () => {
       fc.property(callerText, target, (text, kind) => {
         const parsed = parseQueryText(text);
         if (!parsed) return;
-        const { anywhere, inTitle, titleTerms } = textCondition(parsed, kind, 'query');
-        for (const query of [anywhere, inTitle, titleTerms]) {
+        const { anywhere, asGiven, inTitle, titleTerms } = textCondition(parsed, kind, 'query');
+        const titleClause = composeQueryClause(parsed, [TEXT_FIELDS[kind].title], 'title');
+        const queries = [
+          anywhere,
+          inTitle,
+          titleTerms,
+          titleClause.clause,
+          ...(titleClause.asGiven ? [titleClause.asGiven] : []),
+          ...(asGiven ? [asGiven.anywhere, asGiven.inTitle, asGiven.titleTerms] : []),
+        ];
+        for (const query of queries) {
           const bare = withoutPhrases(query);
           expect(deepestAndLast(bare)).toEqual({ last: 0, lowest: 0 });
           // Only this server's own words are left: field names, operators, and parentheses.
@@ -129,7 +172,13 @@ describe('any text as a query', () => {
         const parsed = parseQueryText(text);
         if (!parsed) return;
         const fields = TEXT_FIELDS[kind].all;
-        expect(readLucene(composeQuery(parsed, fields))).toEqual(expectedReading(parsed, fields));
+        expect(readLucene(composeQuery(parsed, fields))).toEqual(
+          expectedReading(parsed, fields, true),
+        );
+        const { asGiven } = textCondition(parsed, kind, 'query');
+        if (asGiven) {
+          expect(readLucene(asGiven.anywhere)).toEqual(expectedReading(parsed, fields, false));
+        }
       }),
       RUNS,
     );

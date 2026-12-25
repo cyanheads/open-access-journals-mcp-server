@@ -6,12 +6,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   composeQuery,
+  composeQueryClause,
   type ParsedQuery,
   parseQueryText,
   phrase,
   TEXT_FIELDS,
   textCondition,
 } from '@/services/index-api/query-text.js';
+import { expectLinear } from '../../helpers/cpu-time.js';
 
 const PARENTHESES_NOTICE =
   'Parentheses are ignored. See query_read_as for how the words were combined.';
@@ -21,6 +23,18 @@ const WILDCARD_NOTICE =
   'Wildcards (* and ?) are not supported and were ignored. Join the variants with OR, as in antibiotic OR antibiotics.';
 const HYPHEN_NOTICE =
   'A hyphen before a word does not exclude it. Write NOT in capitals instead, as in malaria NOT vivax.';
+const FIELD_TAG_NOTICE =
+  "Field tags such as ti: and [tiab] are not supported and were searched as words. Remove them and use the tool's separate filter inputs instead.";
+const PROXIMITY_NOTICE =
+  'Proximity and fuzzy operators such as NEAR/3 and ~3 are not supported and were searched as words. Put the words next to each other, or in quotes for an exact phrase.';
+const ANDNOT_NOTICE =
+  'ANDNOT is not supported and was searched as a word. Write NOT in capitals instead, as in malaria NOT vivax.';
+const PIPE_OR_NOTICE =
+  '| and || are not supported and were ignored, so the words were joined with AND. Write OR in capitals instead.';
+const OTHER_WILDCARD_NOTICE =
+  '$ and # are not supported as wildcards. Join the variants with OR, as in nurse OR nursing.';
+const CAPITAL_A_NOTICE =
+  'An unquoted A is ignored as a common word. Put it in a quoted phrase to search for it, as in "hepatitis A".';
 
 function parse(text: string): ParsedQuery {
   const parsed = parseQueryText(text);
@@ -350,7 +364,7 @@ describe('notices on how text was read', () => {
     expect(parsed.notices).toEqual([]);
   });
 
-  it.each(['* soil', 'soil ?', 'soil A*', 'soil ***'])('drops a lone mark: %s', (text) => {
+  it.each(['* soil', 'soil ?', 'soil a*', 'soil ***'])('drops a lone mark: %s', (text) => {
     expect(parse(text)).toMatchObject({ notices: [], readAs: 'soil' });
   });
 
@@ -389,6 +403,253 @@ describe('notices on how text was read', () => {
       WILDCARD_NOTICE,
       HYPHEN_NOTICE,
     ]);
+  });
+
+  describe('and/or operator (#31)', () => {
+    it.each([
+      ['lowercase', 'depression and/or anxiety', '(depression OR anxiety)'],
+      ['uppercase', 'depression AND/OR anxiety', '(depression OR anxiety)'],
+      ['mixed case', 'depression And/Or anxiety', '(depression OR anxiety)'],
+      ['chained', 'malaria and/or dengue and/or zika', '(malaria OR dengue OR zika)'],
+      [
+        'after NOT',
+        'malaria NOT depression and/or anxiety',
+        'malaria AND NOT (depression OR anxiety)',
+      ],
+      ['before NOT', 'depression and/or NOT anxiety', 'depression AND NOT anxiety'],
+      ['leading', 'and/or anxiety', 'anxiety'],
+      ['trailing', 'depression and/or', 'depression'],
+      ['doubled', 'depression and/or and/or anxiety', '(depression OR anxiety)'],
+      ['across a function word', 'malaria and/or the gambia', '(malaria OR gambia)'],
+      ['quoted alone', '"and/or" anxiety', '"and/or" AND anxiety'],
+      ['quoted in phrase', '"depression and/or anxiety"', '"depression and/or anxiety"'],
+    ])('%s: %s', (_, text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [], readAs });
+    });
+
+    it('returns undefined when and/or stands alone', () => {
+      expect(parseQueryText('and/or')).toBeUndefined();
+      expect(parseQueryText('AND/OR')).toBeUndefined();
+    });
+
+    it('keeps unquoted and/or literal when literalAndOr is true', () => {
+      expect(parseQueryText('depression and/or anxiety', { literalAndOr: true })).toMatchObject({
+        notices: [],
+        readAs: 'depression AND and/or AND anxiety',
+      });
+      expect(parseQueryText('and/or', { literalAndOr: true })).toMatchObject({
+        notices: [],
+        readAs: 'and/or',
+      });
+      expect(parseQueryText('A and/or B', { literalAndOr: true })).toMatchObject({
+        notices: [],
+        readAs: 'and/or AND B',
+      });
+    });
+  });
+
+  describe('dropped capital A notice (#25)', () => {
+    it.each([
+      ['influenza A OR B', '(influenza OR B)'],
+      ['hepatitis A vaccine', 'hepatitis AND vaccine'],
+      ['vitamin A', 'vitamin'],
+      ['group A streptococcus', 'group AND streptococcus'],
+      ['hepatitis A, vaccine', 'hepatitis AND vaccine'],
+      ['the A team', 'team'],
+      ['B OR A', 'B'],
+      ['A OR B', 'B'],
+      ['A and/or B', 'B'],
+      ['soil A*', 'soil'],
+      ['vitamin A and hepatitis A', 'vitamin AND hepatitis'],
+    ])('emits capital-A notice once for %s', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [CAPITAL_A_NOTICE], readAs });
+    });
+
+    it.each([
+      ['A | B', 'B'],
+      ['A || B hepatitis', 'B AND hepatitis'],
+    ])(
+      'emits pipe-OR and capital-A notices for leading capital A before pipe in %s',
+      (text, readAs) => {
+        expect(parse(text)).toMatchObject({ notices: [PIPE_OR_NOTICE, CAPITAL_A_NOTICE], readAs });
+      },
+    );
+
+    it('emits only pipe-OR notice for leading capital A followed by a word then pipe', () => {
+      expect(parse('A study | B')).toMatchObject({
+        notices: [PIPE_OR_NOTICE],
+        readAs: 'study AND B',
+      });
+    });
+
+    it.each([
+      ['A study of malaria', 'study AND malaria'],
+      ['A Study of Malaria', 'Study AND Malaria'],
+      ['hepatitis a vaccine', 'hepatitis AND vaccine'],
+      ['"hepatitis A" vaccine', '"hepatitis A" AND vaccine'],
+    ])('emits no capital-A notice for %s', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [], readAs });
+    });
+
+    it('returns undefined for A alone', () => {
+      expect(parseQueryText('A')).toBeUndefined();
+    });
+  });
+
+  describe('unsupported search syntax notices (#21)', () => {
+    it.each([
+      ['ti:malaria', 'ti:malaria'],
+      ['TI:malaria', 'TI:malaria'],
+      ['title:malaria', 'title:malaria'],
+      ['ti:"malaria"', 'ti: AND "malaria"'],
+      ['ti:“malaria”', 'ti: AND "malaria"'],
+      ['bibjson.title:malaria', 'bibjson.title:malaria'],
+      ['index.title:"malaria"', 'index.title: AND "malaria"'],
+      ['TS=malaria', 'TS=malaria'],
+      ['TI="malaria"', 'TI= AND "malaria"'],
+      ['ALL=covid', 'ALL=covid'],
+      ['malaria[tiab]', 'malaria[tiab]'],
+      ['"malaria"[MeSH Terms]', '"malaria" AND [MeSH AND Terms]'],
+      ['“malaria”[MeSH Terms]', '"malaria" AND [MeSH AND Terms]'],
+      ['malaria[Title/Abstract]', 'malaria[Title/Abstract]'],
+      ['malaria[MeSH:noexp]', 'malaria[MeSH:noexp]'],
+    ])('flags field tags in %s without changing readAs', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [FIELD_TAG_NOTICE], readAs });
+    });
+
+    it('emits both parentheses and field-tag notices for Scopus function tags and parenthesized tags', () => {
+      expect(parse('TITLE-ABS-KEY(malaria)')).toMatchObject({
+        notices: [PARENTHESES_NOTICE, FIELD_TAG_NOTICE],
+        readAs: 'TITLE-ABS-KEY AND malaria',
+      });
+      expect(parse('(malaria OR dengue)[tiab]')).toMatchObject({
+        notices: [PARENTHESES_NOTICE, FIELD_TAG_NOTICE],
+        readAs: '(malaria OR dengue) AND [tiab]',
+      });
+      expect(parse('TS=(malaria OR dengue)')).toMatchObject({
+        notices: [PARENTHESES_NOTICE, FIELD_TAG_NOTICE],
+        readAs: 'TS= AND (malaria OR dengue)',
+      });
+    });
+
+    it.each([
+      ['nurse NEAR/3 burnout', 'nurse AND NEAR/3 AND burnout'],
+      ['nurse W/5 burnout', 'nurse AND W/5 AND burnout'],
+      ['nurse PRE/3 burnout', 'nurse AND PRE/3 AND burnout'],
+      ['nurse ADJ3 burnout', 'nurse AND ADJ3 AND burnout'],
+      ['nurse ADJ/3 burnout', 'nurse AND ADJ/3 AND burnout'],
+      ['nurse NEAR burnout', 'nurse AND NEAR AND burnout'],
+      ['"nurse burnout"~3', '"nurse burnout" AND ~3'],
+      ['“nurse burnout”~3', '"nurse burnout" AND ~3'],
+      ['malaria~2', 'malaria~2'],
+      ['malaria~', 'malaria~'],
+    ])('flags proximity and fuzzy syntax in %s without changing readAs', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [PROXIMITY_NOTICE], readAs });
+    });
+
+    it('flags ANDNOT without changing readAs', () => {
+      expect(parse('malaria ANDNOT vivax')).toMatchObject({
+        notices: [ANDNOT_NOTICE],
+        readAs: 'malaria AND ANDNOT AND vivax',
+      });
+    });
+
+    it.each([
+      ['malaria || dengue', 'malaria AND dengue'],
+      ['malaria | dengue', 'malaria AND dengue'],
+      ['"malaria" || "dengue"', '"malaria" AND "dengue"'],
+    ])('flags pipe OR in %s without changing readAs', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [PIPE_OR_NOTICE], readAs });
+    });
+
+    it.each([
+      ['nurs$', 'nurs$'],
+      ['vaccin$', 'vaccin$'],
+      ['NURS$', 'NURS$'],
+      ['bio$', 'bio$'],
+      ['behavio$r', 'behavio$r'],
+      ['USD$a', 'USD$a'],
+      ['USD$$', 'USD$$'],
+      ['wom#n', 'wom#n'],
+    ])('flags $ and # wildcards in %s without changing readAs', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [OTHER_WILDCARD_NOTICE], readAs });
+    });
+
+    it.each([
+      '"ti:malaria"',
+      '“ti:malaria”',
+      '"malaria[tiab]"',
+      '“malaria[tiab]”',
+      '"TITLE-ABS-KEY(malaria)"',
+      '"nurse NEAR/3 burnout"',
+      '"malaria~2"',
+      '"malaria ANDNOT vivax"',
+      '"malaria || dengue"',
+      '"nurs$ wom#n"',
+      '“nurs$ wom#n”',
+    ])('emits no notice inside quotes for %s', (text) => {
+      expect(parse(text).notices).toEqual([]);
+    });
+
+    it.each([
+      'Malaria: a review',
+      'title: a review',
+      'C#',
+      '#MeToo',
+      '$5 a day',
+      'US$50',
+      'cost in USD$ per patient',
+      'CAD$',
+      'AUD$',
+      'EUR$',
+      'NZD$',
+      'HKD$',
+      'cost in USD$, per patient',
+      '$alpha$',
+      '3-W/5-kg',
+      'Near East',
+      'NEAR East',
+      'burnout NEAR',
+      'https://example.org/foo',
+      'doi:10.3390/bios13060619',
+      '1:2 ratio',
+      'CO2:O2',
+      'DNA:RNA',
+      'p=0.05',
+      'OR=1.5',
+      '~3 mg',
+      '"nurse burnout" ~3',
+      '10~20',
+      'soil N2 fixation',
+      'N95 respirator',
+      'cancer N2 stage',
+      'table [1]',
+      '[Fe-S]',
+      'malaria [tiab]',
+      '| malaria',
+      'malaria |',
+      'depression and/or anxiety',
+    ])('emits no notice on ordinary text %s', (text) => {
+      expect(parse(text).notices).toEqual([]);
+    });
+
+    it('emits all notices once each in fixed order', () => {
+      const parsed = parse(
+        '(ti:malaria) or -vivax wom?n ti:dengue nurse NEAR/3 burnout malaria~2 ANDNOT pipe || dengue nurs$ wom#n vitamin A hepatitis A',
+      );
+      expect(parsed.notices).toEqual([
+        PARENTHESES_NOTICE,
+        LOWERCASE_NOTICE,
+        WILDCARD_NOTICE,
+        HYPHEN_NOTICE,
+        FIELD_TAG_NOTICE,
+        PROXIMITY_NOTICE,
+        ANDNOT_NOTICE,
+        PIPE_OR_NOTICE,
+        OTHER_WILDCARD_NOTICE,
+        CAPITAL_A_NOTICE,
+      ]);
+    });
   });
 });
 
@@ -484,5 +745,159 @@ describe('composing a query', () => {
       input: 'topic',
       titleTerms: '(index.title:"botany")',
     });
+  });
+
+  describe('spelling expansion in text queries (#30)', () => {
+    it('expands apostrophes on bibjson.keywords only for journals and populates asGiven', () => {
+      const straight = textCondition(parse("women's"), 'journals', 'query');
+      const curly = textCondition(parse('women’s'), 'journals', 'query');
+      expect(straight.anywhere).toBe(
+        `(index.title:"women's" OR bibjson.keywords:"women's" OR bibjson.keywords:"women’s" OR index.classification:"women's")`,
+      );
+      expect(curly.anywhere).toBe(
+        `(index.title:"women’s" OR bibjson.keywords:"women’s" OR bibjson.keywords:"women's" OR index.classification:"women’s")`,
+      );
+      expect(straight.titleTerms).toBe(`(index.title:"women's")`);
+      expect(straight.asGiven).toEqual({
+        anywhere: `(index.title:"women's" OR bibjson.keywords:"women's" OR index.classification:"women's")`,
+        inTitle: `(index.title:"women's")`,
+        input: 'query',
+        titleTerms: `(index.title:"women's")`,
+      });
+    });
+
+    it('expands apostrophes on bibjson.keywords only for articles', () => {
+      const cond = textCondition(parse("women's"), 'articles', 'query');
+      expect(cond.anywhere).toBe(
+        `(bibjson.title:"women's" OR bibjson.abstract:"women's" OR bibjson.keywords:"women's" OR bibjson.keywords:"women’s")`,
+      );
+      expect(cond.titleTerms).toBe(`(bibjson.title:"women's")`);
+      expect(cond.asGiven?.anywhere).toBe(
+        `(bibjson.title:"women's" OR bibjson.abstract:"women's" OR bibjson.keywords:"women's")`,
+      );
+    });
+
+    it('expands conjunctions across all fields, titleTerms, and NOT exclusions', () => {
+      const cond = textCondition(
+        parse('"research & development" NOT "health and care"'),
+        'articles',
+        'query',
+      );
+      expect(cond.titleTerms).toBe(
+        '(bibjson.title:"research & development" OR bibjson.title:"research and development" OR bibjson.title:"research &amp; development")',
+      );
+      expect(cond.inTitle).toContain(
+        'NOT (bibjson.title:"health and care" OR bibjson.title:"health & care" OR bibjson.title:"health &amp; care"',
+      );
+      expect(cond.asGiven).toEqual({
+        anywhere:
+          '(bibjson.title:"research & development" OR bibjson.abstract:"research & development" OR bibjson.keywords:"research & development") AND NOT (bibjson.title:"health and care" OR bibjson.abstract:"health and care" OR bibjson.keywords:"health and care")',
+        inTitle:
+          '(bibjson.title:"research & development") AND NOT (bibjson.title:"health and care" OR bibjson.abstract:"health and care" OR bibjson.keywords:"health and care")',
+        input: 'query',
+        titleTerms: '(bibjson.title:"research & development")',
+      });
+    });
+
+    it('expands R&D across conjunction forms without duplicating R & D', () => {
+      expect(composeQuery(parse('R&D'), ['bibjson.title'])).toBe(
+        '(bibjson.title:"R&D" OR bibjson.title:"R and D" OR bibjson.title:"R &amp; D")',
+      );
+    });
+
+    it('omits asGiven when no term expanded', () => {
+      const plain = textCondition(parse('malaria and dengue'), 'articles', 'query');
+      expect('asGiven' in plain).toBe(false);
+      const okina = textCondition(parse('Hawai\u02bbi'), 'articles', 'query');
+      expect('asGiven' in okina).toBe(false);
+      const bothGiven = textCondition(parse("women's OR women’s"), 'journals', 'query');
+      expect('asGiven' in bothGiven).toBe(false);
+    });
+
+    it('preserves left-curly and fullwidth apostrophes on keywords while adding straight and curly', () => {
+      expect(composeQuery(parse('women‘s'), ['bibjson.keywords'])).toBe(
+        `(bibjson.keywords:"women‘s" OR bibjson.keywords:"women's" OR bibjson.keywords:"women’s")`,
+      );
+      expect(composeQuery(parse('women＇s'), ['bibjson.keywords'])).toBe(
+        `(bibjson.keywords:"women＇s" OR bibjson.keywords:"women's" OR bibjson.keywords:"women’s")`,
+      );
+    });
+
+    it('expands combined apostrophe and conjunction terms with 3 forms on title and 6 on keywords', () => {
+      const cond = textCondition(parse('"women\'s & health"'), 'articles', 'query');
+      expect(cond.titleTerms).toBe(
+        `(bibjson.title:"women's & health" OR bibjson.title:"women's and health" OR bibjson.title:"women's &amp; health")`,
+      );
+      expect(cond.anywhere).toContain('bibjson.keywords:"women’s & health"');
+      expect(cond.anywhere).toContain('bibjson.keywords:"women’s and health"');
+      expect(cond.anywhere).toContain('bibjson.keywords:"women’s &amp; health"');
+      expect(cond.anywhere).not.toContain('bibjson.title:"women’s');
+      expect(cond.asGiven?.anywhere).toBe(
+        `(bibjson.title:"women's & health" OR bibjson.abstract:"women's & health" OR bibjson.keywords:"women's & health")`,
+      );
+    });
+
+    it('builds QueryClause with asGiven via composeQueryClause for title', () => {
+      const expanded = composeQueryClause(
+        parse('"research & development"'),
+        [TEXT_FIELDS.articles.title],
+        'title',
+      );
+      expect(expanded).toEqual({
+        asGiven: '(bibjson.title:"research & development")',
+        clause:
+          '(bibjson.title:"research & development" OR bibjson.title:"research and development" OR bibjson.title:"research &amp; development")',
+        input: 'title',
+      });
+
+      const unexpanded = composeQueryClause(
+        parse("women's"),
+        [TEXT_FIELDS.articles.title],
+        'title',
+      );
+      expect(unexpanded).toEqual({
+        clause: `(bibjson.title:"women's")`,
+        input: 'title',
+      });
+      expect('asGiven' in unexpanded).toBe(false);
+    });
+
+    it('combines new syntax notices, capital A, and/or, and spelling expansion cleanly', () => {
+      const parsed = parse('ti:hepatitis A and/or "women\'s & care"');
+      expect(parsed.readAs).toBe('(ti:hepatitis OR "women\'s & care")');
+      expect(parsed.notices).toEqual([FIELD_TAG_NOTICE, CAPITAL_A_NOTICE]);
+      const cond = textCondition(parsed, 'articles', 'query');
+      expect(cond.anywhere).toContain('bibjson.keywords:"women’s and care"');
+      expect(cond.asGiven?.anywhere).not.toContain('women’s');
+    });
+  });
+
+  describe('the time it takes', () => {
+    it.each<[name: string, build: (chars: number) => string]>([
+      ['unclosed brackets', (chars) => 'a['.repeat(Math.ceil(chars / 2))],
+      ['repeated field prefixes', (chars) => 'ti:'.repeat(Math.ceil(chars / 3))],
+      ['repeated WoS equals', (chars) => 'TS='.repeat(Math.ceil(chars / 3))],
+      ['long word ending in tilde', (chars) => `${'a'.repeat(chars)}~2`],
+      ['long word with interior punctuation', (chars) => `a${'!'.repeat(chars)}a`],
+      ['repeated dollar signs', (chars) => 'a$'.repeat(Math.ceil(chars / 2))],
+      ['repeated hash signs', (chars) => 'a#'.repeat(Math.ceil(chars / 2))],
+      ['repeated pipes', (chars) => 'a | '.repeat(Math.ceil(chars / 4))],
+      ['repeated apostrophe words', (chars) => "women's ".repeat(Math.ceil(chars / 8))],
+      ['repeated conjunction phrases', (chars) => '"a & b" '.repeat(Math.ceil(chars / 8))],
+      ['long line ending in a break', (chars) => `${'§1 x'.repeat(Math.ceil(chars / 4))}\ny`],
+      ['line breaks throughout', (chars) => `a${'  \r\n'.repeat(Math.ceil(chars / 4))}b`],
+    ])(
+      'grows linearly for %s',
+      (_, build) => {
+        expectLinear((chars) => {
+          const text = build(chars);
+          return () => {
+            const parsed = parseQueryText(text);
+            if (parsed) composeQuery(parsed, TEXT_FIELDS.articles.all);
+          };
+        });
+      },
+      0,
+    );
   });
 });

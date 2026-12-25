@@ -112,6 +112,7 @@ describe('an operand', () => {
     ],
     ['is a base with a script', `<msup><msub>${X}${mn(1)}</msub>${mn(2)}</msup>`, '(x_1)^2'],
     ['is a base with a sign', `<msup>${negative}${mn(2)}</msup>`, '(−5)^2'],
+    ['is a base with a fullwidth minus', `<msup>${row(mo('－'), mn(5))}${mn(2)}</msup>`, '(－5)^2'],
     ['is a base under a root', `<msup><msqrt>${mn(2)}</msqrt>${mn(3)}</msup>`, '(√2)^3'],
     [
       'has brackets that belong to a part of it',
@@ -125,6 +126,29 @@ describe('an operand', () => {
   it.each([
     ['is one part in rows', `<msup>${row(row(X))}${row(mn(2))}</msup>`, 'x^2'],
     ['is a number with a sign', `<msup>${mn(10)}${negative}</msup>`, '10^−5'],
+    [
+      'is a number with a fullwidth minus',
+      `<msup>${mn(10)}${row(mo('－'), mn(3))}</msup>`,
+      '10^－3',
+    ],
+    ['is a number with a figure dash', `<msup>${mn(10)}${row(mo('‒'), mn(3))}</msup>`, '10^‒3'],
+    ['is a number with a Unicode hyphen', `<msup>${mn(10)}${row(mo('‐'), mn(3))}</msup>`, '10^‐3'],
+    [
+      'is a number with a non-breaking hyphen',
+      `<msup>${mn(10)}${row(mo('‑'), mn(3))}</msup>`,
+      '10^‑3',
+    ],
+    [
+      'is a number with a small hyphen-minus',
+      `<msup>${mn(10)}${row(mo('﹣'), mn(3))}</msup>`,
+      '10^﹣3',
+    ],
+    [
+      'is a number with a fullwidth plus',
+      `<msup>${mn(10)}${row(mo('＋'), mn(3))}</msup>`,
+      '10^＋3',
+    ],
+    ['is a number with a small plus', `<msup>${mn(10)}${row(mo('﹢'), mn(3))}</msup>`, '10^﹢3'],
     ['is a root', `<mfrac>${mn(1)}<msqrt>${mn(2)}</msqrt></mfrac>`, '1/√2'],
     ['has its own', `<msup>${row(mo('('), sum, mo(')'))}${mn(2)}</msup>`, '(a+b)^2'],
     ['has square ones', `<msub>${row(mo('['), sum, mo(']'))}${mi('p')}</msub>`, '[a+b]_p'],

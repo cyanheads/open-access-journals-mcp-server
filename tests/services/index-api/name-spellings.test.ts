@@ -4,7 +4,13 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { withSpellings } from '@/services/index-api/name-spellings.js';
+import {
+  containsExactAccentPhrases,
+  withApostropheSpellings,
+  withConjunctionSpellings,
+  withSpellings,
+} from '@/services/index-api/name-spellings.js';
+import { expectLinear } from '../../helpers/cpu-time.js';
 
 describe('the spellings of a name', () => {
   it.each<[name: string, others: string[]]>([
@@ -88,4 +94,151 @@ describe('the spellings of a list', () => {
     expect(withSpellings(names)).toEqual(names);
     expect(withSpellings([])).toEqual([]);
   });
+});
+
+describe('withApostropheSpellings', () => {
+  it.each<[term: string, expected: string[]]>([
+    ["women's", ["women's", 'women’s']],
+    ['women’s', ['women’s', "women's"]],
+    ['women‘s', ['women‘s', "women's", 'women’s']],
+    ['women＇s', ['women＇s', "women's", 'women’s']],
+    ['Hawaiʻi', ['Hawaiʻi']],
+    ["Teachers' College", ["Teachers' College"]],
+    ['malaria', ['malaria']],
+  ])('%s', (term, expected) => {
+    expect(withApostropheSpellings([term])).toEqual(expected);
+  });
+
+  it('deduplicates when both forms are already present', () => {
+    expect(withApostropheSpellings(["women's", 'women’s'])).toEqual(["women's", 'women’s']);
+  });
+});
+
+describe('withConjunctionSpellings', () => {
+  it.each<[term: string, expected: string[]]>([
+    [
+      'research & development',
+      ['research & development', 'research and development', 'research &amp; development'],
+    ],
+    [
+      'research and development',
+      ['research and development', 'research & development', 'research &amp; development'],
+    ],
+    [
+      'research &amp; development',
+      ['research &amp; development', 'research and development', 'research & development'],
+    ],
+    [
+      'research ＆ development',
+      ['research ＆ development', 'research and development', 'research &amp; development'],
+    ],
+    ['R&D', ['R&D', 'R and D', 'R &amp; D']],
+    ['and', ['and']],
+    ['malaria', ['malaria']],
+  ])('%s', (term, expected) => {
+    expect(withConjunctionSpellings([term])).toEqual(expected);
+  });
+
+  it('deduplicates overlapping spellings across a list', () => {
+    expect(
+      withConjunctionSpellings(['research & development', 'research and development']),
+    ).toEqual(['research & development', 'research &amp; development', 'research and development']);
+  });
+});
+
+describe('containsExactAccentPhrases', () => {
+  it.each<[label: string, text: string, names: string[]]>([
+    [
+      'case-insensitive exact match',
+      'Chinese Academy of Sciences',
+      ['chinese academy of sciences'],
+    ],
+    [
+      'whole-word phrase inside longer name',
+      'University of Warsaw Press',
+      ['University of Warsaw'],
+    ],
+    ['accented exact match', 'Universidade de São Paulo', ['Universidade de São Paulo']],
+    [
+      'NFD text matches NFC query',
+      'Universidade de Sa\u0303o Paulo',
+      ['Universidade de São Paulo'],
+    ],
+    [
+      'NFC text matches NFD query',
+      'Universidade de São Paulo',
+      ['Universidade de Sa\u0303o Paulo'],
+    ],
+    ['invisible char stripped', 'Universidade de São\u00ad Paulo', ['Universidade de São Paulo']],
+    ['ligature repaired', 'Scienti\ufb01c Society', ['Scientific Society']],
+    [
+      'interior straight vs curly apostrophe',
+      "Allameh Tabataba'i University",
+      ['Allameh Tabataba’i University'],
+    ],
+    [
+      'interior curly vs straight apostrophe',
+      'Allameh Tabataba’i University',
+      ["Allameh Tabataba'i University"],
+    ],
+    [
+      'interior apostrophe vs space',
+      'Allameh Tabataba i University',
+      ["Allameh Tabataba'i University"],
+    ],
+    ['word-edge apostrophe ignored', 'Università Ca’ Foscari', ["Ca' Foscari"]],
+    ['quoted name edge apostrophes ignored', "'Marin Drăcea' Institute", ['Marin Drăcea']],
+    ['ampersand vs and', 'Science & Technology Press', ['Science and Technology']],
+    ['and vs ampersand', 'Science and Technology Press', ['Science & Technology']],
+    ['escaped &amp; vs and', 'Science &amp; Technology Press', ['Science and Technology']],
+    ['accented word with interior apostrophe', "L'École Normale Supérieure", ['L’École Normale']],
+  ])('matches: %s', (_, text, names) => {
+    expect(containsExactAccentPhrases(text, names)).toBe(true);
+  });
+
+  it.each<[label: string, text: string, names: string[]]>([
+    [
+      'accent mismatch (accented text, plain query)',
+      'Universidade de São Paulo',
+      ['Universidade de Sao Paulo'],
+    ],
+    [
+      'accent mismatch (plain text, accented query)',
+      'Universidade de Sao Paulo',
+      ['Universidade de São Paulo'],
+    ],
+    ['accent mismatch beside apostrophe', "L'Ecole Normale", ['L’École Normale']],
+    ['partial word does not match', 'Warsawer Institute', ['Warsaw']],
+    ['interior apostrophe keeps word whole', "Allameh Tabataba'i University", ['Tabataba']],
+    ['empty text', '', ['University of Warsaw']],
+    ['empty names', 'University of Warsaw', []],
+    ['punctuation-only names', 'University of Warsaw', ['---', "'''"]],
+    ['punctuation-only text', "'''", ['University']],
+  ])('does not match: %s', (_, text, names) => {
+    expect(containsExactAccentPhrases(text, names)).toBe(false);
+  });
+
+  it('reuses cached phrases across repeated calls with the same names array', () => {
+    const names = ['Universidade de São Paulo', "Allameh Tabataba'i University"];
+    expect(containsExactAccentPhrases('Universidade de São Paulo', names)).toBe(true);
+    expect(containsExactAccentPhrases('Allameh Tabataba’i University', names)).toBe(true);
+    expect(containsExactAccentPhrases('Universidade de Sao Paulo', names)).toBe(false);
+  });
+
+  it.each<[name: string, build: (chars: number) => string]>([
+    ['repeated apostrophes inside a word', (chars) => `x${"'".repeat(chars)}x`],
+    ['repeated edge apostrophes', (chars) => `${"'".repeat(chars)}x`],
+    ['long line ending in a break', (chars) => `${'§1 x'.repeat(Math.ceil(chars / 4))}\ny`],
+    ['line breaks throughout', (chars) => '  \r\n'.repeat(Math.ceil(chars / 4))],
+  ])(
+    'runs in linear time for %s',
+    (_, build) => {
+      const names = ['Universidade de São Paulo', "Allameh Tabataba'i University"];
+      expectLinear((chars) => {
+        const text = build(chars);
+        return () => containsExactAccentPhrases(text, names);
+      });
+    },
+    0,
+  );
 });

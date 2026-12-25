@@ -18,7 +18,7 @@ const BLOCKS: ReadonlySet<string> = new Set(
 const DROPPED: ReadonlySet<string> = new Set(['script', 'style', 'xml']);
 
 /** A negative power in two tags, as in `10<sup>−</sup><sup>3</sup>`, up to its number. */
-const CUT_POWER = /(<sup>\s*[-−–‒])\s*<\/sup>\s*<sup>/gi;
+const CUT_POWER = /(<sup>\s*[-−–‒‐‑﹣－])\s*<\/sup>\s*<sup>/gi;
 
 /**
  * The text without its markup. A block tag becomes `lineBreak`, a superscript
@@ -62,7 +62,14 @@ export function plainText(deposited: string, lineBreak: '\n' | ' '): string {
  * letters a power is most often written with. `19<sup>th</sup>`, a footnote, or
  * a charge is none.
  */
-const POWER = /^(?:[+\-−–‒]\s*)?[.,]?\p{Nd}|^[-−–‒][\p{L}∆△]|^[knN](?!\p{L})/u;
+const POWER = /^(?:[+＋﹢\-−–‒‐‑﹣－]\s*)?[.,]?\p{Nd}|^[-−–‒‐‑﹣－][\p{L}∆△]|^[knN](?!\p{L})/u;
+
+/** Any Unicode horizontal space separator or tab (never `\n` or `\r`). */
+const HSPACE = /[\p{Zs}\t]/u;
+/** Horizontal space before `<sup>` still takes `^` only after a multiplication sign and `10`. */
+const SPACED_TEN = /(?:[×·⋅*][\p{Zs}\t]*|\p{Nd}[\p{Zs}\t]*[xX][\p{Zs}\t]*)10[\p{Zs}\t]+$/u;
+const TAIL_CHARS = 32;
+const TAIL_PIECES = 16;
 
 class PlainText {
   readonly #lineBreak: string;
@@ -86,7 +93,7 @@ class PlainText {
       if (start === '') return;
       this.#startLine();
       this.#pieces.push(start);
-    } else if (this.#isRaised && POWER.test(start) && /\p{Nd}$/u.test(last.slice(-2))) {
+    } else if (this.#isRaised && POWER.test(start) && this.#canRaise(last)) {
       this.#pieces.push('^', start);
     } else {
       if (this.#numberEnded && joinsNumbers(last, text)) this.#pieces.push(' ');
@@ -122,6 +129,39 @@ class PlainText {
 
   toString(): string {
     return this.#pieces.join('').trim();
+  }
+
+  #canRaise(last: string): boolean {
+    if (/\p{Nd}$/u.test(last.slice(-2))) return true;
+    if (!HSPACE.test(last.slice(-1))) return false;
+    if (!SPACED_TEN.test(this.#tail(TAIL_CHARS, TAIL_PIECES))) return false;
+    this.#trimHorizontalSpace();
+    return true;
+  }
+
+  #tail(maxChars: number, maxPieces: number): string {
+    let out = '';
+    const first = Math.max(0, this.#pieces.length - maxPieces);
+    for (let i = this.#pieces.length - 1; i >= first && out.length < maxChars; i--) {
+      const piece = this.#pieces[i] as string;
+      const need = maxChars - out.length;
+      out = (piece.length > need ? piece.slice(-need) : piece) + out;
+    }
+    return out;
+  }
+
+  #trimHorizontalSpace(): void {
+    while (this.#pieces.length > 0) {
+      const last = this.#pieces.at(-1) as string;
+      let end = last.length;
+      while (end > 0 && HSPACE.test(last[end - 1] as string)) end--;
+      const trimmed = end === last.length ? last : last.slice(0, end);
+      if (trimmed !== '') {
+        this.#pieces[this.#pieces.length - 1] = trimmed;
+        return;
+      }
+      this.#pieces.pop();
+    }
   }
 
   #startLine(): void {
