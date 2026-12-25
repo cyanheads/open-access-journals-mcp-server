@@ -105,10 +105,10 @@ This server registers no resources or prompts. Its root `skills/` tree is served
 
 ### Upstream access
 
-- **One pacer for the search API.** Every `doaj.org/api` request goes through `IndexService` (`src/services/index-api/index-service.ts`), which holds the process's only pacer: starts 500 ms apart, at most 4 in flight, and a cooldown after a 429. One tool call has at most 2 requests running or waiting in it (`Turns`), so a large call leaves room for others. Don't call `fetch` on the API from anywhere else.
+- **One pacer for the search API.** Every `doaj.org/api` request goes through `IndexService` (`src/services/index-api/index-service.ts`), which holds the process's only pacer: starts 500 ms apart, at most 4 in flight, and a cooldown after a 429. One tool call has at most 2 requests running or waiting in it (`Turns`), so a large call leaves room for others. Optional side reads wait in a separate queue behind primaries (at most 1 active), yield to any waiting primary, and pause only side reads for 5 s–60 s on a side-read 429 instead of triggering the shared cooldown. Don't call `fetch` on the API from anywhere else.
 - **One deadline per call.** `callDeadline(ctx, getClock())` is 45 s from `ctx.timestamp`. File waits, queueing, retries, and body reads all spend from it.
 - **Files stay in memory.** `FileStore` (`src/services/files/file-store.ts`) loads the journal CSV and the sheets on first use. A read after 24 h (CSV) or 6 h (live sheets) checks for a newer copy, and the archived log is read once. A failed or rejected refresh keeps the last good copy, and a first journal CSV needs 10,000 rows. These requests don't go through the pacer.
-- **Every body has a size limit.** `readBody()` (`src/services/http/body.ts`) stops an API answer at 16 MB and a file at 130 MB. Don't read an upstream body with `.text()` or `.json()`.
+- **Every body has a size limit.** `readBody()` (`src/services/http/body.ts`) stops an API answer at 16 MB and a file at 130 MB. Don't read an upstream body with `.text()` or `.json()`. When an API page hits 16 MB, `IndexService` halves `pageSize` down to 1 before failing with `record_too_large`.
 - **Caller-sized work is bounded.** Count what an input can expand to before looping over it, avoid patterns that backtrack, and yield to other calls in a long loop (`checkJournals` does every 20 entries, while reading them and while answering).
 - **Faked in tests:** only `fetch` and the clock, through `initServices({ fetch, now })`. `leastJournals: 1` admits a small journal CSV.
 - **A miss must be a real miss.** ISSN lookups carry control ISSNs, so a renamed upstream field fails the call instead of reading as "not listed". A source that wasn't read yields `undetermined`, never `not_listed`.
@@ -244,7 +244,7 @@ async handler(input, ctx) {
 throw validationError(message, { reason: 'invalid_cursor' }, options);
 ```
 
-The live-search failures (`rate_limited`, `upstream_unavailable`, `upstream_rejected`, `query_too_long`) come from `index-service.ts`. A miss is a result, not an error.
+The live-search failures (`rate_limited`, `upstream_unavailable`, `upstream_rejected`, `record_too_large`, `query_too_long`) come from `index-service.ts`. A miss is a result, not an error.
 
 See framework CLAUDE.md and the `api-errors` skill for the full auto-classification table, all available factories, and the contract reference.
 
@@ -280,7 +280,7 @@ src/
       title-index.ts                    # Lookups by key and title words
       snapshot-types.ts                 # Row and subject types
       subject-path.ts                   # Levels of a subject path
-    journals/                           # check, check-decision, describe-journal, filters, summary, venues, vocabulary, identifiers, issn-groups
+    journals/                           # author-initials, check, check-decision, describe-journal, filters, summary, venues, vocabulary, identifiers, issn-groups
     reference/
       topics.ts                         # What oajournals_list_reference returns
     http/                               # Per-call deadline, request turns, body size limit, TTL cache, User-Agent

@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 23:43:07
+Generated on: 2026-12-25 04:33:31
 
 ```text
 open-access-journals-mcp-server/
@@ -189,6 +189,7 @@ open-access-journals-mcp-server/
 │   │   │   ├── query-text.ts
 │   │   │   └── records.ts
 │   │   ├── journals/
+│   │   │   ├── author-initials.ts
 │   │   │   ├── check-decision.ts
 │   │   │   ├── check.ts
 │   │   │   ├── describe-journal.ts
@@ -244,6 +245,7 @@ open-access-journals-mcp-server/
 │   │   ├── fixtures.ts
 │   │   ├── lucene.ts
 │   │   ├── markdown.ts
+│   │   ├── oversized.ts
 │   │   ├── simulated-index.test.ts
 │   │   ├── simulated-index.ts
 │   │   ├── tool-call.ts
@@ -293,6 +295,7 @@ open-access-journals-mcp-server/
 │   │   │   ├── query-text.test.ts
 │   │   │   └── records.test.ts
 │   │   ├── journals/
+│   │   │   ├── author-initials.test.ts
 │   │   │   ├── check-decision.test.ts
 │   │   │   ├── check.test.ts
 │   │   │   ├── describe-journal.test.ts

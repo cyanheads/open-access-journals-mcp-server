@@ -29,70 +29,96 @@
 
 ## Overview
 
-Journals and articles from the [Directory of Open Access Journals](https://doaj.org) (DOAJ), an index of fully open-access, peer-reviewed journals that applied and passed its review. Check the journals in a reference list or an invitation, find ones that publish on your topic and fit your budget, see which journals DOAJ withdrew and why, and search open-access articles. No API key needed. Runs as a stdio process, a Streamable HTTP server, or the public hosted endpoint above. Ships the `open-access-journals-guide` agent skill (`skill://open-access-journals-guide/SKILL.md`), which MCP clients read for how to vet a reference list, choose where to submit, audit withdrawals, and run a repeatable article search, and for what an unlisted, withdrawn, or falsely claimed journal does and does not prove.
+About 24,000 fully open-access journals and 14 million of their articles, from the [Directory of Open Access Journals](https://doaj.org) (DOAJ). Check every journal in a reference list at once, find one for your topic and budget, or see why one was withdrawn. No API key needed.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `oajournals_check_journals` | Check up to 1,000 journals by ISSN or title: whether DOAJ lists each one, withdrew it and why, or has no record of it, with full policies on request |
-| `oajournals_search_journals` | Search listed journals by topic words, author fees, subject, country, language, license, peer review, and speed, with full policies on request |
-| `oajournals_find_venues` | Find journals that already publish on a research topic and fit your limits on fees, license, language, and speed, with example articles |
-| `oajournals_summarize_journals` | Count and compare listed journals by country, subject, publisher, and other fields, with the share that charge authors nothing and median fees and weeks to publication |
-| `oajournals_list_changes` | List journals DOAJ withdrew (with its reasons), added, or says falsely claim to be listed |
-| `oajournals_search_articles` | Search open-access articles by topic, author, affiliation, journal, year, and date added, or look up a list of DOIs, with links to the full text |
+| `oajournals_check_journals` | Check up to 1,000 journals by ISSN or title: listed, withdrawn and why, or no record |
+| `oajournals_search_journals` | Search journals by keyword, author fees, subject, country, language, license, peer review, and speed |
+| `oajournals_find_venues` | Find journals that already publish on your research topic and fit your limits on fees, license, language, and speed |
+| `oajournals_summarize_journals` | Count and compare journals by country, subject, publisher, and more, with median fees and the share that charge authors nothing |
+| `oajournals_list_changes` | List journals DOAJ withdrew and why, journals it added, and journals that falsely claim to be listed |
+| `oajournals_search_articles` | Search open-access articles by topic, author, affiliation, or journal, or look up a list of DOIs, with links to the full text |
 | `oajournals_list_reference` | List accepted filter values, what each status means, and how current each source is |
+
+Ships the [`open-access-journals-guide`](./skills/open-access-journals-guide/SKILL.md) agent skill (`skill://open-access-journals-guide/SKILL.md`): what to check before calling a journal unlisted or withdrawn, how to choose where to submit, and how to run an article search others can repeat.
 
 ## Capability reference
 
 ### `oajournals_check_journals` <sub>tool</sub>
 
-- `journals` takes 1 to 1,000 entries, each with up to four `issns`, a full `title`, or both (a bare string works as either). Give both when you have them: DOAJ's records often hold only one of a journal's ISSNs, and abbreviated titles are not expanded
-- `detail: "full"` adds policies, policy-page links, keywords, archiving, article counts, and the date DOAJ last edited the record, and processes 375 entries a call. Entries not processed come back in `deferred`, to send again
-- Each result has a `status`: `listed`, `continued` (a listed journal replaced it), `withdrawn` (with date, DOAJ's reason, and a link to the log), `removed_no_reason` (listed once, gone now, no reason logged), `not_listed` (no record of the ISSN), `title_unmatched` (no journal on record has exactly that title; `candidates` suggests similar ones), `ambiguous` (compare `candidates`), `undetermined` (a source could not be read, so check again), or `invalid_input`. A match on DOAJ's false-claims list is reported beside it in `false_claim`, and `sources` says how current each source is
+- `journals` takes up to 1,000 entries, each with up to four `issns`, a full `title`, or both. Give both when you have them: DOAJ's records often hold only one of a journal's ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches
+- `detail: "full"` adds each journal's policies, with links to pages such as author instructions, fees, and self-archiving, for up to 375 entries. Entries a call doesn't reach come back in `deferred`
+- Each result has one of the statuses below. A match on DOAJ's list of false claims is in `false_claim`, and `sources` dates each source
+- Subscription and hybrid journals are never listed, and listing is by application, so `not_listed` says nothing about quality
+- One journal from a reference list: `{ "journals": [{ "title": "PLOS ONE", "issns": ["1932-6203"] }] }`
+
+| `status` | Meaning |
+|:---|:---|
+| `listed` | In DOAJ now; `journal` has its fees, licenses, peer review, and speed |
+| `continued` | Replaced by a journal that is listed |
+| `withdrawn` | Listed once, then withdrawn, with the date, DOAJ's reason, and a link to its log |
+| `removed_no_reason` | Listed once and not now, with no logged withdrawal that explains it |
+| `not_listed` | No record of the ISSN, now or in the logs since March 2014 |
+| `title_unmatched` | No journal on record has exactly this title; `candidates` suggests similar ones |
+| `ambiguous` | Fits several journals, or its title is on record only under other ISSNs; compare `candidates` |
+| `undetermined` | A source could not be read, so check again |
+| `invalid_input` | Neither a title nor a valid ISSN |
 
 ---
 
 ### `oajournals_search_journals` <sub>tool</sub>
 
-- `query` matches only titles, keywords, and broad subjects (quoted phrases, `OR`, `NOT`, no stemming or wildcards), so use `oajournals_find_venues` for a specific research topic. `query` and the [policy filters](#policy-filters) work together or alone; `limit` up to 50 (default 25), paged by `cursor`
-- `sort`: `best_match` (default with `query`), `added_newest` (default without), `fastest`, or `id`. `fastest` reaches only the first 1,000 journals; `id` reaches every match
-- Each journal comes with its fees, licenses, peer review, weeks to publication, and DOAJ page. Discontinued journals are included, with `discontinued_on` set. With `max_apc`, `total_is_upper_bound` says when `total` can be too high
-- `detail: "full"` adds the same policies as `oajournals_check_journals` to every journal on the page
+- Takes a `query`, the [policy filters](#policy-filters), or both; `limit` up to 50 (default 25), paged by `cursor`
+- `query` matches whole words in titles, keywords, and broad subjects, with quoted phrases, `OR`, and `NOT`. For a specific research topic use `oajournals_find_venues`
+- `sort` is `best_match` (default with `query`), `added_newest` (default without), `fastest`, or `id`. `fastest` reaches only the first 1,000 journals; `id` reaches every match
+- Rows carry fees, licenses, peer review, weeks to publication, and the DOAJ page; `detail: "full"` adds the policies. Discontinued journals are included, with `discontinued_on` set
+- With `max_apc`, `total` can be too high, and `total_is_upper_bound` says when
+- Public health journals that charge authors nothing and publish in 12 weeks or less: `{ "query": "epidemiology OR \"public health\"", "fees": "none", "max_weeks": 12 }`
 
 ---
 
 ### `oajournals_find_venues` <sub>tool</sub>
 
-- `topic` is required: words the articles must hold in their title, abstract, or keywords. Also takes the [policy filters](#policy-filters) and `published_since`; `limit` up to 650 journals (default 10), paged by `cursor`
-- Reads the newest matching articles, up to `sample` (default 200, at most 1,000), and returns the journals behind them that still publish and pass the filters. Raise `sample` when fees, license, or speed filters leave too few
-- Each journal carries `matching_articles` and up to two `example_articles`. Counts cover only the sample (`sampled` of `matching_total`), not a journal's whole output
+- `topic` is required: words the articles must hold in their title, abstract, or keywords. Narrow with `published_since` and the [policy filters](#policy-filters); `limit` up to 650 journals (default 10), paged by `cursor`
+- Reads the newest matching articles, 200 by default, and returns the journals behind them that still publish and pass the filters. Raise `sample`, up to 1,000, when that leaves too few
+- Each journal has up to two `example_articles` and `matching_articles`, which counts the sample and not the journal's whole output
+- About one listed journal in six has no article records and never appears. A conference proceedings series can show no author fees although its papers come through paid conferences
+- Where to send a paper on microplastics in soil, under CC BY, for at most 1,000 USD: `{ "topic": "microplastics soil OR soils", "max_apc": 1000, "license": ["CC BY"], "language": ["English"] }`
 
 ---
 
 ### `oajournals_summarize_journals` <sub>tool</sub>
 
-- `group_by` takes one or two of `country`, `subject`, `license`, `review_process`, `language`, `publisher`, `fees`, `currency`, and `year_added`, over journals that pass the [policy filters](#policy-filters); `sort` is `journals` (default) or `no_fee_share`; `limit` up to 5,000 groups (default 25), paged by `cursor`
-- Each group and `overall` give journal counts by what authors pay, `no_fee_share`, `median_weeks`, and `median_apc` in `apc_currency`. Prices are not converted: group by `currency` to see fees in each one
-- Computed from DOAJ's journal file, dated in `snapshot_date`, which can be a month old. `counting_rule` says whether groups add up
+- `group_by` takes one or two of `country`, `subject`, `license`, `review_process`, `language`, `publisher`, `fees`, `currency`, and `year_added`. The [policy filters](#policy-filters) choose which journals count
+- `sort` is `journals` (default) or `no_fee_share`; `limit` up to 5,000 groups (default 25), paged by `cursor`
+- Each group, and `overall`, has journal counts by what authors pay, `no_fee_share`, `median_weeks`, and `median_apc` in `apc_currency`. Prices are not converted, so group by `currency` to see fees in each one
+- Figures come from DOAJ's journal file, which can be a month old; `snapshot_date` dates it. `counting_rule` says whether groups add up
+- What medical journals charge, in each currency: `{ "group_by": ["currency"], "subject": ["Medicine"] }`
 
 ---
 
 ### `oajournals_list_changes` <sub>tool</sub>
 
-- `change`: `withdrawn` (default), `added`, or `false_claim`. Filter by `title_contains`, by `since` / `until` (not for `false_claim`), and withdrawals by `reason_contains`; `limit` up to 1,000 (default 25), paged by `cursor`
-- `listed_now` says whether the ISSNs on a row are listed today, since many withdrawn journals return. `false` covers only those ISSNs: the journal can be listed under another one
-- The logs start in March 2014 and record no country, subject, or publisher, so withdrawals can't be split by them. `log_through` says how far the source reaches
+- `change` is `withdrawn` (default), `added`, or `false_claim`; `limit` up to 1,000 rows (default 25), paged by `cursor`
+- Filter with `title_contains`, withdrawals also with `reason_contains`, and withdrawals and additions with `since` and `until`
+- `reason` is DOAJ's own wording. Reasons range from publishing practice to a closed journal or a dead website
+- `listed_now` says whether the ISSNs on a row are listed today, since many withdrawn journals return. A journal with `false` can still be listed under another ISSN
+- The logs start in March 2014 and hold no country, subject, or publisher; `log_through` says how far they reach
+- Journals withdrawn over publishing practice since January 2026: `{ "since": "2026-01-01", "reason_contains": "best practice" }`
 
 ---
 
 ### `oajournals_search_articles` <sub>tool</sub>
 
-- Give at least one of `query`, `title`, `author`, `orcid`, `affiliation`, `issns`, `subject`, or `country` (the publisher's), optionally with `year_from` / `year_to` or `added_since` (first added to DOAJ on or after that date); `limit` up to 50 (default 10), paged by `cursor`. Or pass `dois` alone: up to 1,000 accepted, 200 distinct looked up per call, with `unmatched_dois`, `invalid_dois`, and `deferred_dois` accounting for the rest
-- Titles, abstracts, keywords, and author names come as plain text, without deposited HTML or MathML markup, and each article has its `added_on` date
-- An `affiliation` is found with either apostrophe, and with `&` or "and"
-- Articles carry `full_text` links where the journal deposited them. `include` adds `abstract`, every author with affiliations (`authors`), or `keywords`, in a DOI lookup too
-- `sort`: `best_match` (default with `query`), `newest` (default without), `added_newest`, or `id`. `newest` reaches only the first 1,000 articles; `id` reaches every match
+- Search with at least one of `query`, `title`, `author`, `orcid`, `affiliation`, `issns`, `subject`, or `country` (the publisher's), and narrow with `year_from`, `year_to`, and `added_since`; `limit` up to 50 (default 10), paged by `cursor`
+- `sort` is `best_match` (default with `query`), `newest` (default without), `added_newest`, or `id`. `newest` reaches only the first 1,000 articles; `id` reaches every match
+- Or pass up to 1,000 `dois` and no filters. One call looks up 200, and DOIs without an article are named in `unmatched_dois`, `invalid_dois`, or `deferred_dois`
+- Depositing articles is optional for journals, so an unmatched DOI doesn't mean the article is paywalled. Retractions are not marked; check a DOI with Crossref before relying on an article
+- Rows have the first 10 authors and the deposited `full_text` links; `include` adds `abstract`, `keywords`, or `authors`, which returns every author in `author_details` and a deduplicated `affiliations` list
+- Papers on sea level and flooding with a University of Washington author, since 2024: `{ "query": "\"sea level\" flood OR flooding", "affiliation": ["University of Washington"], "year_from": 2024 }`
 
 ---
 
@@ -105,17 +131,21 @@ Journals and articles from the [Directory of Open Access Journals](https://doaj.
 
 ### Policy filters
 
-`oajournals_search_journals`, `oajournals_find_venues`, and `oajournals_summarize_journals` share these. Different filters combine with AND; a list matches when any one of its values does.
+`oajournals_search_journals`, `oajournals_find_venues`, and `oajournals_summarize_journals` share these. A journal must pass every filter given. Filters that name something take up to 50 values, and any one may match.
 
 | Filter | Values |
 |:---|:---|
-| `fees` | `none` (no charge of any kind), `no_apc` (no article processing charge, other charges allowed), `apc` |
-| `max_apc`, `apc_currency` | The most an author would pay, in a three-letter currency (default `USD`). Journals with no APC are kept; prices are not converted |
-| `subject`, `country`, `language` | Names or codes from `oajournals_list_reference`. `country` is the publisher's; `language` is what the journal accepts |
-| `license`, `review_process` | License and peer-review types |
+| `fees` | `none` (no charge of any kind), `no_apc` (no article processing charge, but others are possible), or `apc` |
+| `max_apc`, `apc_currency` | The most you would pay, in a three-letter currency (default `USD`). Journals with no APC are kept; those that charge one but quote no price in that currency are left out |
+| `subject`, `country`, `language` | Names or codes. `country` is the publisher's; `language` is what the journal accepts |
+| `license` | Such as `CC BY`, `CC BY-NC`, or `CC0` |
+| `review_process` | Such as `Double anonymous peer review` or `Open peer review` |
 | `max_weeks` | Weeks from submission to publication, by the journal's own average |
-| `author_keeps_copyright`, `preserved`, `waiver` | `true` or `false` |
-| `publisher` | Words found in the publisher's name; `&` and "and" find each other |
+| `author_keeps_copyright` | `true` when authors keep copyright without restrictions |
+| `preserved` | `true` when the content goes to a long-term archive or national library |
+| `waiver` | `true` when the journal has a fee-waiver policy |
+| `publisher` | A phrase in the publisher's name |
+| `institution` | A phrase in the society or institution's name (accents count) |
 | `added_since` | Date added to DOAJ, `YYYY-MM-DD`. A journal that came back after a withdrawal can keep its first date |
 
 ## Features
@@ -124,20 +154,18 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 DOAJ-specific:
 
-- **`not_listed` is not a mark against a journal.** Subscription and hybrid journals are never listed, and listing is by application, so an unlisted journal is not thereby predatory or low quality
-- **Withdrawals and false claims are DOAJ's records**, returned with its stated reasons and a link to the sheet to credit. The reasons range from publishing practice to a closed journal or a dead website, and some journals are gone with none logged (`removed_no_reason`)
-- Depositing articles is optional for journals. About one listed journal in six has none and never appears in `oajournals_find_venues`, and an unmatched DOI does not show that an article is paywalled
-- Conference proceedings series can show no author fees although papers reach them through paid conferences
-- Keyless and read-only, over DOAJ's search API, its journal CSV, and the public Google Sheets that hold its change log and false-claims list
-- Listing status and searches are live. The CSV (about 26 MB) and the sheets load on first use and stay in memory; the next use after a day (CSV) or six hours (sheets) checks for a newer copy. None of this data is written to disk
-- Search API requests start at least half a second apart across all callers of one server process, and each tool call has a 45-second deadline, so batch journals and DOIs into one call
-- DOAJ's [terms](https://doaj.org/terms/) place its metadata, CSV, change log, and false-claims list under a CC0 waiver; the current change log's own banner says CC BY-SA 4.0. This project is independent: DOAJ does not run or endorse it
+- Listing status and searches are live, from DOAJ's search API. Summaries and title lookups use its journal file, and withdrawals, additions, and false claims come from its public Google Sheets
+- The journal file (about 26 MB) and the sheets load on first use and stay in memory. The next use after a day checks for a newer file, and after six hours for newer sheets
+- Countries, languages, and subjects go by name or code, such as `Türkiye`, `Turkey`, or `TR`. An unknown one fails, with close matches when there are any, instead of finding nothing
+- Article titles, abstracts, keywords, and author names come as plain text, without the HTML or MathML that publishers deposit
+- Search API requests start at least half a second apart for all callers of one server, and a tool call has 45 seconds, so send journals and DOIs in batches
 
 Agent-friendly output:
 
-- Repeatable searches: journal and article searches return the exact `index_query` and `searched_at`, and every tool that filters journals or articles echoes `filters_applied`
-- Per-item batch results: each journal gets a result or a `deferred` row, and DOIs that were unmatched, invalid, or deferred are named
-- No invented values: what DOAJ doesn't record is left out of `structuredContent` and written as "not recorded" in the text, never as "no" or zero
+- Repeatable searches: journal and article searches return the exact `index_query` and `searched_at`, and `added_since` finds what was added after that
+- Outages don't read as misses: a journal not found while a log or the journal file can't be read is `undetermined`, never `not_listed`
+- Per-item results: each journal gets a result or a `deferred` row, and every DOI without an article is named
+- Missing values stay missing: what DOAJ doesn't record is left out of `structuredContent` and reads "not recorded" in the text, never "no" or zero
 
 ## Getting started
 
@@ -166,24 +194,25 @@ For other clients, add this to the MCP config file:
 }
 ```
 
-There is no key to set up. Behind a firewall, allow `doaj.org`, `*.amazonaws.com` (where its CSV download redirects), and Google Sheets. For Docker or a source build, see [Running the server](#running-the-server).
+It runs without any configuration. For Docker or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `OAJOURNALS_CLAMP_LIMITS` | What to do when `limit` or `sample` is above a tool's maximum. `true` applies the maximum, with a notice; `false` states the maximum in the schema and rejects the call. | `true` |
+| `OAJOURNALS_CLAMP_LIMITS` | `true` lowers a `limit` or `sample` above a tool's maximum to that maximum and says so. `false` rejects the call. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. | `stateless` |
 | `MCP_AUTH_MODE` | Authentication: `none`, `jwt`, or `oauth`. | `none` |
 | `MCP_LOG_LEVEL` | Log level (`debug`, `info`, `warning`, `error`, etc.). | `info` |
 | `LOGS_DIR` | Directory for log files (Node.js only). A relative path resolves against the application root, which for an installed server is the server package's own directory. | `<app-root>/logs` |
-| `STORAGE_PROVIDER_TYPE` | Storage backend: `in-memory`, `filesystem`, `supabase`, `cloudflare-kv/r2/d1`. | `in-memory` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
+
+Behind a firewall, allow `doaj.org`, `*.amazonaws.com` (the journal file), and `docs.google.com` with `*.googleusercontent.com` (the sheets).
 
 ### Usage reports
 
@@ -237,15 +266,15 @@ This serves Streamable HTTP at `http://localhost:3010/mcp`, reachable only from 
 | Directory | Purpose |
 |:---|:---|
 | `src/index.ts` | `createApp()` entry point — registers the seven tools and sets the server instructions. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and the schema, cursor, count, and text-rendering helpers they share. |
-| `src/services/index-api` | Client for the DOAJ search API: query text, paging, identifier batches, record mappers, plain-text article fields. |
-| `src/services/files` | Loading and refresh of the journal CSV, change logs, and false-claims list. |
-| `src/services/journals` | Journal checks, policy filters, summaries, venue ranking, vocabularies, and identifiers. |
+| `src/config` | The `OAJOURNALS_CLAMP_LIMITS` setting, validated with Zod. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and the helpers they share. |
+| `src/services/index-api` | Client for the DOAJ search API: query text, paging, identifier batches, and record mappers. |
+| `src/services/files` | Loading and refresh of the journal file, change logs, and false-claims list. |
+| `src/services/journals` | Journal checks, policy filters, summaries, venue ranking, and vocabularies. |
 | `src/services/reference` | The topics behind `oajournals_list_reference`. |
-| `src/services/http` | Per-call deadline and request turns, body size limit, in-process TTL cache, and `User-Agent`. |
-| `src/config` | Server-specific environment variable parsing and validation with Zod. |
+| `src/services/http` | Deadlines, body size limit, and an in-process cache. |
+| `skills/` | The published `open-access-journals-guide` agent skill. |
 | `tests/` | Vitest tests mirroring the `src/` structure, with fixtures, fuzz tests, and a smoke test. |
-| `skills/` | The published `open-access-journals-guide` agent skill, served over MCP and shipped in the package, the `.mcpb` bundle, and the Docker image. |
 
 ## Development guide
 
@@ -268,3 +297,7 @@ bun run test
 ## License
 
 This project is licensed under the Apache 2.0 License. See the [LICENSE](./LICENSE) file for details.
+
+DOAJ's [terms](https://doaj.org/terms/) put its metadata, change log, and false-claims list under a CC0 waiver, though the change log's own banner says CC BY-SA 4.0. Credit DOAJ, with the sheet links that results carry.
+
+This project is not affiliated with or endorsed by DOAJ.
