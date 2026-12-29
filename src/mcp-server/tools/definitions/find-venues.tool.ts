@@ -12,7 +12,7 @@ import { WINDOW_ROWS } from '@/services/index-api/paging.js';
 import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
 import { getClock, getIndexService, getVenueSamples } from '@/services/init-services.js';
 import { resolvePolicyFilters } from '@/services/journals/filters.js';
-import { findVenues } from '@/services/journals/venues.js';
+import { findVenues, type InstitutionPreFilter } from '@/services/journals/venues.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
@@ -77,7 +77,7 @@ export const findVenuesTool = tool(NAME, {
       'Earliest publication date of the articles to read, as YYYY-MM-DD. Articles are dated by month, so that whole month counts, and one with only a year counts as January.',
     ),
     sample: sample.schema.describe(
-      'Most articles to read, newest first. Only articles whose journal meets country, language, publisher, and subject are read. The other filters drop journals afterward, so with those a larger sample finds more. A larger sample takes longer.',
+      'Most articles to read, newest first. Only articles whose journal meets country, language, publisher, and subject are read — or all journal filters when institution is set and matches up to 150 still-publishing journals whose ISSNs fit in the query (otherwise institution is applied after sampling, with a notice). The other filters drop journals afterward, so with those a larger sample finds more. A larger sample takes longer.',
     ),
     limit: limit.schema.describe('Most journals to return.'),
     cursor: blankAsUnset(z.string().optional()).describe(
@@ -102,7 +102,7 @@ export const findVenuesTool = tool(NAME, {
     matching_total: z
       .number()
       .describe(
-        'Articles in DOAJ that match the topic, sampled or not. With country, language, publisher, or subject set, only those whose journal meets them.',
+        'Articles in DOAJ that match the topic, sampled or not. With country, language, publisher, or subject set, only those whose journal meets them; with institution set (up to 150 matching journals whose ISSNs fit in the query), only those in the matching still-publishing journals (when more match, institution is applied after sampling instead).',
       ),
     sampled: z.number().describe('Articles read, the newest of those that match.'),
     journals_seen: z
@@ -248,8 +248,17 @@ export const findVenuesTool = tool(NAME, {
       { index: getIndexService(), now: getClock(), samples: getVenueSamples() },
       { ctx, deadline },
     );
-    const { asGivenInputs, cached, cutShort, journalsSeen, matchingTotal, sampled, venues } =
-      search;
+    const {
+      articleFiltersDropped,
+      asGivenInputs,
+      cached,
+      cutShort,
+      institutionPreFilter,
+      journalsSeen,
+      matchingTotal,
+      sampled,
+      venues,
+    } = search;
     const end = start + page.count;
 
     ctx.enrich({
@@ -263,7 +272,12 @@ export const findVenuesTool = tool(NAME, {
       counting_rule: `Counts cover only the articles sampled, ${sampled} of ${matchingTotal} that match, newest first. About one listed journal in six has no article records and cannot appear here.`,
     });
     const filterNames = filters.clauses.map((clause) => clause.input).join(', ');
-    const narrowing = filters.articleClauses.map((clause) => clause.input);
+    const preFiltered = institutionPreFilter?.kind === 'applied';
+    const noMatchingJournals = institutionPreFilter?.kind === 'no_journals';
+    const noArticles = !noMatchingJournals && matchingTotal === 0;
+    const narrowing = (
+      preFiltered ? filters.clauses : articleFiltersDropped ? [] : filters.articleClauses
+    ).map((clause) => clause.input);
     const hasUnread = sampled < matchingTotal;
     const canReadMore = reading.count < WINDOW_ROWS;
     const wider = hasUnread ? `, or ${canReadMore ? 'raise sample' : 'narrow the topic'}` : '';
@@ -275,11 +289,17 @@ export const findVenuesTool = tool(NAME, {
       ...topic.notices,
       ...filters.notices,
       asGivenInputs && asGivenInputs.length > 0 && asGivenNotice(asGivenInputs),
+      institutionNotice(
+        institutionPreFilter,
+        filterNames,
+        filters.clauses.length,
+        articleFiltersDropped,
+      ),
       // With another condition the words may well match, and that one be in the way.
-      matchingTotal === 0 && !since && narrowing.length === 0 && 'No article matches every word.',
-      matchingTotal === 0 && 'Drop a word, or join alternatives and plurals with OR.',
-      matchingTotal === 0 && since && 'An earlier published_since can help too.',
-      matchingTotal === 0 &&
+      noArticles && !since && narrowing.length === 0 && 'No article matches every word.',
+      noArticles && 'Drop a word, or join alternatives and plurals with OR.',
+      noArticles && since && 'An earlier published_since can help too.',
+      noArticles &&
         narrowing.length > 0 &&
         `Only articles whose journal meets ${LIST.format(narrowing)} were counted, so relaxing ${narrowing.length > 1 ? 'one' : 'it'} can help too.`,
       sampled > 0 &&
@@ -301,6 +321,7 @@ export const findVenuesTool = tool(NAME, {
       cutShort && `Read ${sampled} of the ${reading.count} articles requested before time ran out.`,
       input.cursor &&
         !cached &&
+        !noMatchingJournals &&
         'The sample was read again, so counts can differ from the earlier page.',
     ]);
 
@@ -335,3 +356,29 @@ export const findVenuesTool = tool(NAME, {
     return [{ type: 'text', text: text.join('\n') }];
   },
 });
+
+function institutionNotice(
+  preFilter: InstitutionPreFilter | undefined,
+  filterNames: string,
+  filterCount: number,
+  articleFiltersDropped?: boolean,
+): string | undefined {
+  if (!preFilter) return;
+  const deferredTarget = articleFiltersDropped ? 'the filters were' : 'institution was';
+  switch (preFilter.kind) {
+    case 'applied':
+      return;
+    case 'no_journals':
+      return filterCount === 1
+        ? 'No still-publishing journal in DOAJ meets institution. Accents count in institution, so check the spelling or relax it.'
+        : `No still-publishing journal in DOAJ meets every filter. Relax one of: ${filterNames}.`;
+    case 'overflow':
+      return preFilter.reason === 'journal_cap'
+        ? `${preFilter.matchedJournals} still-publishing journals match the filters (above the 150-journal limit for pre-filtering), so ${deferredTarget} applied after sampling. Use a more specific institution name or add another filter to narrow the sample.`
+        : `${preFilter.matchedJournals} still-publishing ${preFilter.matchedJournals === 1 ? 'journal matches' : 'journals match'} the filters, whose ISSNs do not fit beside topic in one search, so ${deferredTarget} applied after sampling. Use a shorter topic, a more specific institution name, or another filter to narrow the sample.`;
+    case 'incomplete':
+      return `Could not finish listing the matching journals before sampling, so ${deferredTarget} applied after sampling.`;
+    default:
+      return preFilter satisfies never;
+  }
+}

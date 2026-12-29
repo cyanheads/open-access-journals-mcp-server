@@ -21,6 +21,7 @@ import {
   asGiven,
   isSendable,
   longestInput,
+  PAGE_SIZE,
   planSearch,
   type SearchQuery,
 } from '@/services/index-api/paging.js';
@@ -44,6 +45,10 @@ const ISSNS_BESIDE_FILTERS = 20;
 
 /** The order `IndexService.sampleArticles` reads in. */
 const SAMPLE_SORT = 'newest';
+
+/** Most matching still-publishing journals to pre-fetch when `institution` is set (3 pages of 50). */
+const PRELOOKUP_MAX_JOURNALS = 150;
+const PRELOOKUP_MAX_PAGES = PRELOOKUP_MAX_JOURNALS / PAGE_SIZE;
 
 const EXAMPLES_KEPT = 2;
 
@@ -78,9 +83,20 @@ interface SampleRead extends VenueSample {
   cutShort: boolean;
 }
 
+/** How `institution` pre-filtering ran, when `institution` was set. */
+export type InstitutionPreFilter =
+  | { kind: 'applied' }
+  | { kind: 'incomplete' }
+  | { kind: 'no_journals' }
+  | { kind: 'overflow'; matchedJournals: number; reason: 'journal_cap' | 'url_limit' };
+
 export interface VenueSearch extends Omit<SampleRead, 'journals'> {
+  /** True when fallback sampling dropped `filters.articleClauses` because `articles` exceeded the URL limit. */
+  articleFiltersDropped?: boolean;
   /** Inputs whose text or names were searched only as given. Absent when every spelling was. */
   asGivenInputs?: readonly string[];
+  /** How `institution` pre-filtering ran. Absent when `institution` was not set. */
+  institutionPreFilter?: InstitutionPreFilter;
   /** Journals in the sample, before the filters. */
   journalsSeen: number;
   /** Every journal that fits, in order. */
@@ -91,7 +107,7 @@ export interface VenueSearch extends Omit<SampleRead, 'journals'> {
  * Finds every venue in the sample. A sample is kept for later calls only when it
  * was read in full.
  * @throws `query_too_long` before any request when the filters leave no room for
- * the ISSNs, and the lookup's own error when any part of it failed
+ * the ISSNs or the topic cannot fit, and the index error when any request fails
  */
 export async function findVenues(
   { filters, sample, topic }: VenueRequest,
@@ -103,7 +119,159 @@ export async function findVenues(
     stillPublishing(services.now()),
   ]);
   assertRoomForIssns(clauses);
-  const { journals, ...read } = await readSample(articles, sample, services, call);
+  if (!filters.clauses.some(({ input }) => input === 'institution')) {
+    return sampleAndLookup(articles, clauses, filters.liveRowFits, sample, services, call, {
+      asGivenInputs,
+    });
+  }
+
+  const journalFilterInputs = new Set(filters.clauses.map(({ input }) => input));
+  const articleOnlyClauses = articles.clauses.filter(
+    ({ input }) => !journalFilterInputs.has(input),
+  );
+  const articleBase: SearchQuery = {
+    clauses: articleOnlyClauses,
+    ...(articles.text !== undefined && { text: articles.text }),
+  };
+  assertArticleSendable(articleBase);
+  const fallbackArticles = isSendable(planSearch('articles', articles, SAMPLE_SORT))
+    ? articles
+    : articleBase;
+  const articleFiltersDropped = fallbackArticles !== articles;
+
+  const prelookup = await preLookupJournals(clauses, services.index, call);
+  switch (prelookup.kind) {
+    case 'overflow':
+      return sampleAndLookup(
+        fallbackArticles,
+        clauses,
+        filters.liveRowFits,
+        sample,
+        services,
+        call,
+        {
+          ...(articleFiltersDropped && { articleFiltersDropped: true }),
+          asGivenInputs,
+          institutionPreFilter: {
+            kind: 'overflow',
+            matchedJournals: prelookup.matchedJournals,
+            reason: 'journal_cap',
+          },
+        },
+      );
+    case 'incomplete':
+      return sampleAndLookup(
+        fallbackArticles,
+        clauses,
+        filters.liveRowFits,
+        sample,
+        services,
+        call,
+        {
+          ...(articleFiltersDropped && { articleFiltersDropped: true }),
+          asGivenInputs,
+          institutionPreFilter: { kind: 'incomplete' },
+        },
+      );
+    case 'complete': {
+      const { liveRowFits } = filters;
+      const surviving = liveRowFits
+        ? prelookup.records.filter((record) => liveRowFits(toJournalRow(record)))
+        : prelookup.records;
+      const issns = [...new Set(surviving.flatMap(validRecordIssns))].sort();
+      if (issns.length === 0) {
+        const journalAsGiven = asGivenInputs?.filter((input) => input !== topic.text?.input);
+        return {
+          ...(journalAsGiven && journalAsGiven.length > 0 && { asGivenInputs: journalAsGiven }),
+          cached: false,
+          cutShort: false,
+          institutionPreFilter: { kind: 'no_journals' },
+          journalsSeen: 0,
+          matchingTotal: 0,
+          sampled: 0,
+          venues: [],
+        };
+      }
+      const preFetched = indexByIssn(surviving);
+      const fitted = fitNarrowedArticles(
+        {
+          clauses: [
+            { clause: `${ISSN_FIELD}:(${issns.join(' OR ')})`, input: 'institution' },
+            ...articleOnlyClauses,
+          ],
+          ...(articles.text !== undefined && { text: articles.text }),
+        },
+        asGivenInputs,
+      );
+      // When ISSNs exceed MAX_URL_CHARS even without topic spellings, fall back to a sendable article query while reusing the pre-fetched records.
+      const { journals, ...read } = await readSample(
+        fitted ? fitted.query : fallbackArticles,
+        sample,
+        services,
+        call,
+        false,
+      );
+      const usedAsGiven = fitted ? fitted.asGivenInputs : asGivenInputs;
+      const institutionPreFilter: InstitutionPreFilter = fitted
+        ? { kind: 'applied' }
+        : { kind: 'overflow', matchedJournals: surviving.length, reason: 'url_limit' };
+      return {
+        ...read,
+        ...(!fitted && articleFiltersDropped && { articleFiltersDropped: true }),
+        ...(usedAsGiven !== undefined && { asGivenInputs: usedAsGiven }),
+        institutionPreFilter,
+        journalsSeen: journals.length,
+        venues: joinVenues(journals, preFetched, filters.liveRowFits),
+      };
+    }
+    default:
+      return prelookup satisfies never;
+  }
+}
+
+type PreLookupOutcome =
+  | { kind: 'complete'; records: JournalRecord[] }
+  | { kind: 'incomplete' }
+  | { kind: 'overflow'; matchedJournals: number };
+
+async function preLookupJournals(
+  clauses: readonly QueryClause[],
+  index: IndexService,
+  call: IndexCall,
+): Promise<PreLookupOutcome> {
+  const plan = planSearch('journals', { clauses }, 'id');
+  const first = await index.search(plan, { limit: PAGE_SIZE }, call);
+  if (first.total > PRELOOKUP_MAX_JOURNALS) {
+    return { kind: 'overflow', matchedJournals: first.total };
+  }
+  const records = [...first.records];
+  let page = first;
+  for (let read = 1; read < PRELOOKUP_MAX_PAGES && page.stopped === 'full' && page.next; read++) {
+    page = await index.search(
+      plan,
+      { from: { position: page.next, total: first.total }, limit: PAGE_SIZE },
+      call,
+    );
+    records.push(...page.records);
+  }
+  if (page.stopped !== 'end') return { kind: 'incomplete' };
+  return { kind: 'complete', records };
+}
+
+async function sampleAndLookup(
+  articles: SearchQuery,
+  clauses: readonly QueryClause[],
+  liveRowFits: PolicyFilters['liveRowFits'],
+  sample: number,
+  services: VenueServices,
+  call: IndexCall,
+  meta: {
+    articleFiltersDropped?: boolean | undefined;
+    asGivenInputs?: readonly string[] | undefined;
+    institutionPreFilter?: InstitutionPreFilter | undefined;
+  },
+): Promise<VenueSearch> {
+  const { journals, ...read } = await readSample(articles, sample, services, call, true);
   const { failure, found } = await services.index.findJournalsByIssn(
     journals.flatMap(({ issns }) => issns),
     call,
@@ -113,10 +281,55 @@ export async function findVenues(
   if (failure) throw failure;
   return {
     ...read,
-    ...(asGivenInputs !== undefined && { asGivenInputs }),
+    ...(meta.articleFiltersDropped && { articleFiltersDropped: true }),
+    ...(meta.asGivenInputs !== undefined && { asGivenInputs: meta.asGivenInputs }),
+    ...(meta.institutionPreFilter !== undefined && {
+      institutionPreFilter: meta.institutionPreFilter,
+    }),
     journalsSeen: journals.length,
-    venues: joinVenues(journals, found, filters.liveRowFits),
+    venues: joinVenues(journals, found, liveRowFits),
   };
+}
+
+function fitNarrowedArticles(
+  narrowed: SearchQuery,
+  asGivenInputs: readonly string[] | undefined,
+): { asGivenInputs?: readonly string[]; query: SearchQuery } | undefined {
+  if (isSendable(planSearch('articles', narrowed, SAMPLE_SORT))) {
+    return { ...(asGivenInputs !== undefined && { asGivenInputs }), query: narrowed };
+  }
+  const withoutTopic = withoutTopicSpellings(narrowed);
+  if (withoutTopic && isSendable(planSearch('articles', withoutTopic.query, SAMPLE_SORT))) {
+    return {
+      asGivenInputs: prependDistinct(asGivenInputs, withoutTopic.input),
+      query: withoutTopic.query,
+    };
+  }
+  return;
+}
+
+function prependDistinct(
+  existing: readonly string[] | undefined,
+  input: string,
+): readonly string[] {
+  if (existing?.includes(input)) return existing;
+  return [input, ...(existing ?? [])];
+}
+
+function validRecordIssns({ bibjson: { eissn, pissn } }: JournalRecord): string[] {
+  return [pissn, eissn].flatMap((issn) => (issn ? (normalizeIssn(issn) ?? []) : []));
+}
+
+function indexByIssn(records: readonly JournalRecord[]): Map<string, JournalRecord[]> {
+  const found = new Map<string, JournalRecord[]>();
+  for (const record of records) {
+    for (const issn of new Set(validRecordIssns(record))) {
+      const holders = found.get(issn);
+      if (holders) holders.push(record);
+      else found.set(issn, [record]);
+    }
+  }
+  return found;
 }
 
 /**
@@ -205,12 +418,16 @@ async function readSample(
   topic: SearchQuery,
   sample: number,
   { index, now, samples }: VenueServices,
-  { ctx }: IndexCall,
+  { ctx, deadline: callLimit }: IndexCall,
+  reserveForLookup: boolean,
 ): Promise<SampleRead> {
   const key = `${sample} ${planSearch('articles', topic, SAMPLE_SORT).indexQuery}`;
   const kept = samples.get(key);
   if (kept) return { ...kept, cached: true, cutShort: false };
-  const deadline = callDeadline(ctx, now, SAMPLING_BUDGET_MS);
+  const samplingLimit = callDeadline(ctx, now, SAMPLING_BUDGET_MS);
+  const deadline = reserveForLookup
+    ? { remainingMs: () => Math.min(callLimit.remainingMs(), samplingLimit.remainingMs()) }
+    : callLimit;
   const { cutShort, records, total } = await index.sampleArticles(topic, sample, { ctx, deadline });
   const read: VenueSample = {
     journals: groupByJournal(records.map((record) => toArticleRow(record))),
@@ -219,6 +436,15 @@ async function readSample(
   };
   if (!cutShort) samples.set(key, read);
   return { ...read, cached: false, cutShort };
+}
+
+function assertArticleSendable(query: SearchQuery): void {
+  if (isSendable(planSearch('articles', query, SAMPLE_SORT))) return;
+  const input = longestInput(query);
+  throw validationError(
+    `The query is longer than DOAJ accepts.${input ? ` Its longest part comes from ${input}.` : ''}`,
+    { ...(input && { input }), reason: 'query_too_long' },
+  );
 }
 
 /** Leaves out journals that have stopped. One with a later end date still takes papers. */
@@ -312,12 +538,8 @@ export function joinVenues(
   ])
     .flatMap((members) => {
       const row = members.find((member) => member.row)?.row;
-      return row
-        ? toVenue(
-            row,
-            members.flatMap(({ share }) => share ?? []),
-          )
-        : [];
+      const shares = members.flatMap(({ share }) => share ?? []);
+      return row && shares.length > 0 ? toVenue(row, shares) : [];
     })
     .sort(byStanding);
 }

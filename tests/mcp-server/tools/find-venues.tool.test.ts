@@ -118,6 +118,18 @@ describe('what every live search promises', () => {
     expect(topicDesc).toContain('saude OR saúde');
   });
 
+  it('describes institution pre-filtering and overflow fallback on sample and matching_total', () => {
+    const sampleDesc = findVenuesTool.input.shape.sample.description ?? '';
+    const matchingDesc = findVenuesTool.enrichment?.matching_total.description ?? '';
+    expect(sampleDesc).toContain('country, language, publisher, and subject');
+    expect(sampleDesc).toContain('institution');
+    expect(sampleDesc).toContain('150');
+    expect(sampleDesc).toContain('The other filters drop journals afterward');
+    expect(matchingDesc).toContain('country, language, publisher, or subject');
+    expect(matchingDesc).toContain('institution');
+    expect(matchingDesc).toContain('150');
+  });
+
   it('reports non-retryable record_too_large when a single article exceeds 16 MB', async () => {
     serve({}, oversizedResponse);
     const failure = await tools.askFailing(findVenuesTool, { sample: 1, topic: 'reef' });
@@ -366,7 +378,7 @@ describe('journals that are left out', () => {
     expect(charge.data).not.toHaveProperty('notice');
   });
 
-  it('apply institution post-sample on the journal lookup and reject punctuation-only institution', async () => {
+  it('pre-filters institution via journals before sampling and rejects punctuation-only institution', async () => {
     const index = serve({
       articles,
       journals: [
@@ -378,13 +390,17 @@ describe('journals that are left out', () => {
     expect(titlesOf(answer)).toEqual(['CAS Journal']);
     expect(answer.data).toMatchObject({
       filters_applied: { institution: ['Chinese Academy of Sciences'] },
-      journals_seen: 4,
+      journals_seen: 1,
+      matching_total: 1,
+      sampled: 1,
       total: 1,
     });
-    const articleQuery = index.seen.find(({ target }) => target === 'articles')?.query ?? '';
-    const journalQuery = index.seen.find(({ target }) => target === 'journals')?.query ?? '';
-    expect(articleQuery).not.toContain('institution');
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals', 'articles']);
+    const journalQuery = index.seen[0]?.query ?? '';
+    const articleQuery = index.seen[1]?.query ?? '';
     expect(journalQuery).toContain('bibjson.institution.name:("Chinese Academy of Sciences")');
+    expect(articleQuery).toContain(`index.issn.exact:(${ONE})`);
+    expect(articleQuery).not.toContain('institution');
 
     const sent = tools.upstream.calls.length;
     const failed = await tools.askFailing(findVenuesTool, { institution: '---', topic: 'reef' });
@@ -844,5 +860,429 @@ describe('notices', () => {
     expect(data.notice).toBe(
       'Wildcards (* and ?) in publisher and institution were ignored. Only whole words match there.',
     );
+  });
+});
+
+describe('institution pre-filtering (#40)', () => {
+  it('finds institution venues pushed out of the worldwide sample, with zero post-sample lookups', async () => {
+    const index = serve({
+      articles: [
+        ...papers(20, '2026-12', TWO),
+        paperIn(
+          { country: 'BR', issns: ['2447-7117'], publisher: 'Universidade de São Paulo' },
+          'Piano teaching in non-formal contexts',
+          '2025-03',
+        ),
+        paperIn(
+          { country: 'GB', issns: ['1809-2276', '2177-8736'], publisher: 'Emerald Publishing' },
+          'AI in higher education',
+          '2025-02',
+        ),
+      ],
+      journals: [
+        journal('Revista da Tulha', '2447-7117', {
+          institution: { name: 'Universidade de São Paulo' },
+          publisher: { country: 'BR', name: 'Universidade de São Paulo' },
+        }),
+        journal('REGE Revista de Gestão', '2177-8736', {
+          institution: { name: 'Universidade de São Paulo' },
+          pissn: '1809-2276',
+          publisher: { country: 'GB', name: 'Emerald Publishing' },
+        }),
+        journal('Significação', '2316-7114', {
+          institution: { name: 'Universidade de São Paulo' },
+          pissn: '1516-4330',
+          publisher: { country: 'BR', name: 'Universidade de São Paulo' },
+        }),
+        journal('Worldwide Journal', TWO),
+      ],
+    });
+    const answer = await find({ institution: 'Universidade de São Paulo', sample: 10 });
+    expect(titlesOf(answer)).toEqual(['Revista da Tulha', 'REGE Revista de Gestão']);
+    expect(answer.data).toMatchObject({
+      filters_applied: { institution: ['Universidade de São Paulo'] },
+      journals_seen: 2,
+      matching_total: 2,
+      sampled: 2,
+      total: 2,
+    });
+    expect(answer.data).not.toHaveProperty('notice');
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals', 'articles']);
+    expect(index.seen[1]?.query).toContain(
+      'index.issn.exact:(1516-4330 OR 1809-2276 OR 2177-8736 OR 2316-7114 OR 2447-7117)',
+    );
+  });
+
+  it('short-circuits with 1 journal request and a zero-matching-journals notice when no journal matches', async () => {
+    const index = serve({
+      articles: [paper('one', '2026-05', ONE)],
+      journals: [
+        journal('USP Journal', ONE, { institution: { name: 'Universidade de São Paulo' } }),
+      ],
+    });
+    const { data, text } = await find({ institution: 'Nonexistent Fictional Society 99999' });
+    expect(data).toMatchObject({
+      journals_seen: 0,
+      matching_total: 0,
+      sampled: 0,
+      total: 0,
+      venues: [],
+    });
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals']);
+    expect(data.notice).toBe(
+      'No still-publishing journal in DOAJ meets institution. Accents count in institution, so check the spelling or relax it.',
+    );
+    expect(text).toContain(data.notice ?? '');
+  });
+
+  it('names all active filters on zero-matching-journals, including after max_apc local filtering', async () => {
+    const index = serve({
+      articles: [paper('one', '2026-05', ONE)],
+      journals: [
+        journal('Expensive USP', ONE, {
+          ...charging([900, 'USD'], [400, 'EUR']),
+          institution: { name: 'Universidade de São Paulo' },
+        }),
+      ],
+    });
+
+    const multi = await find({ fees: 'none', institution: 'Universidade de São Paulo' });
+    expect(multi.data).toMatchObject({
+      journals_seen: 0,
+      matching_total: 0,
+      notice:
+        'No still-publishing journal in DOAJ meets every filter. Relax one of: fees, institution.',
+      sampled: 0,
+      total: 0,
+      venues: [],
+    });
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals']);
+    expect(multi.text).toContain('Relax one of: fees, institution.');
+
+    index.seen.length = 0;
+    const apcFiltered = await find({ max_apc: 500, institution: 'Universidade de São Paulo' });
+    expect(apcFiltered.data).toMatchObject({
+      journals_seen: 0,
+      matching_total: 0,
+      notice: `${NO_APC_KEPT} No still-publishing journal in DOAJ meets every filter. Relax one of: max_apc, institution.`,
+      sampled: 0,
+      total: 0,
+      venues: [],
+    });
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals']);
+  });
+
+  it('lists all narrowing journal filters when pre-fetched journals have zero matching articles', async () => {
+    const index = serve({
+      articles: [paper('reef article', '2026-05', ONE)],
+      journals: [
+        journal('USP Journal', ONE, {
+          apc: { has_apc: false },
+          institution: { name: 'Universidade de São Paulo' },
+          other_charges: { has_other_charges: false },
+        }),
+      ],
+    });
+
+    const single = await find({
+      institution: 'Universidade de São Paulo',
+      topic: 'quantum',
+    });
+    expect(single.data).toMatchObject({
+      journals_seen: 0,
+      matching_total: 0,
+      notice:
+        'Drop a word, or join alternatives and plurals with OR. Only articles whose journal meets institution were counted, so relaxing it can help too.',
+      sampled: 0,
+      total: 0,
+      venues: [],
+    });
+    expect(single.data.notice).not.toContain('No article matches every word');
+    expect(single.text).toContain(single.data.notice ?? '');
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals', 'articles']);
+
+    const combined = await find({
+      fees: 'none',
+      institution: 'Universidade de São Paulo',
+      published_since: '2026-06-01',
+      topic: 'quantum',
+    });
+    expect(combined.data.notice).toBe(
+      'Drop a word, or join alternatives and plurals with OR. An earlier published_since can help too. Only articles whose journal meets fees and institution were counted, so relaxing one can help too.',
+    );
+  });
+
+  it('emits an overflow notice naming the matched count and falls back when >150 journals match', async () => {
+    const journals = Array.from({ length: 152 }, (_, i) =>
+      journal(`University Journal ${i}`, issnOf(5_000 + i), {
+        institution: { name: 'University' },
+      }),
+    );
+    const index = serve({
+      articles: [
+        paper('uni paper', '2026-05', issnOf(5_000)),
+        paper('other paper', '2026-06', TWO),
+      ],
+      journals,
+    });
+
+    const answer = await find({ institution: 'University', sample: 50 });
+    expect(titlesOf(answer)).toEqual(['University Journal 0']);
+    expect(answer.data).toMatchObject({
+      journals_seen: 2,
+      matching_total: 2,
+      notice:
+        '152 still-publishing journals match the filters (above the 150-journal limit for pre-filtering), so institution was applied after sampling. Use a more specific institution name or add another filter to narrow the sample.',
+      sampled: 2,
+      total: 1,
+    });
+    expect(answer.text).toContain('152 still-publishing journals match the filters');
+    // 1 journal request stops immediately on total 152 > 150, then post-sample flow.
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals', 'articles', 'journals']);
+  });
+
+  it('emits a url_limit overflow notice and skips post-sample lookup when <=150 journals exceed URL length', async () => {
+    // 140 dual-ISSN journals = 280 ISSNs > 4,097 chars.
+    const journals = Array.from({ length: 140 }, (_, i) =>
+      journal(`Consortium Journal ${i}`, issnOf(6_000 + i * 2), {
+        institution: { name: 'Dense Consortium' },
+        pissn: issnOf(6_000 + i * 2 + 1),
+      }),
+    );
+    const index = serve({
+      articles: [paper('hit', '2026-05', issnOf(6_000)), paper('miss', '2026-06', TWO)],
+      journals,
+    });
+
+    const answer = await find({ institution: 'Dense Consortium', sample: 50 });
+    expect(titlesOf(answer)).toEqual(['Consortium Journal 0']);
+    expect(answer.data).toMatchObject({
+      journals_seen: 2,
+      notice:
+        '140 still-publishing journals match the filters, whose ISSNs do not fit beside topic in one search, so institution was applied after sampling. Use a shorter topic, a more specific institution name, or another filter to narrow the sample.',
+      total: 1,
+    });
+    expect(answer.text).toContain('140 still-publishing journals match the filters');
+    // 3 journal pre-lookup pages + 1 fallback article search + 0 post-sample lookups.
+    expect(index.seen.map(({ target }) => target)).toEqual([
+      'journals',
+      'journals',
+      'journals',
+      'articles',
+    ]);
+  });
+
+  it('applies combined institution + subject + country + language + publisher + fees + published_since filters', async () => {
+    tools.serveFiles();
+    const index = serve({
+      articles: [
+        filedUnder(
+          paperIn(
+            { country: 'BR', issns: [ONE], language: ['PT'], publisher: 'USP Press' },
+            'in range',
+            '2026-05',
+          ),
+          'Q',
+          'QH1-278.5',
+        ),
+        filedUnder(
+          paperIn(
+            { country: 'BR', issns: [ONE], language: ['PT'], publisher: 'USP Press' },
+            'too old',
+            '2024-01',
+          ),
+          'Q',
+          'QH1-278.5',
+        ),
+      ],
+      journals: [
+        filedUnder(
+          journal('USP Science', ONE, {
+            apc: { has_apc: false },
+            institution: { name: 'Universidade de São Paulo' },
+            language: ['PT'],
+            other_charges: { has_other_charges: false },
+            publisher: { country: 'BR', name: 'USP Press' },
+          }),
+          'Q',
+          'QH1-278.5',
+        ),
+      ],
+    });
+
+    const answer = await find({
+      country: 'BR',
+      fees: 'none',
+      institution: 'Universidade de São Paulo',
+      language: 'Portuguese',
+      published_since: '2025-01-01',
+      publisher: 'USP Press',
+      subject: 'Science',
+    });
+    expect(titlesOf(answer)).toEqual(['USP Science']);
+    expect(examplesOf(answer)).toEqual(['in range']);
+    expect(answer.data).toMatchObject({
+      journals_seen: 1,
+      matching_total: 1,
+      sampled: 1,
+      total: 1,
+    });
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals', 'articles']);
+    expect(index.seen[1]?.query).toContain(`index.issn.exact:(${ONE})`);
+    expect(index.seen[1]?.query).toContain('index.date:[2025-01-01 TO 2100-01-01]');
+    expect(index.seen[1]?.query).not.toContain('index.schema_codes_tree.exact');
+    expect(index.seen[1]?.query).not.toContain('bibjson.journal.country');
+  });
+
+  it('reuses the 15-minute VenueSample cache on cursor page 2 with zero article requests', async () => {
+    const issns = Array.from({ length: 6 }, (_, i) => issnOf(7_000 + i));
+    const index = serve({
+      articles: issns.flatMap((issn, i) => papers(6 - i, '2026-01', issn)),
+      journals: issns.map((issn, i) =>
+        journal(`Inst Journal ${i + 1}`, issn, {
+          institution: { name: 'Cached Society' },
+        }),
+      ),
+    });
+
+    const page1 = await find({ institution: 'Cached Society', limit: 2 });
+    expect(titlesOf(page1)).toEqual(['Inst Journal 1', 'Inst Journal 2']);
+    expect(page1.data.next_cursor).toBeDefined();
+    expect(articleRequests(index)).toBe(1);
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals', 'articles']);
+
+    await tools.clock.advance(14 * 60_000);
+    const page2 = await find({
+      cursor: page1.data.next_cursor,
+      institution: 'Cached Society',
+      limit: 2,
+    });
+    expect(titlesOf(page2)).toEqual(['Inst Journal 3', 'Inst Journal 4']);
+    expect(page2.data).not.toHaveProperty('notice');
+    // 1 journal pre-lookup + 0 article requests (cache hit) + 0 post-sample lookups.
+    expect(articleRequests(index)).toBe(1);
+    expect(index.seen.map(({ target }) => target)).toEqual(['journals', 'articles', 'journals']);
+
+    // Past 15 min: cache expired -> re-reads articles and emits reread notice.
+    await tools.clock.advance(15 * 60_000);
+    const page3 = await find({
+      cursor: page2.data.next_cursor,
+      institution: 'Cached Society',
+      limit: 2,
+    });
+    expect(titlesOf(page3)).toEqual(['Inst Journal 5', 'Inst Journal 6']);
+    expect(page3.data.notice).toBe(
+      'The sample was read again, so counts can differ from the earlier page.',
+    );
+    expect(articleRequests(index)).toBe(2);
+
+    // Offset past the end when refreshed sample has fewer venues.
+    index.articles.splice(6); // keep only Inst Journal 1's articles
+    await tools.clock.advance(15 * 60_000);
+    const pastEnd = await find({
+      cursor: page2.data.next_cursor,
+      institution: 'Cached Society',
+      limit: 2,
+    });
+    expect(pastEnd.data).toMatchObject({
+      notice: 'The sample was read again, so counts can differ from the earlier page.',
+      total: 1,
+      venues: [],
+    });
+    expect(pastEnd.data).not.toHaveProperty('next_cursor');
+  });
+
+  it('emits an incomplete notice and falls back when pre-lookup does not finish within 3 pages', async () => {
+    const journals = Array.from({ length: 150 }, (_, i) =>
+      journal(`Growing Journal ${i}`, issnOf(8_000 + i), {
+        institution: { name: 'Growing Society' },
+      }),
+    );
+    let journalPages = 0;
+    const index = serve(
+      {
+        articles: [paper('growing hit', '2026-05', issnOf(8_000))],
+        journals,
+      },
+      (request, dir) => {
+        if (!isArticleSearch(request) && ++journalPages === 3) {
+          // A new journal appears past the 3rd-page ID boundary while paging, leaving page 3 with stopped: 'full'.
+          dir.journals.push({
+            bibjson: {
+              eissn: issnOf(8_200),
+              institution: { name: 'Growing Society' },
+              title: 'Late Arrival Journal',
+            },
+            created_date: '2020-01-01T00:00:00Z',
+            id: 'f'.repeat(32),
+          });
+        }
+        return dir.respond(request);
+      },
+    );
+
+    const answer = await find({ institution: 'Growing Society', sample: 50 });
+    expect(titlesOf(answer)).toEqual(['Growing Journal 0']);
+    expect(answer.data).toMatchObject({
+      notice:
+        'Could not finish listing the matching journals before sampling, so institution was applied after sampling.',
+      total: 1,
+    });
+    expect(answer.text).toContain(
+      'Could not finish listing the matching journals before sampling, so institution was applied after sampling.',
+    );
+    // 3 incomplete pre-lookup pages + 1 fallback article search + 1 post-sample ISSN lookup.
+    expect(index.seen.map(({ target }) => target)).toEqual([
+      'journals',
+      'journals',
+      'journals',
+      'articles',
+      'journals',
+    ]);
+  });
+
+  it('propagates pre-lookup rate_limited errors through the tool contract', async () => {
+    serve({}, () => new Response('', { headers: { 'retry-after': '45' }, status: 429 }));
+    const limited = await tools.askFailing(findVenuesTool, {
+      institution: 'Universidade de São Paulo',
+      topic: 'education',
+    });
+    expectSharedFailure(limited, 'rate_limited');
+    expect(limited.data.retryAfter).toBe(45);
+  });
+
+  it('propagates pre-lookup upstream_unavailable errors through the tool contract', async () => {
+    serve({}, () => new Response('', { status: 503 }));
+    const unavailable = await tools.askFailing(findVenuesTool, {
+      institution: 'Universidade de São Paulo',
+      topic: 'education',
+    });
+    expectSharedFailure(unavailable, 'upstream_unavailable');
+  });
+
+  it('says the filters were applied after sampling and omits article-filter count claims when overflow drops long articleClauses', async () => {
+    const longPublishers = Array.from(
+      { length: 35 },
+      (_, i) => `International Academic Press of Region ${String(i).padStart(2, '0')}`,
+    );
+    const topicText = Array.from({ length: 18 }, (_, i) => `photovoltaic${i}`).join(' ');
+    const journals = Array.from({ length: 155 }, (_, i) =>
+      journal(`Overflow Press Journal ${i}`, issnOf(9_500 + i), {
+        institution: { name: 'Universidade de São Paulo' },
+        publisher: { name: longPublishers[0] },
+      }),
+    );
+    serve({ articles: [], journals });
+
+    const answer = await find({
+      institution: 'Universidade de São Paulo',
+      publisher: longPublishers,
+      sample: 50,
+      topic: topicText,
+    });
+    expect(answer.data).toMatchObject({ matching_total: 0, total: 0, venues: [] });
+    expect(answer.data.notice).toContain('so the filters were applied after sampling.');
+    expect(answer.data.notice).not.toContain('Only articles whose journal meets');
+    expect(answer.text).toContain('so the filters were applied after sampling.');
   });
 });
