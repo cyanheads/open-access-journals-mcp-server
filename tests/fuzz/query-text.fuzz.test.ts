@@ -4,7 +4,7 @@
  * @module tests/fuzz/query-text.fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   withApostropheSpellings,
@@ -135,8 +135,8 @@ function expectedReading(
 }
 
 describe('any text as a query', () => {
-  it('has balanced quotes and parentheses, and no operator of the caller’s', () => {
-    fc.assert(
+  it('has balanced quotes and parentheses, and no operator of the caller’s', async () => {
+    await fc.assert(
       fc.property(callerText, target, (text, kind) => {
         const parsed = parseQueryText(text);
         if (!parsed) return;
@@ -166,8 +166,8 @@ describe('any text as a query', () => {
     );
   });
 
-  it('is read back as exactly the terms that were parsed', () => {
-    fc.assert(
+  it('is read back as exactly the terms that were parsed', async () => {
+    await fc.assert(
       fc.property(callerText, target, (text, kind) => {
         const parsed = parseQueryText(text);
         if (!parsed) return;
@@ -184,8 +184,8 @@ describe('any text as a query', () => {
     );
   });
 
-  it('has at least one required term, and a letter or digit in every term', () => {
-    fc.assert(
+  it('has at least one required term, and a letter or digit in every term', async () => {
+    await fc.assert(
       fc.property(callerText, (text) => {
         const parsed = parseQueryText(text);
         if (!parsed) return;
@@ -202,8 +202,8 @@ describe('any text as a query', () => {
     );
   });
 
-  it('becomes a URL that decodes to the same query', () => {
-    fc.assert(
+  it('becomes a URL that decodes to the same query', async () => {
+    await fc.assert(
       fc.property(callerText, (text) => {
         const parsed = parseQueryText(text);
         if (!parsed) return;
@@ -218,8 +218,8 @@ describe('any text as a query', () => {
 });
 
 describe('two ways to write one text', () => {
-  it('are read alike when accents are composed in one and loose in the other', () => {
-    fc.assert(
+  it('are read alike when accents are composed in one and loose in the other', async () => {
+    await fc.assert(
       fc.property(callerText, (text) => {
         expect(parseQueryText(text.normalize('NFD'))).toEqual(
           parseQueryText(text.normalize('NFC')),
@@ -229,14 +229,14 @@ describe('two ways to write one text', () => {
     );
   });
 
-  it('are read alike whatever quotes hold the phrases', () => {
+  it('are read alike whatever quotes hold the phrases', async () => {
     const word = fc.constantFrom('rice', 'blast', 'OR', 'NOT', 'and', 'l’eau', '(', '5', 'título');
     const phraseWords = fc.array(word, { maxLength: 4, minLength: 1 });
     const pair = fc.constantFrom('“”', '„“', '„‟', '””', '«»', '»«', '＂＂', '“»');
     const parts = fc.array(fc.oneof(word, fc.record({ pair, words: phraseWords })), {
       maxLength: 8,
     });
-    fc.assert(
+    await fc.assert(
       fc.property(parts, (items) => {
         const written = (quotesOf: (pair: string) => string) =>
           items
@@ -256,11 +256,11 @@ describe('two ways to write one text', () => {
 });
 
 describe('plain words', () => {
-  it('are all required, in order, as written', () => {
+  it('are all required, in order, as written', async () => {
     const word = fc
       .stringMatching(/^[b-z]{4,9}$/)
       .filter((text) => !['from', 'with'].includes(text));
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(word, { maxLength: 8, minLength: 1 }), (words) => {
         expect(parseQueryText(words.join(' '))).toMatchObject({
           excluded: [],
@@ -273,8 +273,8 @@ describe('plain words', () => {
 });
 
 describe('any text as one phrase', () => {
-  it('is read back as the same text, without what can not be sent', () => {
-    fc.assert(
+  it('is read back as the same text, without what can not be sent', async () => {
+    await fc.assert(
       fc.property(callerText, (text) => {
         expect(readLucene(`f:${phrase(text)}`)).toEqual({
           field: 'f',

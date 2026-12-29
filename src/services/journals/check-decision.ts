@@ -60,6 +60,12 @@ export interface Evidence {
   journalWithdrawals: readonly ChangeEntry[];
   /** Listed journals holding one of `issns`. */
   listed: readonly JournalRecord[];
+  /**
+   * Unsuperseded withdrawals under a title that a title-only entry's matched
+   * journal was later re-added under (sharing another ISSN), excluding entries
+   * whose ISSN is listed live.
+   */
+  readdedTitleWithdrawals?: readonly ChangeEntry[];
   /** Keys of the titles that `forIssns` records. */
   recordedTitles: ReadonlySet<string>;
   /** Listed journals outside `listed` that go, or went, by one of the entry's titles, given or recorded. */
@@ -72,12 +78,14 @@ export interface Evidence {
   titleAdditions: readonly ChangeEntry[];
   /**
    * Extra rows from the logs and journal file sharing a normalized ISSN with
-   * `forTitle` or `titleWithdrawals` under other titles, for candidate merging.
+   * `forTitle` or `titleWithdrawals` under other titles, for candidate merging
+   * and title-only addition and superseding lookups.
    */
   titleCandidateHistory?: RecordedRows;
   /**
-   * Withdrawals under one of the entry's titles that share no ISSN with the
-   * entry, `listed`, or `sameTitle`. Newest first.
+   * Withdrawals under one of the entry's titles (plus unsuperseded cross-title
+   * withdrawals sharing an ISSN for title-only entries) that share no ISSN with
+   * the entry, `listed`, or `sameTitle`. Newest first.
    */
   titleWithdrawals: readonly ChangeEntry[];
   unread: readonly HistorySource[];
@@ -242,7 +250,7 @@ function decideByIssn(evidence: Evidence): Decision {
 
 function decideByTitle(evidence: Evidence, givenTitle: string): Decision {
   const { forTitle, sameTitle, successors, titleWithdrawals, unread } = evidence;
-  const withdrawn = groupByIssn(logRows(titleWithdrawals));
+  const withdrawn = groupByIssn(titleWithdrawals.map(toHistoryRow));
   if (sameTitle.length + withdrawn.length > 1) {
     const additions: RecordedRows = {
       added: forTitle.added,
@@ -254,7 +262,9 @@ function decideByTitle(evidence: Evidence, givenTitle: string): Decision {
       candidates: [
         ...sameTitle.map(listedCandidate),
         ...withdrawn.map((rows) =>
-          unlistedCandidate(expandGroupRows(rows, additions, evidence.titleCandidateHistory)),
+          unlistedCandidate(
+            expandGroupRows(rows, additions, evidence.titleCandidateHistory, givenTitle),
+          ),
         ),
       ],
       unchecked: unread,
@@ -271,19 +281,117 @@ function decideByTitle(evidence: Evidence, givenTitle: string): Decision {
     };
   }
 
-  const known = { ...addedOn(forTitle), unchecked: unread, withdrawals: titleWithdrawals };
+  const history = matchedTitleHistory(forTitle, titleWithdrawals, evidence.titleCandidateHistory);
+  const known = { ...addedOn(history), unchecked: unread, withdrawals: titleWithdrawals };
   if (successors.length > 0) {
     return { finding: 'title_continued', ...known, ...journalOrCandidates(successors) };
   }
+  const lastListed = lastKnownListed(history, evidence.snapshotDate);
   const [newest] = titleWithdrawals;
-  if (newest && !isSuperseded(newest, lastKnownListed(forTitle, evidence.snapshotDate))) {
+  if (newest && !isSuperseded(newest, lastListed)) {
     return { finding: 'title_withdrawn', ...known };
+  }
+  const underReadded = postReadditionWithdrawals(
+    forTitle,
+    titleWithdrawals,
+    history,
+    evidence.readdedTitleWithdrawals,
+    lastListed,
+    evidence.snapshotDate,
+    givenTitle,
+  );
+  if (underReadded.length > 0) {
+    return {
+      finding: 'title_withdrawn',
+      ...known,
+      withdrawals: newestFirst([...titleWithdrawals, ...underReadded]),
+    };
   }
   if (unread.length > 0) return { finding: 'source_unread', ...known };
   if (newest || forTitle.added.length > 0 || forTitle.snapshot.length > 0) {
     return { finding: 'title_removed', ...known };
   }
   return { finding: 'title_unknown' };
+}
+
+/**
+ * Unsuperseded withdrawals under a title that the single matched journal was
+ * later re-added under (e.g. re-added on its print ISSN under a new title and
+ * later withdrawn on its electronic ISSN). Requires a single journal match on
+ * both the queried title and the re-added title's withdrawals.
+ */
+function postReadditionWithdrawals(
+  forTitle: RecordedRows,
+  titleWithdrawals: readonly ChangeEntry[],
+  history: RecordedRows,
+  candidates: readonly ChangeEntry[] | undefined,
+  lastListed: string,
+  snapshotDate: string | undefined,
+  givenTitle: string,
+): readonly ChangeEntry[] {
+  if (!candidates || candidates.length === 0 || !lastListed) return [];
+  const [newest] = titleWithdrawals;
+  if (!newest && groupByIssn([...forTitle.added, ...forTitle.snapshot]).length !== 1) return [];
+  const readdedTitles = new Set<string>();
+  for (const row of history.added) {
+    if (!row.date || (newest && row.date <= newest.orderDate)) continue;
+    const key = titleKey(row.title ?? '');
+    if (key && key !== givenTitle) readdedTitles.add(key);
+  }
+  if (snapshotDate && (!newest || snapshotDate > newest.orderDate)) {
+    for (const row of history.snapshot) {
+      for (const title of [row.title, row.alternativeTitle ?? '']) {
+        const key = titleKey(title);
+        if (key && key !== givenTitle) readdedTitles.add(key);
+      }
+    }
+  }
+  if (readdedTitles.size === 0) return [];
+  const matched = candidates.filter(
+    (entry) => readdedTitles.has(titleKey(entry.title ?? '')) && !isSuperseded(entry, lastListed),
+  );
+  return matched.length > 0 && groupByIssn(matched).length === 1 ? matched : [];
+}
+
+/**
+ * Combines `forTitle` with cross-title `added` and `snapshot` rows in `extra`
+ * reachable by normalized ISSN from the single matched journal. Scoped strictly
+ * to that journal's ISSNs so unrelated journals in `extra` cannot bleed dates.
+ */
+function matchedTitleHistory(
+  forTitle: RecordedRows,
+  titleWithdrawals: readonly ChangeEntry[],
+  extra: RecordedRows | undefined,
+): RecordedRows {
+  if (!extra) return forTitle;
+  let seedRows: readonly { issns: readonly string[] }[];
+  if (titleWithdrawals.length > 0) {
+    seedRows = titleWithdrawals;
+  } else {
+    const listedRows = [...forTitle.added, ...forTitle.snapshot];
+    if (groupByIssn(listedRows).length !== 1) return forTitle;
+    seedRows = listedRows;
+  }
+  const seedIssns = new Set(seedRows.flatMap((row) => validIssnsOf(row.issns)));
+  if (seedIssns.size === 0) return forTitle;
+  // Absorb bridging ISSNs from `forTitle` first (e.g. a `[P, E]` addition bridging a `[P]` withdrawal to an `[E]` cross-title re-addition).
+  if (titleWithdrawals.length > 0) {
+    collectReachable(seedIssns, {
+      added: forTitle.added,
+      snapshot: forTitle.snapshot,
+      withdrawn: [],
+    });
+  }
+  const matched = collectReachable(seedIssns, extra, {
+    added: new Set(forTitle.added),
+    snapshot: new Set(forTitle.snapshot),
+  });
+  if (matched.added.length === 0 && matched.snapshot.length === 0) return forTitle;
+  return {
+    added: [...forTitle.added, ...matched.added],
+    snapshot: [...forTitle.snapshot, ...matched.snapshot],
+    withdrawn: forTitle.withdrawn,
+  };
 }
 
 /** Whether a successor could still change the answer, which one listed journal, or several candidates, would settle. */
@@ -311,14 +419,17 @@ function journalOrCandidates(
  * day of a journal file that holds it. Empty when there is none. An addition
  * whose date can't be read is too weak to overrule a dated withdrawal.
  */
-function lastKnownListed({ added, snapshot }: RecordedRows, snapshotDate: string | undefined) {
+export function lastKnownListed(
+  { added, snapshot }: RecordedRows,
+  snapshotDate: string | undefined,
+): string {
   const days = added.flatMap((entry) => entry.date ?? []);
   if (snapshot.length > 0 && snapshotDate) days.push(snapshotDate);
   return newestDay(days) ?? '';
 }
 
 /** A journal listed again after a withdrawal left for some later reason. The same day is not later. */
-function isSuperseded(withdrawal: ChangeEntry, lastListed: string): boolean {
+export function isSuperseded(withdrawal: ChangeEntry, lastListed: string): boolean {
   return lastListed > withdrawal.orderDate;
 }
 
@@ -389,11 +500,6 @@ function toHistoryRow({ change, date, issns, title }: ChangeEntry): HistoryRow {
 /** For entries found by their title. One without a title can't name a candidate. */
 function logRows(entries: readonly ChangeEntry[]): HistoryRow[] {
   return entries.filter((entry) => entry.title).map(toHistoryRow);
-}
-
-/** Cross-title log entries attached by ISSN to a titled seed row; a blank title still contributes dates and ISSNs. */
-function extraLogRows(entries: readonly ChangeEntry[]): HistoryRow[] {
-  return entries.map(toHistoryRow);
 }
 
 function snapshotRow({
@@ -489,8 +595,8 @@ function expandCandidateRows(seed: RecordedRows, extra: RecordedRows | undefined
     ...matchedExtra.snapshot.map(snapshotRow),
     ...logRows(seed.withdrawn),
     ...logRows(seed.added),
-    ...extraLogRows(matchedExtra.withdrawn),
-    ...extraLogRows(matchedExtra.added),
+    ...matchedExtra.withdrawn.map(toHistoryRow),
+    ...matchedExtra.added.map(toHistoryRow),
   ];
 }
 
@@ -499,9 +605,18 @@ function expandGroupRows(
   group: readonly [HistoryRow, ...HistoryRow[]],
   additions: RecordedRows,
   extra: RecordedRows | undefined,
+  givenTitle: string,
 ): [HistoryRow, ...HistoryRow[]] {
+  const matchedGroup: HistoryRow[] = [];
+  const otherGroup: HistoryRow[] = [];
+  for (const row of group) {
+    if (row.title && titleKey(row.title) === givenTitle) matchedGroup.push(row);
+    else otherGroup.push(row);
+  }
   const seedIssns = new Set(group.flatMap((row) => validIssnsOf(row.issns)));
-  if (seedIssns.size === 0) return [...group];
+  if (seedIssns.size === 0) {
+    return [...matchedGroup, ...otherGroup] as [HistoryRow, ...HistoryRow[]];
+  }
   const matchedAdditions = collectReachable(seedIssns, additions);
   const excludeMatched = {
     added: new Set(matchedAdditions.added),
@@ -514,11 +629,12 @@ function expandGroupRows(
     ...matchedAdditions.snapshot.map(snapshotRow),
     ...moreAdditions.snapshot.map(snapshotRow),
     ...matchedExtra.snapshot.map(snapshotRow),
-    ...group,
+    ...matchedGroup,
     ...logRows(matchedAdditions.added),
     ...logRows(moreAdditions.added),
-    ...extraLogRows(matchedExtra.withdrawn),
-    ...extraLogRows(matchedExtra.added),
+    ...otherGroup,
+    ...matchedExtra.withdrawn.map(toHistoryRow),
+    ...matchedExtra.added.map(toHistoryRow),
   ];
   return combined as [HistoryRow, ...HistoryRow[]];
 }
@@ -543,7 +659,7 @@ function mergedCandidate(rows: readonly [HistoryRow, ...HistoryRow[]]): Candidat
   const [publisher, ...others] = new Set(rows.flatMap((row) => row.publisher ?? []));
   const [homepage, ...otherHomepages] = new Set(rows.flatMap((row) => row.homepage ?? []));
   return {
-    title: rows[0].title,
+    title: rows.find((row) => row.title)?.title ?? '',
     ...(alternative && { alternative_title: alternative }),
     issns: [...new Set(rows.flatMap((row) => row.issns))],
     ...(publisher && others.length === 0 && { publisher }),

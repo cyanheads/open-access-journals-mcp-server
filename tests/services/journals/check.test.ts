@@ -1668,4 +1668,744 @@ describe('narrow similar titles on not_listed (#20), cross-title history (#24), 
       expect(result).not.toHaveProperty('candidates_total');
     }
   });
+
+  it('#38 characterization: keeps superseded cross-title withdrawals and live journals stable on title-only lookups', async () => {
+    serve({
+      added: [
+        ['Ciencia Médica', '1817-7433', '9-February-2021'],
+        ['Recherches en didactique des langues et des cultures', '1958-5772', '3-April-2017'],
+        [
+          'Eskişehir Teknik Üniversitesi Bilim ve Teknoloji Dergisi C - Yaşam Bilimleri ve Biyoteknoloji',
+          '2667-4203',
+          '14-December-2026',
+        ],
+        ['Edukasi: Jurnal Pendidikan Islam', '2407-3717', '5-December-2023'],
+        ['Security issues', '2409-7543', '14-May-2019'],
+      ],
+      journalFile: [
+        {
+          'Added on Date': '2017-04-03T15:36:43Z',
+          'Alternative title':
+            "Recherches en didactique des langues et des cultures. Les cahiers de l'Acedle",
+          'Journal EISSN (online version)': '2606-2534',
+          'Journal title': 'Recherches en didactique des langues et des cultures',
+          'Journal URL': 'https://journals.openedition.org/rdlc/',
+          Publisher: 'ACEDLE',
+        },
+      ],
+      listed: [
+        listedJournal(
+          'Recherches en didactique des langues et des cultures',
+          {
+            alternative_title:
+              "Recherches en didactique des langues et des cultures. Les cahiers de l'Acedle",
+            eissn: '2606-2534',
+            publisher: { name: 'ACEDLE' },
+            replaces: ['1958-5772'],
+          },
+          '2017-04-03T15:36:43Z',
+        ),
+        listedJournal(
+          'Eskişehir Teknik Üniversitesi Bilim ve Teknoloji Dergisi C - Yaşam Bilimleri ve Biyoteknoloji',
+          { eissn: '2667-4203' },
+          '2026-12-14T13:20:59Z',
+        ),
+      ],
+      withdrawn: [
+        [
+          'Ciencia Médica',
+          '2220-2234',
+          '19-November-2023',
+          'Journal not adhering to Best practice',
+        ],
+        [
+          'Revista Científica Ciencia Médica',
+          '1817-7433',
+          '22-May-2017',
+          'Journal not adhering to Best Practice',
+        ],
+        [
+          "Recherches en Didactique des Langues et Cultures : les Cahiers de l'acedle",
+          '1958-5772',
+          '9-May-2016',
+          'the publisher failed to submit a valid reapplication within the given time frame',
+        ],
+        [
+          'Anadolu University Journal of Science and Technology - C Life Sciences and Biotechnology',
+          '2667-4203',
+          '18-February-2024',
+          'Website URL no longer works',
+        ],
+        ['Edukasi', '2407-3717', '22-July-2021', 'Journal not adhering to Best practice'],
+        [
+          'Security issue',
+          '2409-7543',
+          '17-September-2019',
+          'Journal not adhering to Best practice',
+        ],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'Ciencia Médica' },
+      { title: 'Recherches en didactique des langues et des cultures' },
+      {
+        title:
+          'Eskişehir Teknik Üniversitesi Bilim ve Teknoloji Dergisi C - Yaşam Bilimleri ve Biyoteknoloji',
+      },
+      { title: 'Edukasi: Jurnal Pendidikan Islam' },
+      { issns: ['2409-7543'] },
+    ]);
+
+    expect(results[0]).toMatchObject({
+      added_on: '2021-02-09',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2023-11-19', issns: ['2220-2234'], title: 'Ciencia Médica' }],
+    });
+    expect(results[1]).toMatchObject({
+      journal: { title: 'Recherches en didactique des langues et des cultures' },
+      matched_by: 'title',
+      status: 'listed',
+      title_matches: true,
+    });
+    expect(results[2]).toMatchObject({
+      journal: {
+        title:
+          'Eskişehir Teknik Üniversitesi Bilim ve Teknoloji Dergisi C - Yaşam Bilimleri ve Biyoteknoloji',
+      },
+      matched_by: 'title',
+      status: 'listed',
+      title_matches: true,
+      withdrawals: [
+        {
+          date: '2024-02-18',
+          issns: ['2667-4203'],
+          title:
+            'Anadolu University Journal of Science and Technology - C Life Sciences and Biotechnology',
+        },
+      ],
+    });
+    expect(results[3]).toMatchObject({
+      added_on: '2023-12-05',
+      matched_by: 'title',
+      status: 'removed_no_reason',
+    });
+    expect(results[3]).not.toHaveProperty('withdrawals');
+    expect(results[4]).toMatchObject({
+      added_on: '2019-05-14',
+      matched_by: 'issn',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2019-09-17', issns: ['2409-7543'], title: 'Security issue' }],
+    });
+  });
+
+  it('#38: title-only lookup catches unsuperseded cross-title withdrawal and ignores cross-title re-added superseded ones', async () => {
+    serve({
+      added: [
+        ['Security issues', '2409-7543', '14-May-2019'],
+        ['Readded Elsewhere', FIRST, '14-May-2019'],
+        ['Readded Elsewhere Alt', FIRST, '10-January-2020'],
+        ['Same Day Case', SECOND, '1-January-2019'],
+        ['Same Day Case Alt', SECOND, '1-June-2020'],
+      ],
+      withdrawn: [
+        [
+          'Security issue',
+          '2409-7543',
+          '17-September-2019',
+          'Journal not adhering to Best practice',
+        ],
+        ['Readded Elsewhere Alt', FIRST, '17-September-2019', 'Ceased publishing'],
+        ['Same Day Case Alt', SECOND, '1-June-2020', 'Ceased publishing'],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'Security issues' },
+      { title: 'Readded Elsewhere' },
+      { title: 'Same Day Case' },
+    ]);
+
+    expect(results[0]).toMatchObject({
+      added_on: '2019-05-14',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [
+        {
+          date: '2019-09-17',
+          issns: ['2409-7543'],
+          reason: 'Journal not adhering to Best practice',
+          title: 'Security issue',
+        },
+      ],
+    });
+    // Superseded by a later cross-title addition: not pulled into withdrawals, added_on reflects latest addition.
+    expect(results[1]).toMatchObject({
+      added_on: '2020-01-10',
+      matched_by: 'title',
+      status: 'removed_no_reason',
+    });
+    expect(results[1]).not.toHaveProperty('withdrawals');
+    // Same-day cross-title addition does not supersede the cross-title withdrawal.
+    expect(results[2]).toMatchObject({
+      added_on: '2020-06-01',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2020-06-01', issns: [SECOND], title: 'Same Day Case Alt' }],
+    });
+  });
+
+  it('#38: resolves genuine row-12 multi-journal collisions with matched-title precedence and handles blank-title withdrawals', async () => {
+    serve({
+      added: [
+        ['Revista de Humanidades', '2452-445X', '20-April-2026'],
+        ['Revista de Humanidades', '1130-5029', '11-September-2014'],
+        ['Ankara Üniversitesi Tıp Fakültesi Mecmuas', '1307-5608', '28-February-2025'],
+        ['Ankara Üniversitesi Tıp Fakültesi Mecmuas', '0365-8104', '19-July-2019'],
+        ['Blank Title Single', '1444-3775', '10-January-2020'],
+        ['Blank Title Collision', THIRD, '10-January-2020'],
+        ['Blank Title Collision', FOURTH, '1-January-2021'],
+      ],
+      journalFile: [
+        {
+          'Added on Date': '2026-04-20T06:44:20Z',
+          'Journal EISSN (online version)': '2452-445X',
+          'Journal ISSN (print version)': '0717-0491',
+          'Journal title': 'Revista de Humanidades',
+          'Journal URL': 'https://revistahumanidades.unab.cl/',
+          Publisher: 'Universidad Andrés Bello',
+        },
+      ],
+      listed: [
+        listedJournal(
+          'Revista de Humanidades',
+          {
+            eissn: '2452-445X',
+            pissn: '0717-0491',
+            publisher: { name: 'Universidad Andrés Bello' },
+            ref: { journal: 'https://revistahumanidades.unab.cl/' },
+          },
+          '2026-04-20T06:44:20Z',
+        ),
+        listedJournal('Blank Title Collision', { eissn: FOURTH }, '2021-01-01T00:00:00Z'),
+      ],
+      withdrawn: [
+        [
+          'Revista de Humanidade',
+          '1130-5029',
+          '25-May-2025',
+          'Journal not adhering to Best Practice',
+        ],
+        [
+          'Ankara Üniversitesi Tıp Fakültesi Mecmuası',
+          '1307-5608',
+          '15-June-2026',
+          'Journal not adhering to Best practice',
+        ],
+        [
+          'Ankara Üniversitesi Tıp Fakültesi Mecmuas',
+          '0365-8104',
+          '7-June-2021',
+          'Journal not adhering to Best practice',
+        ],
+        // 1444-3775 already has a verbatim blank-title withdrawal row in the sample withdrawn-current sheet.
+        ['', THIRD, '16-May-2026', 'Ceased publishing'],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'Revista de Humanidades' },
+      { title: 'Ankara Üniversitesi Tıp Fakültesi Mecmuas' },
+      { title: 'Blank Title Single' },
+      { title: 'Blank Title Collision' },
+    ]);
+
+    expect(results[0]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2026-04-20',
+          homepage: 'https://revistahumanidades.unab.cl/',
+          issns: ['0717-0491', '2452-445X'],
+          listed_now: true,
+          publisher: 'Universidad Andrés Bello',
+          title: 'Revista de Humanidades',
+        },
+        {
+          added_on: '2014-09-11',
+          issns: ['1130-5029'],
+          listed_now: false,
+          title: 'Revista de Humanidades',
+          withdrawn_on: '2025-05-25',
+        },
+      ],
+      status: 'ambiguous',
+    });
+
+    expect(results[1]).toMatchObject({
+      candidates: [
+        {
+          added_on: '2025-02-28',
+          issns: ['1307-5608'],
+          listed_now: false,
+          title: 'Ankara Üniversitesi Tıp Fakültesi Mecmuas',
+          withdrawn_on: '2026-06-15',
+        },
+        {
+          added_on: '2019-07-19',
+          issns: ['0365-8104'],
+          listed_now: false,
+          title: 'Ankara Üniversitesi Tıp Fakültesi Mecmuas',
+          withdrawn_on: '2021-06-07',
+        },
+      ],
+      status: 'ambiguous',
+    });
+
+    expect(results[2]).toMatchObject({
+      added_on: '2020-01-10',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [
+        {
+          date: '2026-05-16',
+          issns: ['1444-3775'],
+          reason:
+            'Journal has transferred to a new publisher that has not registered with us earlier and/or does not have journals indexed in DOAJ',
+        },
+      ],
+    });
+    expect(results[2]?.withdrawals?.[0]).not.toHaveProperty('title');
+
+    expect(results[3]).toMatchObject({
+      candidates: [
+        { issns: [FOURTH], listed_now: true, title: 'Blank Title Collision' },
+        {
+          added_on: '2020-01-10',
+          issns: [THIRD],
+          listed_now: false,
+          title: 'Blank Title Collision',
+          withdrawn_on: '2026-05-16',
+        },
+      ],
+      status: 'ambiguous',
+    });
+  });
+
+  it('#38: reaches predecessors, false claims, and live records through a second ISSN introduced by a cross-title withdrawal', async () => {
+    const fifth = issnOf(510);
+    const sixth = issnOf(511);
+    const { asked } = serve({
+      added: [
+        ['Integrative Journal of Medical Sciences', FIRST, '27-March-2020'],
+        ['Claimed Cross Title', THIRD, '1-January-2019'],
+        ['Live Second Issn', fifth, '1-January-2018'],
+      ],
+      claims: [['Claimed Cross Title', FOURTH]],
+      listed: [
+        listedJournal(
+          'Successor Medical Journal',
+          { eissn: issnOf(520), replaces: [SECOND] },
+          '2022-01-01T00:00:00Z',
+        ),
+        listedJournal('Renamed Live Journal', { eissn: sixth }, '2022-05-01T00:00:00Z'),
+      ],
+      withdrawn: [
+        [
+          'Integrative Journal of Medical Sciences (old title: International Journal of Medicine and Surgery)',
+          `${FIRST}, ${SECOND}`,
+          '23-December-2020',
+          'Journal not adhering to Best practice',
+        ],
+        ['Claimed Cross Title Old', `${THIRD}, ${FOURTH}`, '1-June-2020', 'Ceased publishing'],
+        ['Live Second Issn Old', `${fifth}, ${sixth}`, '1-June-2019', 'Ceased publishing'],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'Integrative Journal of Medical Sciences' },
+      { title: 'Claimed Cross Title' },
+      { title: 'Live Second Issn' },
+    ]);
+
+    expect(asked('predecessors').flat()).toContain(SECOND);
+    expect(results[0]).toMatchObject({
+      added_on: '2020-03-27',
+      journal: { title: 'Successor Medical Journal' },
+      matched_by: 'predecessor_issn',
+      status: 'continued',
+      withdrawals: [{ date: '2020-12-23', issns: [FIRST, SECOND] }],
+    });
+    expect(results[1]).toMatchObject({
+      added_on: '2019-01-01',
+      false_claim: { issns: [FOURTH], matched_by: 'issn' },
+      matched_by: 'title',
+      status: 'withdrawn',
+    });
+    expect(results[2]).toMatchObject({
+      journal: { title: 'Renamed Live Journal' },
+      matched_by: 'title',
+      status: 'listed',
+      title_matches: false,
+      withdrawals: [{ date: '2019-06-01', issns: [fifth, sixth] }],
+    });
+  });
+
+  it('#38: handles unread added_log with snapshot-derived cross-title withdrawal and respects snapshot superseding date', async () => {
+    const served = serve({
+      journalFile: [
+        {
+          'Added on Date': '2020-01-01T00:00:00Z',
+          'Journal EISSN (online version)': FIRST,
+          'Journal title': 'Post Snapshot Withdrawn',
+        },
+        {
+          'Added on Date': '2015-01-01T00:00:00Z',
+          'Journal EISSN (online version)': SECOND,
+          'Journal title': 'Pre Snapshot Withdrawn',
+        },
+      ],
+      withdrawn: [
+        ['Post Snapshot Withdrawn Alt', FIRST, '1-December-2026', 'Ceased publishing'],
+        ['Pre Snapshot Withdrawn Alt', SECOND, '1-May-2016', 'Ceased publishing'],
+      ],
+    });
+    served.files['added-current'] = refused;
+
+    const { results } = await check([
+      { title: 'Post Snapshot Withdrawn' },
+      { title: 'Pre Snapshot Withdrawn' },
+    ]);
+
+    // Snapshot is 2026-11-21 < 2026-12-01, so cross-title withdrawal is unsuperseded even while added_log is unread.
+    expect(results[0]).toMatchObject({
+      added_on: '2020-01-01',
+      matched_by: 'title',
+      status: 'withdrawn',
+      unchecked: ['added_log'],
+      withdrawals: [{ date: '2026-12-01', issns: [FIRST], title: 'Post Snapshot Withdrawn Alt' }],
+    });
+    // Snapshot is 2026-11-21 > 2016-05-01, so cross-title withdrawal is superseded; unread added_log leaves undetermined.
+    expect(results[1]).toMatchObject({
+      added_on: '2015-01-01',
+      status: 'undetermined',
+      unchecked: ['added_log'],
+    });
+    expect(results[1]).not.toHaveProperty('withdrawals');
+  });
+
+  it('#38 fold-ins 38-S1 and 38-S2: surfaces cross-title added_on, supersedes same-title withdrawals on cross-title re-addition, and isolates unrelated ISSNs', async () => {
+    const fifth = issnOf(530);
+    const sixth = issnOf(531);
+    serve({
+      added: [
+        ['DiLEF', '2785-7980', '8-May-2023'],
+        ['Ankara Üniversitesi Tıp Fakültesi Mecmuas', '1307-5608', '28-February-2025'],
+        ['Research in Arabic Language', '2322-4649', '25-November-2016'],
+        ['Edukasi: Jurnal Pendidikan Islam', '2407-3717', '5-December-2023'],
+        ['Old Readded Title', '2340-9711', '7-November-2014'],
+        ['New Readded Title', '2340-9711', '22-April-2020'],
+        ['Teme', '0353-7919', '27-August-2017'],
+        ['Isolated Title', FIRST, '1-January-2018'],
+        ['Unrelated Other Spelling', FIRST, '1-January-2025'],
+        ['Isolated Withdrawn Old', SECOND, '1-January-2019'],
+        ['Same Day Readded Alt', fifth, '1-June-2020'],
+        ['Recherches en didactique des langues et des cultures', sixth, '3-April-2017'],
+      ],
+      listed: [
+        listedJournal(
+          'Recherches en didactique des langues et des cultures',
+          { eissn: '2606-2534', replaces: [sixth] },
+          '2017-04-03T15:36:43Z',
+        ),
+      ],
+      withdrawn: [
+        [
+          'DiLEF: Rivista digitale del Dipartimento di Lettere e Filosofia',
+          '2785-7980',
+          '30-October-2026',
+          'Journal not adhering to Best practice',
+        ],
+        [
+          'Ankara Üniversitesi Tıp Fakültesi Mecmuası',
+          '1307-5608',
+          '15-June-2026',
+          'Journal not adhering to Best practice',
+        ],
+        [
+          'Research in Arabic Language and Literature',
+          '2322-4649, 2008-6466',
+          '9-May-2016',
+          'the publisher failed to submit a valid reapplication within the given time frame',
+        ],
+        ['Edukasi', '2407-3717', '22-July-2021', 'Journal not adhering to Best practice'],
+        ['Old Readded Title', '2340-9711', '5-December-2019', 'Website URL no longer works'],
+        [
+          'TEME : Časopis za Društvene Nauke',
+          '0353-7919, 1820-7804',
+          '9-May-2016',
+          'the publisher failed to submit a valid reapplication within the given time frame',
+        ],
+        ['Teme', '0353-7919', '10-April-2025', 'Journal not adhering to Best Practice'],
+        ['Isolated Title', SECOND, '1-June-2024', 'Ceased publishing'],
+        ['Same Day Readded', fifth, '1-June-2020', 'Ceased publishing'],
+        [
+          "Recherches en Didactique des Langues et Cultures : les Cahiers de l'acedle",
+          sixth,
+          '9-May-2016',
+          'the publisher failed to submit a valid reapplication within the given time frame',
+        ],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'DiLEF: Rivista digitale del Dipartimento di Lettere e Filosofia' },
+      { title: 'Ankara Üniversitesi Tıp Fakültesi Mecmuası' },
+      { title: 'Research in Arabic Language and Literature' },
+      { issns: ['2322-4649'] },
+      { title: 'Edukasi' },
+      { title: 'Old Readded Title' },
+      { title: 'TEME : Časopis za Društvene Nauke' },
+      { title: 'Isolated Title' },
+      { title: 'Same Day Readded' },
+      { title: "Recherches en Didactique des Langues et Cultures : les Cahiers de l'acedle" },
+    ]);
+
+    // 38-S1: withdrawn title gets cross-title added_on
+    expect(results[0]).toMatchObject({
+      added_on: '2023-05-08',
+      matched_by: 'title',
+      status: 'withdrawn',
+    });
+    expect(results[1]).toMatchObject({
+      added_on: '2025-02-28',
+      matched_by: 'title',
+      status: 'withdrawn',
+    });
+
+    // 38-S2: same-title withdrawal superseded by cross-title re-addition matches ISSN lookup
+    expect(results[2]).toMatchObject({
+      added_on: '2016-11-25',
+      matched_by: 'title',
+      status: 'removed_no_reason',
+      withdrawals: [{ date: '2016-05-09', issns: ['2322-4649', '2008-6466'] }],
+    });
+    expect(results[3]).toMatchObject({
+      added_on: '2016-11-25',
+      matched_by: 'issn',
+      status: 'removed_no_reason',
+    });
+    expect(results[4]).toMatchObject({
+      added_on: '2023-12-05',
+      matched_by: 'title',
+      status: 'removed_no_reason',
+      withdrawals: [{ date: '2021-07-22', issns: ['2407-3717'] }],
+    });
+    // 38-S2 with older same-title added_on: must show the superseding 2020-04-22 date, not stale 2014-11-07
+    expect(results[5]).toMatchObject({
+      added_on: '2020-04-22',
+      matched_by: 'title',
+      status: 'removed_no_reason',
+      withdrawals: [{ date: '2019-12-05', issns: ['2340-9711'] }],
+    });
+    // #38 + 38-S2 combined: re-added cross-title then withdrawn again cross-title stays withdrawn with newest withdrawal
+    expect(results[6]).toMatchObject({
+      added_on: '2017-08-27',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [
+        { date: '2025-04-10', issns: ['0353-7919'], title: 'Teme' },
+        {
+          date: '2016-05-09',
+          issns: ['0353-7919', '1820-7804'],
+          title: 'TEME : Časopis za Društvene Nauke',
+        },
+      ],
+    });
+    // Isolation: unrelated FIRST's cross-title 2025-01-01 addition must not bleed onto SECOND's 2024-06-01 withdrawal
+    expect(results[7]).toMatchObject({
+      added_on: '2019-01-01',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2024-06-01', issns: [SECOND] }],
+    });
+    // Boundary: same-day cross-title addition does not supersede same-title withdrawal
+    expect(results[8]).toMatchObject({
+      added_on: '2020-06-01',
+      matched_by: 'title',
+      status: 'withdrawn',
+    });
+    // 38-S1 on row 14 continued: gets cross-title added_on
+    expect(results[9]).toMatchObject({
+      added_on: '2017-04-03',
+      journal: { title: 'Recherches en didactique des langues et des cultures' },
+      matched_by: 'predecessor_issn',
+      status: 'continued',
+    });
+  });
+
+  it('excludes cross-title withdrawal superseded via a second ISSN bridged through an earlier addition', async () => {
+    const print = issnOf(540);
+    const elec = issnOf(541);
+    serve({
+      added: [
+        // Bridges print and elec under the queried title
+        ['Bridged Review', `${print} ${elec}`, '1-March-2016'],
+        // Later re-addition names only elec under a new title
+        ['Bridged Review International', elec, '10-June-2021'],
+      ],
+      withdrawn: [
+        // Earlier cross-title withdrawal names only print
+        ['Bridged Rev', print, '9-May-2019', 'Journal not adhering to Best practice'],
+      ],
+    });
+
+    const { results } = await check([{ title: 'Bridged Review' }]);
+    expect(results[0]).toMatchObject({
+      added_on: '2021-06-10',
+      matched_by: 'title',
+      status: 'removed_no_reason',
+    });
+    expect(results[0]).not.toHaveProperty('withdrawals');
+  });
+
+  it('surfaces post-readdition withdrawals under a re-added title and other ISSN while ignoring older, live, superseded, or ambiguous ones', async () => {
+    const ritaPrint = '2340-9711';
+    const ritaElec = '2386-7027';
+    const qadPrint = '2313-3635';
+    const qadElec = '1991-7791';
+    const argPrint = '2176-9575';
+    const argOther = '1787-3606';
+    const liveReaddedP = issnOf(550);
+    const liveReaddedE = issnOf(551);
+    const supReaddedP = issnOf(552);
+    const supReaddedE = issnOf(553);
+    const ambP = issnOf(554);
+    const ambE1 = issnOf(555);
+    const ambE2 = issnOf(556);
+    serve({
+      added: [
+        // Real DOAJ rita_ shape: withdrawn under rita_ (print), re-added under full title (print), withdrawn under full title (elec)
+        ['rita_', ritaPrint, '7-November-2014'],
+        ['Revista Indexada de Textos Académicos', ritaPrint, '22-April-2020'],
+        // Real DOAJ AlQadissiya shape: added-only under T1 (print), re-added under T2 (print), withdrawn under T2 (elec)
+        [
+          'AlQadissiya Magazine for the Sciences of Physical Education',
+          qadPrint,
+          '11-February-2016',
+        ],
+        ['Al-Qadisiya Journal Science of Physical Education', qadPrint, '25-August-2017'],
+        // Real DOAJ Argumentum shape: withdrawn under T1 (print), re-added under T2 (print), unrelated T2 withdrawal is OLDER than re-addition
+        ['Argumentum', argPrint, '21-April-2018'],
+        // Re-added title's other ISSN is currently listed LIVE in DOAJ (not withdrawn)
+        ['Live Readded New', liveReaddedP, '1-June-2020'],
+        // Re-added title's other ISSN withdrawal was itself superseded by a later addition
+        ['Superseded Readded New', supReaddedP, '1-June-2020'],
+        ['Superseded Readded New', supReaddedE, '1-January-2024'],
+        // Ambiguous: two distinct journals share the re-added title and were both withdrawn after re-addition
+        ['Shared Readded Title', ambP, '1-June-2020'],
+      ],
+      listed: [listedJournal('Live Readded New', { eissn: liveReaddedE }, '2025-01-10T00:00:00Z')],
+      withdrawn: [
+        ['rita_', ritaPrint, '5-December-2019', 'Website URL no longer works'],
+        [
+          'Revista Indexada de Textos Académicos',
+          ritaElec,
+          '20-January-2025',
+          'Website URL no longer works',
+        ],
+        [
+          'Al-Qadisiya Journal Science of Physical Education',
+          qadElec,
+          '12-May-2020',
+          'Ceased publishing',
+        ],
+        [
+          'Argumentum (Vitória)',
+          argPrint,
+          '9-May-2016',
+          'the publisher failed to submit a valid reapplication within the given time frame',
+        ],
+        [
+          'Argumentum',
+          argOther,
+          '9-May-2016',
+          'the publisher failed to submit a valid reapplication within the given time frame',
+        ],
+        ['Live Readded Old', liveReaddedP, '1-May-2019', 'Ceased publishing'],
+        ['Live Readded New', liveReaddedE, '1-May-2022', 'Ceased publishing'],
+        ['Superseded Readded Old', supReaddedP, '1-May-2019', 'Ceased publishing'],
+        ['Superseded Readded New', supReaddedE, '1-May-2022', 'Ceased publishing'],
+        ['Ambiguous Readded Old', ambP, '1-May-2019', 'Ceased publishing'],
+        ['Shared Readded Title', ambE1, '1-May-2022', 'Ceased publishing'],
+        ['Shared Readded Title', ambE2, '1-June-2023', 'Journal not adhering to Best practice'],
+      ],
+    });
+
+    const { results } = await check([
+      { title: 'rita_' },
+      { issns: [ritaPrint] },
+      { title: 'AlQadissiya Magazine for the Sciences of Physical Education' },
+      { issns: [qadPrint] },
+      { title: 'Argumentum (Vitória)' },
+      { title: 'Live Readded Old' },
+      { title: 'Superseded Readded Old' },
+      { title: 'Ambiguous Readded Old' },
+    ]);
+
+    // rita_ title-only matches ISSN lookup: withdrawn with 2025-01-20 newest withdrawal and 2020-04-22 added_on
+    expect(results[0]).toMatchObject({
+      added_on: '2020-04-22',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [
+        {
+          date: '2025-01-20',
+          issns: [ritaElec],
+          reason: 'Website URL no longer works',
+          title: 'Revista Indexada de Textos Académicos',
+        },
+        {
+          date: '2019-12-05',
+          issns: [ritaPrint],
+          reason: 'Website URL no longer works',
+          title: 'rita_',
+        },
+      ],
+    });
+    expect(results[1]).toMatchObject({
+      added_on: '2020-04-22',
+      status: 'withdrawn',
+      withdrawals: [
+        { date: '2025-01-20', issns: [ritaElec] },
+        { date: '2019-12-05', issns: [ritaPrint] },
+      ],
+    });
+
+    // AlQadissiya added-only + cross-title re-addition -> withdrawal under other ISSN matches ISSN lookup
+    expect(results[2]).toMatchObject({
+      added_on: '2017-08-25',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [
+        {
+          date: '2020-05-12',
+          issns: [qadElec],
+          reason: 'Ceased publishing',
+          title: 'Al-Qadisiya Journal Science of Physical Education',
+        },
+      ],
+    });
+    expect(results[3]).toMatchObject({
+      added_on: '2017-08-25',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2020-05-12', issns: [qadElec] }],
+    });
+
+    // Negative sides: older withdrawal, live other ISSN, superseded other ISSN, and ambiguous multi-journal re-added title
+    expect(results[4]).toMatchObject({ added_on: '2018-04-21', status: 'removed_no_reason' });
+    expect(results[5]).toMatchObject({ added_on: '2020-06-01', status: 'removed_no_reason' });
+    expect(results[6]).toMatchObject({ added_on: '2020-06-01', status: 'removed_no_reason' });
+    expect(results[7]).toMatchObject({ added_on: '2020-06-01', status: 'removed_no_reason' });
+  });
 });

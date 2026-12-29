@@ -32,7 +32,9 @@ import {
   type Evidence,
   guidanceFor,
   type HistorySource,
+  isSuperseded,
   type JournalStatus,
+  lastKnownListed,
   listedCandidate,
   type MatchedBy,
   needsPredecessors,
@@ -163,8 +165,12 @@ interface Case extends Question {
   addedUnderTitles: readonly ChangeEntry[];
   forIssns: RecordedRows;
   forTitle: RecordedRows;
+  /** Unsuperseded withdrawals under cross-title re-addition titles for title-only entries. */
+  readdedTitleWithdrawals: readonly ChangeEntry[];
+  /** Valid ISSNs of `readdedTitleWithdrawals`, checked live in Stage 3 without joining `sameTitle`. */
+  readdedWithdrawalIssns: readonly string[];
   recordedTitles: ReadonlySet<string>;
-  /** ISSNs recorded under any title of {@link titlesOf}. */
+  /** ISSNs recorded under any title of {@link titlesOf}, plus unsuperseded cross-title withdrawals for title-only entries. */
   titleIssns: readonly string[];
   /** The entry's own withdrawals included. */
   withdrawnUnderTitles: readonly ChangeEntry[];
@@ -214,7 +220,11 @@ export async function checkJournals(
     }
   }
 
-  const wanted = [...cases.values()].flatMap(({ issns, titleIssns }) => [...issns, ...titleIssns]);
+  const wanted = [...cases.values()].flatMap(({ issns, readdedWithdrawalIssns, titleIssns }) => [
+    ...issns,
+    ...titleIssns,
+    ...readdedWithdrawalIssns,
+  ]);
   const listed = readListed(await index.findJournalsByIssn(wanted, call));
   const pending: {
     abbreviatedKey: string;
@@ -470,15 +480,111 @@ function openCase(question: Question, history: History): Case {
     ].flatMap((title) => (title && titleKey(title)) || []),
   );
   const underTitles = recorded(history, 'titles', titlesOf({ ...question, recordedTitles }));
+  const forTitle = recorded(history, 'titles', givenTitle === undefined ? [] : [givenTitle]);
+  const baseTitleIssns = issnsOf(underTitles);
+  const withdrawnUnderTitles =
+    issns.length === 0
+      ? withCrossTitleWithdrawals(underTitles.withdrawn, baseTitleIssns, history)
+      : underTitles.withdrawn;
+  const readdedTitleWithdrawals =
+    issns.length === 0 && givenTitle !== undefined
+      ? findReaddedTitleWithdrawals(forTitle, withdrawnUnderTitles, givenTitle, history)
+      : [];
   return {
     ...question,
     addedUnderTitles: underTitles.added,
     forIssns,
-    forTitle: recorded(history, 'titles', givenTitle === undefined ? [] : [givenTitle]),
+    forTitle,
+    readdedTitleWithdrawals,
+    readdedWithdrawalIssns: issnsOf({
+      added: [],
+      snapshot: [],
+      withdrawn: readdedTitleWithdrawals,
+    }),
     recordedTitles,
-    titleIssns: issnsOf(underTitles),
-    withdrawnUnderTitles: underTitles.withdrawn,
+    titleIssns:
+      withdrawnUnderTitles === underTitles.withdrawn
+        ? baseTitleIssns
+        : issnsOf({ ...underTitles, withdrawn: withdrawnUnderTitles }),
+    withdrawnUnderTitles,
   };
+}
+
+/**
+ * Finds unsuperseded withdrawals under titles that a title-only entry's ISSNs
+ * were later re-added under (bridging print/electronic ISSN splits across
+ * title changes). Filtered by the cross-title addition date and each entry's
+ * own transitive history so older or re-added journals are excluded upfront.
+ */
+function findReaddedTitleWithdrawals(
+  forTitle: RecordedRows,
+  withdrawnUnderTitles: readonly ChangeEntry[],
+  givenTitle: string,
+  history: History,
+): readonly ChangeEntry[] {
+  if (!history.withdrawn) return [];
+  const seed: RecordedRows = {
+    added: forTitle.added,
+    snapshot: forTitle.snapshot,
+    withdrawn: withdrawnUnderTitles,
+  };
+  if (issnsOf(seed).length === 0) return [];
+  const expanded = expandHistoryByIssns(seed, history);
+  const readdedTitleMinDate = new Map<string, string>();
+  const noteTitle = (title: string | undefined, date: string | undefined) => {
+    if (!date) return;
+    const key = titleKey(title ?? '');
+    if (!key || key === givenTitle) return;
+    const current = readdedTitleMinDate.get(key);
+    if (current === undefined || date < current) readdedTitleMinDate.set(key, date);
+  };
+  for (const row of expanded.added) noteTitle(row.title, row.date);
+  if (history.snapshot?.date) {
+    for (const row of expanded.snapshot) {
+      noteTitle(row.title, history.snapshot.date);
+      noteTitle(row.alternativeTitle, history.snapshot.date);
+    }
+  }
+  if (readdedTitleMinDate.size === 0) return [];
+  const seen = new Set(withdrawnUnderTitles);
+  const matched = rowsUnder(history.withdrawn.titles, readdedTitleMinDate.keys()).filter(
+    (entry) => {
+      if (seen.has(entry)) return false;
+      const minDate = readdedTitleMinDate.get(titleKey(entry.title ?? ''));
+      if (minDate === undefined || entry.orderDate < minDate) return false;
+      const ownHistory = expandHistoryByIssns(
+        { added: [], snapshot: [], withdrawn: [entry] },
+        history,
+      );
+      return !isSuperseded(entry, lastKnownListed(ownHistory, history.snapshot?.date));
+    },
+  );
+  return matched.length > 0 ? newestFirst(matched) : [];
+}
+
+/**
+ * Unions unsuperseded withdrawals logged under another title for any ISSN tied
+ * to a title-only entry. Superseded cross-title entries are excluded so an older
+ * removal before a re-addition cannot split one journal into ambiguous.
+ */
+function withCrossTitleWithdrawals(
+  sameTitle: readonly ChangeEntry[],
+  titleIssns: readonly string[],
+  history: History,
+): readonly ChangeEntry[] {
+  if (titleIssns.length === 0 || !history.withdrawn) return sameTitle;
+  const seen = new Set(sameTitle);
+  const extra = rowsUnder(history.withdrawn.issns, titleIssns).filter((entry) => {
+    if (seen.has(entry)) return false;
+    const entryIssns = entry.issns.flatMap((issn) => normalizeIssn(issn) ?? []);
+    if (entryIssns.length === 0) return false;
+    const connectedHistory = expandHistoryByIssns(
+      { added: [], snapshot: [], withdrawn: [entry] },
+      history,
+    );
+    return !isSuperseded(entry, lastKnownListed(connectedHistory, history.snapshot?.date));
+  });
+  return extra.length > 0 ? newestFirst([...sameTitle, ...extra]) : sameTitle;
 }
 
 /** Keys of the title given and of every title recorded for the ISSNs. */
@@ -534,8 +640,18 @@ function expandHistoryByIssns(seed: RecordedRows, history: History): RecordedRow
 /** `undefined` when one of the entry's lookups was not answered. */
 function gather(opened: Case, live: Listed, history: History): UndecidedEvidence | undefined {
   const { snapshot, unread, withdrawn } = history;
-  const { forIssns, forTitle, givenTitle, issns, recordedTitles, titleIssns } = opened;
-  if ([...issns, ...titleIssns].some((issn) => live.unread.has(issn))) return;
+  const {
+    forIssns,
+    forTitle,
+    givenTitle,
+    issns,
+    readdedWithdrawalIssns,
+    recordedTitles,
+    titleIssns,
+  } = opened;
+  if ([...issns, ...titleIssns, ...readdedWithdrawalIssns].some((issn) => live.unread.has(issn))) {
+    return;
+  }
 
   const listed = recordsHolding(issns, live.lookup);
   const listedIds = new Set(listed.map((record) => record.id));
@@ -547,11 +663,15 @@ function gather(opened: Case, live: Listed, history: History): UndecidedEvidence
   const isApart = (entry: ChangeEntry) => !entry.issns.some((issn) => connected.has(issn));
   const answering = issns.length > 0 ? listed : sameTitle;
   const titleWithdrawals = opened.withdrawnUnderTitles.filter(isApart);
-  const candidateSeed: RecordedRows = {
-    added: forTitle.added,
-    snapshot: forTitle.snapshot,
-    withdrawn: [...forTitle.withdrawn, ...titleWithdrawals],
-  };
+  const readdedTitleWithdrawals = opened.readdedTitleWithdrawals.filter(
+    (entry) =>
+      isApart(entry) &&
+      !entry.issns.some((issn) => {
+        const normalized = normalizeIssn(issn);
+        return normalized !== undefined && (live.lookup.found.get(normalized)?.length ?? 0) > 0;
+      }),
+  );
+  const candidateSeed = titleRows({ forTitle, titleWithdrawals });
   const titleCandidateHistory =
     issnsOf(candidateSeed).length > 0 ? expandHistoryByIssns(candidateSeed, history) : undefined;
   return {
@@ -561,6 +681,7 @@ function gather(opened: Case, live: Listed, history: History): UndecidedEvidence
     issns,
     journalWithdrawals: newestFirst(rowsUnder(withdrawn?.issns, answering.flatMap(recordIssns))),
     listed: distinctJournals(listed),
+    ...(readdedTitleWithdrawals.length > 0 && { readdedTitleWithdrawals }),
     recordedTitles,
     sameTitle: distinctJournals(sameTitle),
     ...(snapshot && { snapshotDate: snapshot.date }),
@@ -571,10 +692,22 @@ function gather(opened: Case, live: Listed, history: History): UndecidedEvidence
   };
 }
 
+/** All history rows tied to a title-only entry, including cross-title withdrawals. */
+function titleRows({
+  forTitle,
+  titleWithdrawals,
+}: Pick<UndecidedEvidence, 'forTitle' | 'titleWithdrawals'>): RecordedRows {
+  return {
+    added: forTitle.added,
+    snapshot: forTitle.snapshot,
+    withdrawn: [...forTitle.withdrawn, ...titleWithdrawals],
+  };
+}
+
 /** The ISSNs a successor would name, or none when no successor could change the answer. */
 function predecessorIssns(evidence: UndecidedEvidence): readonly string[] {
   if (!needsPredecessors(evidence)) return [];
-  return evidence.issns.length > 0 ? evidence.issns : issnsOf(evidence.forTitle);
+  return evidence.issns.length > 0 ? evidence.issns : issnsOf(titleRows(evidence));
 }
 
 function recordsHolding(
@@ -831,12 +964,12 @@ function findFalseClaim(
 
 /** The ISSNs known to be the journal's. A successor's own say nothing about the one asked about. */
 function identifiedIssns(
-  { forTitle, issns }: Evidence,
+  evidence: Evidence,
   { journal, matchedBy, status }: Verdict,
 ): readonly string[] {
-  if (status === 'listed' && journal) return [...issns, ...recordIssns(journal)];
-  if (issns.length > 0 || matchedBy === undefined) return issns;
-  return issnsOf(forTitle);
+  if (status === 'listed' && journal) return [...evidence.issns, ...recordIssns(journal)];
+  if (evidence.issns.length > 0 || matchedBy === undefined) return evidence.issns;
+  return issnsOf(titleRows(evidence));
 }
 
 /**

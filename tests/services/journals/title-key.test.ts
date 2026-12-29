@@ -3,7 +3,7 @@
  * @module tests/services/journals/title-key.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   containsWords,
@@ -122,7 +122,7 @@ describe('shorterTitleKeys', () => {
     expect(shorterTitleKeys(title)).toEqual(keys);
   });
 
-  it('are the keys of what stands in front of a cut, for any title', () => {
+  it('are the keys of what stands in front of a cut, for any title', async () => {
     const piece = fc.constantFrom(
       ...['Genes', 'the', 'The', 'e', 'and', '&', '\u00c9tude', '\ufdfa', '\uff21', '\u0301', '2'],
       ...[
@@ -145,7 +145,7 @@ describe('shorterTitleKeys', () => {
         '\uff1a',
       ],
     );
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(piece, { maxLength: 24 }), (pieces) => {
         const title = pieces.join('');
         const keys = shorterTitleKeys(title);

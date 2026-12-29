@@ -1084,4 +1084,118 @@ describe('similar-title candidates on not_listed, cross-title withdrawals, abbre
       'For title_unmatched: how many titles on record contain every word given or, when none does, how many match in the way guidance describes. For not_listed when a similar or abbreviated title matches: how many match in the way guidance describes. It counts titles, and one title can have several journals in candidates. Absent otherwise.',
     );
   });
+
+  it('#38 + 38-S1 + 38-S2: keeps structuredContent and content[] in parity for cross-title withdrawals, blank-title withdrawals, cross-title added_on, and cross-title superseding', async () => {
+    serve({
+      added: [
+        ['Security issues', '2409-7543', '14-May-2019'],
+        ['Revista de Humanidades', '2452-445X', '20-April-2026'],
+        ['Revista de Humanidades', '1130-5029', '11-September-2014'],
+        ['Blank Title Journal', '1444-3775', '10-January-2020'],
+        ['DiLEF', '2785-7980', '8-May-2023'],
+        ['Research in Arabic Language', '2322-4649', '25-November-2016'],
+      ],
+      journalFile: [
+        {
+          'Added on Date': '2026-04-20T06:44:20Z',
+          'Journal EISSN (online version)': '2452-445X',
+          'Journal ISSN (print version)': '0717-0491',
+          'Journal title': 'Revista de Humanidades',
+          'Journal URL': 'https://revistahumanidades.unab.cl/',
+          Publisher: 'Universidad Andrés Bello',
+        },
+      ],
+      listed: [
+        listedJournal(
+          'Revista de Humanidades',
+          {
+            eissn: '2452-445X',
+            pissn: '0717-0491',
+            publisher: { name: 'Universidad Andrés Bello' },
+            ref: { journal: 'https://revistahumanidades.unab.cl/' },
+          },
+          '2026-04-20T06:44:20Z',
+        ),
+      ],
+      withdrawn: [
+        [
+          'Security issue',
+          '2409-7543',
+          '17-September-2019',
+          'Journal not adhering to Best practice',
+        ],
+        [
+          'Revista de Humanidade',
+          '1130-5029',
+          '25-May-2025',
+          'Journal not adhering to Best Practice',
+        ],
+        // 1444-3775 already has a verbatim blank-title withdrawal row in the sample withdrawn-current sheet.
+        [
+          'DiLEF: Rivista digitale del Dipartimento di Lettere e Filosofia',
+          '2785-7980',
+          '30-October-2026',
+          'Journal not adhering to Best practice',
+        ],
+        [
+          'Research in Arabic Language and Literature',
+          '2322-4649, 2008-6466',
+          '9-May-2016',
+          'the publisher failed to submit a valid reapplication within the given time frame',
+        ],
+      ],
+    });
+
+    const { isError, structured, text } = await call({
+      journals: [
+        { title: 'Security issues' },
+        { title: 'Revista de Humanidades' },
+        { title: 'Blank Title Journal' },
+        { title: 'DiLEF: Rivista digitale del Dipartimento di Lettere e Filosofia' },
+        { title: 'Research in Arabic Language and Literature' },
+      ],
+    });
+    expect(isError).toBe(false);
+    const report = structured as unknown as Report;
+    expect(missingFromText(report, text)).toEqual([]);
+
+    expect(report.results[0]).toMatchObject({
+      added_on: '2019-05-14',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2019-09-17', issns: ['2409-7543'], title: 'Security issue' }],
+    });
+    expect(report.results[1]).toMatchObject({
+      candidates: [
+        { issns: ['0717-0491', '2452-445X'], listed_now: true, title: 'Revista de Humanidades' },
+        {
+          added_on: '2014-09-11',
+          issns: ['1130-5029'],
+          listed_now: false,
+          title: 'Revista de Humanidades',
+          withdrawn_on: '2025-05-25',
+        },
+      ],
+      status: 'ambiguous',
+    });
+    expect(report.results[2]).toMatchObject({
+      added_on: '2020-01-10',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2026-05-16', issns: ['1444-3775'] }],
+    });
+    expect(report.results[2]?.withdrawals?.[0]).not.toHaveProperty('title');
+    expect(text).toContain('title: not recorded');
+    expect(report.results[3]).toMatchObject({
+      added_on: '2023-05-08',
+      matched_by: 'title',
+      status: 'withdrawn',
+    });
+    expect(report.results[4]).toMatchObject({
+      added_on: '2016-11-25',
+      matched_by: 'title',
+      status: 'removed_no_reason',
+      withdrawals: [{ date: '2016-05-09', issns: ['2322-4649', '2008-6466'] }],
+    });
+  });
 });

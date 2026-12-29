@@ -5,7 +5,7 @@
  * @module tests/services/journals/check-decision.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import type { ChangeEntry } from '@/services/files/change-log.js';
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
@@ -18,6 +18,7 @@ import {
   HISTORY_SOURCES,
   listedCandidate,
   type MatchedBy,
+  needsPredecessors,
   titleCandidates,
   type Verdict,
 } from '@/services/journals/check-decision.js';
@@ -800,6 +801,226 @@ describe('entries of one journal under a title', () => {
       title: 'Alpha',
     });
   });
+
+  it('keeps blank-title withdrawals consistent across needsPredecessors and row 12 without empty candidate titles, and prefers snapshot then matched-title rows', () => {
+    const blankWithdrawal = (date: string, issns: readonly string[]): ChangeEntry => ({
+      change: 'withdrawn',
+      date,
+      issns,
+      orderDate: date,
+      reason: 'Transferred',
+      sheet: SHEET,
+    });
+
+    // Blank-title withdrawal beside a listed journal triggers row 12 and uses matched-title addition for title
+    const besideListed = withTitle({
+      sameTitle: [listedJournal('Alpha', GIVEN)],
+      titleAdded: [added('2020-01-01', [OTHER], 'Alpha')],
+      titleWithdrawals: [blankWithdrawal('2026-05-16', [OTHER])],
+    });
+    expect(needsPredecessors(besideListed)).toBe(false);
+    expect(decide(besideListed)).toMatchObject({
+      candidates: [
+        listedAs('Alpha', GIVEN),
+        {
+          added_on: '2020-01-01',
+          issns: [OTHER],
+          listed_now: false,
+          title: 'Alpha',
+          withdrawn_on: '2026-05-16',
+        },
+      ],
+      status: 'ambiguous',
+    });
+
+    // Blank-title withdrawal beside a second withdrawn journal: needsPredecessors and row 12 agree (2 groups)
+    const twoWithdrawn = withTitle({
+      titleCandidateHistory: {
+        added: [added('2019-03-01', [OTHER], 'Cross Title Name')],
+        snapshot: [],
+        withdrawn: [],
+      },
+      titleWithdrawals: [
+        blankWithdrawal('2026-05-16', [OTHER]),
+        withdrawn('2024-01-01', [ANOTHER], 'Alpha'),
+      ],
+    });
+    expect(needsPredecessors(twoWithdrawn)).toBe(false);
+    expect(decide(twoWithdrawn)).toMatchObject({
+      candidates: [
+        {
+          added_on: '2019-03-01',
+          issns: [OTHER],
+          listed_now: false,
+          title: 'Cross Title Name',
+          withdrawn_on: '2026-05-16',
+        },
+        { issns: [ANOTHER], listed_now: false, title: 'Alpha', withdrawn_on: '2024-01-01' },
+      ],
+      status: 'ambiguous',
+    });
+
+    // Title precedence in row 12: matched-title addition beats cross-title typo withdrawal; matched-title withdrawal beats cross-title withdrawal; snapshot beats all
+    const typoVsMatchedAdd = withTitle({
+      sameTitle: [listedJournal('Alpha', GIVEN)],
+      titleAdded: [added('2014-09-11', [OTHER], 'Alpha')],
+      titleWithdrawals: [withdrawn('2025-05-25', [OTHER], 'Alphas')],
+    });
+    expect(decide(typoVsMatchedAdd).candidates[1]).toMatchObject({
+      added_on: '2014-09-11',
+      issns: [OTHER],
+      title: 'Alpha',
+      withdrawn_on: '2025-05-25',
+    });
+
+    const crossNewestMatchedOlder = withTitle({
+      sameTitle: [listedJournal('Alpha', GIVEN)],
+      titleWithdrawals: [
+        withdrawn('2025-05-25', [OTHER], 'Alphas'),
+        withdrawn('2020-01-01', [OTHER], 'Alpha'),
+      ],
+    });
+    expect(decide(crossNewestMatchedOlder).candidates[1]).toMatchObject({
+      issns: [OTHER],
+      title: 'Alpha',
+      withdrawn_on: '2025-05-25',
+    });
+
+    const snapshotWins = withTitle({
+      sameTitle: [listedJournal('Alpha', GIVEN)],
+      titleAdded: [added('2014-09-11', [OTHER], 'Alpha')],
+      titleCandidateHistory: {
+        added: [],
+        snapshot: [inFile([OTHER], { title: 'ALPHA Canonical' })],
+        withdrawn: [],
+      },
+      titleWithdrawals: [withdrawn('2025-05-25', [OTHER], 'Alphas')],
+    });
+    expect(decide(snapshotWins).candidates[1]).toMatchObject({
+      issns: [OTHER],
+      title: 'ALPHA Canonical',
+      withdrawn_on: '2025-05-25',
+    });
+  });
+
+  it('scopes cross-title added_on and superseding on rows 14–17 to the matched journal ISSNs, following transitive ISSN links without bleeding unrelated journals', () => {
+    // Transitive multi-hop: titleWithdrawal has [OTHER], extra.withdrawn bridges [OTHER, ANOTHER], extra.added has [ANOTHER]
+    const transitive = decide(
+      withTitle({
+        titleCandidateHistory: {
+          added: [
+            added('2023-05-08', [ANOTHER], 'Beta'),
+            added('2026-01-01', [FURTHER], 'Unrelated Journal'),
+          ],
+          snapshot: [],
+          withdrawn: [withdrawn('2022-01-01', [OTHER, ANOTHER], 'Beta')],
+        },
+        titleWithdrawals: [withdrawn('2025-10-30', [OTHER], 'Alpha')],
+      }),
+    );
+    expect(told(transitive)).toMatchObject({
+      addedOn: '2023-05-08',
+      matchedBy: 'title',
+      status: 'withdrawn',
+    });
+
+    // Cross-title snapshot supersedes same-title withdrawal and supplies added_on; unread turns it undetermined
+    const bySnapshot = withTitle({
+      snapshotDate: '2026-11-27',
+      titleCandidateHistory: {
+        added: [],
+        snapshot: [inFile([OTHER], { addedAt: '2021-05-01T00:00:00Z', title: 'Beta' })],
+        withdrawn: [],
+      },
+      titleWithdrawals: [withdrawn('2020-01-01', [OTHER], 'Alpha')],
+    });
+    expect(told(decide(bySnapshot))).toMatchObject({
+      addedOn: '2021-05-01',
+      matchedBy: 'title',
+      status: 'removed_no_reason',
+    });
+    expect(told(decide({ ...bySnapshot, unread: ['predecessors'] }))).toMatchObject({
+      addedOn: '2021-05-01',
+      status: 'undetermined',
+      unchecked: ['predecessors'],
+    });
+
+    // Unrelated journal in titleCandidateHistory must not bleed added_on or supersede
+    const unrelatedInExtra = decide(
+      withTitle({
+        titleAdded: [added('2018-01-01', [FURTHER], 'Alpha')],
+        titleCandidateHistory: {
+          added: [
+            added('2026-06-01', [FURTHER], 'Unrelated Readded'),
+            added('2019-02-01', [OTHER], 'Matched Cross Added'),
+          ],
+          snapshot: [],
+          withdrawn: [],
+        },
+        titleWithdrawals: [withdrawn('2024-06-01', [OTHER], 'Alpha')],
+      }),
+    );
+    expect(told(unrelatedInExtra)).toMatchObject({
+      addedOn: '2019-02-01',
+      matchedBy: 'title',
+      status: 'withdrawn',
+    });
+
+    // No withdrawals: single journal in forTitle.added with undated entry picks up dated cross-title addition;
+    // two unrelated journals in forTitle.added do not pull cross-title additions.
+    const singleUndated = decide(
+      withTitle({
+        titleAdded: [undated(added('2016-01-01', [OTHER], 'Alpha'))],
+        titleCandidateHistory: {
+          added: [added('2017-08-25', [OTHER], 'Alpha Alt')],
+          snapshot: [],
+          withdrawn: [],
+        },
+      }),
+    );
+    expect(told(singleUndated)).toMatchObject({
+      addedOn: '2017-08-25',
+      matchedBy: 'title',
+      status: 'removed_no_reason',
+    });
+
+    const twoUnrelatedAdded = decide(
+      withTitle({
+        titleAdded: [
+          added('2016-01-01', [OTHER], 'Alpha'),
+          added('2015-01-01', [ANOTHER], 'Alpha'),
+        ],
+        titleCandidateHistory: {
+          added: [added('2024-01-01', [OTHER], 'Alpha Alt')],
+          snapshot: [],
+          withdrawn: [],
+        },
+      }),
+    );
+    expect(told(twoUnrelatedAdded)).toMatchObject({
+      addedOn: '2016-01-01',
+      matchedBy: 'title',
+      status: 'removed_no_reason',
+    });
+
+    // Bridging row in forTitle.added ([OTHER, ANOTHER]) links [OTHER] withdrawal to [ANOTHER] cross-title re-addition
+    const bridgedByForTitle = decide(
+      withTitle({
+        titleAdded: [added('2017-01-01', [OTHER, ANOTHER], 'Alpha')],
+        titleCandidateHistory: {
+          added: [added('2023-05-08', [ANOTHER], 'Beta')],
+          snapshot: [],
+          withdrawn: [],
+        },
+        titleWithdrawals: [withdrawn('2020-01-01', [OTHER], 'Alpha')],
+      }),
+    );
+    expect(told(bridgedByForTitle)).toMatchObject({
+      addedOn: '2023-05-08',
+      matchedBy: 'title',
+      status: 'removed_no_reason',
+    });
+  });
 });
 
 describe('any evidence at all', () => {
@@ -854,15 +1075,15 @@ describe('any evidence at all', () => {
     );
   const someSources = fc.subarray([...HISTORY_SOURCES], { minLength: 1 });
 
-  it('reaches every status that says a journal is absent, once all sources are read', () => {
-    const drawn = fc.sample(anyEvidence, { numRuns: 1_000, seed: 20_261_222 });
+  it('reaches every status that says a journal is absent, once all sources are read', async () => {
+    const drawn = await fc.sample(anyEvidence, { numRuns: 1_000, seed: 20_261_222 });
     const statuses = new Set<string>(drawn.map((held) => decide(held).status));
     expect(ABSENT.filter((status) => !statuses.has(status))).toEqual([]);
     expect(statuses).not.toContain('undetermined');
   });
 
-  it('never makes a journal absent while a source is unread', () => {
-    fc.assert(
+  it('never makes a journal absent while a source is unread', async () => {
+    await fc.assert(
       fc.property(anyEvidence, someSources, (held, unread) => {
         const { status, unchecked } = decide({ ...held, unread });
         expect(ABSENT).not.toContain(status);
@@ -872,8 +1093,8 @@ describe('any evidence at all', () => {
     );
   });
 
-  it('gives the answer it would have given with all sources read, or none', () => {
-    fc.assert(
+  it('gives the answer it would have given with all sources read, or none', async () => {
+    await fc.assert(
       fc.property(anyEvidence, someSources, (held, unread) => {
         expect([decide(held).status, 'undetermined']).toContain(decide({ ...held, unread }).status);
       }),

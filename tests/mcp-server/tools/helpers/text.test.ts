@@ -201,7 +201,7 @@ describe('a link', () => {
   });
 
   it.each(Object.entries(TEXTS))('is plain text for an address with %s', (_, url) => {
-    expect(textOfHtml(htmlOf(url))).toBe(`\n${url} (${url}), next\n\n`.replaceAll('\r', '\n'));
+    expect(textOfHtml(htmlOf(url))).toBe(`\n${url} (${url}), next\n\n`);
     expect(tagsOf(htmlOf(url))).toEqual(['ul', 'li']);
   });
 });
