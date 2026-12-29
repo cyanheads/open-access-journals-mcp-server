@@ -461,6 +461,31 @@ describe('notices on how text was read', () => {
       ['A and/or B', 'B'],
       ['soil A*', 'soil'],
       ['vitamin A and hepatitis A', 'vitamin AND hepatitis'],
+      ['Hepatitis A: a review', 'Hepatitis AND review'],
+      ['Vitamin A - a review', 'Vitamin AND review'],
+      ['Section A. B', 'Section AND B'],
+      ['Model A: A review', 'Model AND review'],
+      ['Study: A OR B', '(Study: OR B)'],
+      ['Study: A and/or B', '(Study: OR B)'],
+      ['Study: A NOT B', 'Study: AND NOT B'],
+      ['Study: A AND B', 'Study: AND B'],
+      ['Study: A', 'Study:'],
+      ['Series - A', 'Series'],
+      ['Vitamins: A and E', 'Vitamins: AND E'],
+      ['Vitamins: A to E', 'Vitamins: AND E'],
+      ['Series: A - B', 'Series: AND B'],
+      ['Hepatitis B / A', 'Hepatitis AND B'],
+      ['Hepatitis B / A study', 'Hepatitis AND B AND study'],
+      [
+        'Egyptian Academic Journal of Biological Sciences. A, Entomology',
+        'Egyptian AND Academic AND Journal AND Biological AND Sciences. AND Entomology',
+      ],
+      ['vitamin A.', 'vitamin'],
+      ['Study: A. B', 'Study: AND B'],
+      ['Study: A* review', 'Study: AND review'],
+      ['Study: A ""', 'Study:'],
+      ['Study: A A review', 'Study: AND review'],
+      ['Part 1: A review: A', 'Part AND 1: AND review:'],
     ])('emits capital-A notice once for %s', (text, readAs) => {
       expect(parse(text)).toMatchObject({ notices: [CAPITAL_A_NOTICE], readAs });
     });
@@ -468,10 +493,28 @@ describe('notices on how text was read', () => {
     it.each([
       ['A | B', 'B'],
       ['A || B hepatitis', 'B AND hepatitis'],
+      ['Study: A | B', 'Study: AND B'],
+      ['Study: A || B', 'Study: AND B'],
+    ])('emits pipe-OR and capital-A notices for capital A before pipe in %s', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [PIPE_OR_NOTICE, CAPITAL_A_NOTICE], readAs });
+    });
+
+    it.each([
+      ['Vitamin (A, D₃ and E)', 'Vitamin AND D₃ AND E'],
+      ['Vitamin (A)', 'Vitamin'],
+      [
+        'An-Najah University Journal for Research - A (Natural Sciences)',
+        'An-Najah AND University AND Journal AND Research AND Natural AND Sciences',
+      ],
+      ['Title (2025) A review', 'Title AND 2025 AND review'],
+      ['Study: A (review)', 'Study: AND review'],
     ])(
-      'emits pipe-OR and capital-A notices for leading capital A before pipe in %s',
+      'emits parentheses and capital-A notices when capital A is not a clause opener in %s',
       (text, readAs) => {
-        expect(parse(text)).toMatchObject({ notices: [PIPE_OR_NOTICE, CAPITAL_A_NOTICE], readAs });
+        expect(parse(text)).toMatchObject({
+          notices: [PARENTHESES_NOTICE, CAPITAL_A_NOTICE],
+          readAs,
+        });
       },
     );
 
@@ -487,12 +530,74 @@ describe('notices on how text was read', () => {
       ['A Study of Malaria', 'Study AND Malaria'],
       ['hepatitis a vaccine', 'hepatitis AND vaccine'],
       ['"hepatitis A" vaccine', '"hepatitis A" AND vaccine'],
+      [
+        'Microplastics in the marine environment: A review',
+        'Microplastics AND marine AND environment: AND review',
+      ],
+      ['"Quote": A review', '"Quote" AND review'],
+      ['Title? A study', 'Title? AND study'],
+      ['Title. A review', 'Title. AND review'],
+      ['Title! A review', 'Title! AND review'],
+      ['Title; A systematic review', 'Title; AND systematic AND review'],
+      ['Title： A review', 'Title： AND review'],
+      ['Title？ A study', 'Title？ AND study'],
+      ['Title！ A review', 'Title！ AND review'],
+      ['Title； A review', 'Title； AND review'],
+      ['Title - A review', 'Title AND review'],
+      ['Title – A review', 'Title AND review'],
+      ['Title — A review', 'Title AND review'],
+      ['Students– A Comparative Study', 'Students– AND Comparative AND Study'],
+      ['Challenges— A Narrative Review', 'Challenges— AND Narrative AND Review'],
+      [
+        'Per Linguam : A Journal of Language Learning',
+        'Per AND Linguam AND Journal AND Language AND Learning',
+      ],
+      ['Title: A "novel" study', 'Title: AND "novel" AND study'],
+      [
+        'Visegrad Group: A “counterweight” within EU system',
+        'Visegrad AND Group: AND "counterweight" AND within AND EU AND system',
+      ],
+      ['Part 1: A review: A study', 'Part AND 1: AND review: AND study'],
+      ['Ti:sapphire laser: A review', 'Ti:sapphire AND laser: AND review'],
+      ['Title: A near miss', 'Title: AND near AND miss'],
+      ['Title: A Ti:sapphire laser', 'Title: AND Ti:sapphire AND laser'],
+      ['Title: A not-for-profit review', 'Title: AND not-for-profit AND review'],
     ])('emits no capital-A notice for %s', (text, readAs) => {
       expect(parse(text)).toMatchObject({ notices: [], readAs });
     });
 
+    it.each([
+      ['Title (2025): A review', 'Title AND 2025 AND review'],
+      ['Title (A comparative study)', 'Title AND comparative AND study'],
+      ['Title: (A review)', 'Title: AND review'],
+    ])('emits only parentheses notice for clause-opening capital A in %s', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [PARENTHESES_NOTICE], readAs });
+    });
+
     it('returns undefined for A alone', () => {
       expect(parseQueryText('A')).toBeUndefined();
+    });
+
+    it.each<[string, string[]]>([
+      ['Study: A or B', [LOWERCASE_NOTICE, CAPITAL_A_NOTICE]],
+      ['Vitamin: A or D', [LOWERCASE_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A not B', [LOWERCASE_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A ANDNOT B', [ANDNOT_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A NEAR B', [PROXIMITY_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A NEAR/3 B', [PROXIMITY_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A W/2 B', [PROXIMITY_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A PRE/2 B', [PROXIMITY_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A ADJ/2 B', [PROXIMITY_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A ADJ2 B', [PROXIMITY_NOTICE, CAPITAL_A_NOTICE]],
+      ['Study: A ti:malaria', [FIELD_TAG_NOTICE, CAPITAL_A_NOTICE]],
+    ])('keeps capital-A notice before operator-like token in %s', (text, notices) => {
+      expect(parse(text).notices).toEqual(notices);
+    });
+
+    it('keeps capital-A notice before literal and/or when literalAndOr is true', () => {
+      expect(parseQueryText('Group: A and/or B', { literalAndOr: true })?.notices).toEqual([
+        CAPITAL_A_NOTICE,
+      ]);
     });
   });
 
@@ -501,10 +606,20 @@ describe('notices on how text was read', () => {
       ['ti:malaria', 'ti:malaria'],
       ['TI:malaria', 'TI:malaria'],
       ['title:malaria', 'title:malaria'],
+      ['Title:malaria', 'Title:malaria'],
+      ['Author:Smith', 'Author:Smith'],
+      ['Tiab:malaria', 'Tiab:malaria'],
+      ['au:smith', 'au:smith'],
+      ['AU:smith', 'AU:smith'],
+      ['pt:review', 'pt:review'],
+      ['PT:review', 'PT:review'],
       ['ti:"malaria"', 'ti: AND "malaria"'],
+      ['TI:"malaria"', 'TI: AND "malaria"'],
       ['ti:“malaria”', 'ti: AND "malaria"'],
       ['bibjson.title:malaria', 'bibjson.title:malaria'],
+      ['Bibjson.Title:malaria', 'Bibjson.Title:malaria'],
       ['index.title:"malaria"', 'index.title: AND "malaria"'],
+      ['INDEX.TITLE:"malaria"', 'INDEX.TITLE: AND "malaria"'],
       ['TS=malaria', 'TS=malaria'],
       ['TI="malaria"', 'TI= AND "malaria"'],
       ['ALL=covid', 'ALL=covid'],
@@ -530,6 +645,63 @@ describe('notices on how text was read', () => {
         notices: [PARENTHESES_NOTICE, FIELD_TAG_NOTICE],
         readAs: 'TS= AND (malaria OR dengue)',
       });
+      expect(parse('ti:(malaria)')).toMatchObject({
+        notices: [PARENTHESES_NOTICE, FIELD_TAG_NOTICE],
+        readAs: 'ti: AND malaria',
+      });
+      expect(parse('TI:(malaria)')).toMatchObject({
+        notices: [PARENTHESES_NOTICE, FIELD_TAG_NOTICE],
+        readAs: 'TI: AND malaria',
+      });
+    });
+
+    it.each([
+      ['Ti:sapphire laser', 'Ti:sapphire AND laser'],
+      ['Au:Ag nanoparticles', 'Au:Ag AND nanoparticles'],
+      ['Pt:Ru catalyst', 'Pt:Ru AND catalyst'],
+      ['Ta:N thin film', 'Ta:N AND thin AND film'],
+      ['Ab:Ag complex', 'Ab:Ag AND complex'],
+      ['De:novo assembly', 'De:novo AND assembly'],
+      ['Ti:"sapphire"', 'Ti: AND "sapphire"'],
+      ['tI:sapphire laser', 'tI:sapphire AND laser'],
+    ])('emits no field-tag notice for mixed-case two-letter prefix in %s', (text, readAs) => {
+      expect(parse(text)).toMatchObject({ notices: [], readAs });
+    });
+
+    it('emits only parentheses notice for mixed-case two-letter prefix before (', () => {
+      expect(parse('Ti:(sapphire)')).toMatchObject({
+        notices: [PARENTHESES_NOTICE],
+        readAs: 'Ti: AND sapphire',
+      });
+    });
+
+    it.each([
+      'ti',
+      'ab',
+      'au',
+      'kw',
+      'su',
+      'de',
+      'tx',
+      'so',
+      'jn',
+      'ta',
+      'ts',
+      'ak',
+      'kp',
+      'mh',
+      'sh',
+      'pt',
+      'tw',
+    ])('restricts two-letter field prefix %s: to all-lowercase or all-uppercase', (tag) => {
+      const [first = '', second = ''] = tag;
+      const upper = tag.toUpperCase();
+      const titleCase = `${first.toUpperCase()}${second}`;
+      const invertCase = `${first}${second.toUpperCase()}`;
+      expect(parse(`${tag}:malaria`).notices).toEqual([FIELD_TAG_NOTICE]);
+      expect(parse(`${upper}:malaria`).notices).toEqual([FIELD_TAG_NOTICE]);
+      expect(parse(`${titleCase}:malaria`).notices).toEqual([]);
+      expect(parse(`${invertCase}:malaria`).notices).toEqual([]);
     });
 
     it.each([
@@ -876,7 +1048,16 @@ describe('composing a query', () => {
     it.each<[name: string, build: (chars: number) => string]>([
       ['unclosed brackets', (chars) => 'a['.repeat(Math.ceil(chars / 2))],
       ['repeated field prefixes', (chars) => 'ti:'.repeat(Math.ceil(chars / 3))],
+      ['repeated mixed-case field prefixes', (chars) => 'Ti:'.repeat(Math.ceil(chars / 3))],
       ['repeated WoS equals', (chars) => 'TS='.repeat(Math.ceil(chars / 3))],
+      [
+        'repeated clause-opening capital A runs',
+        (chars) => 'x: A ; A — A (A '.repeat(Math.ceil(chars / 16)),
+      ],
+      [
+        'long clause-opening punctuation run before capital A',
+        (chars) => `${':;—('.repeat(Math.ceil(chars / 4))} A x`,
+      ],
       ['long word ending in tilde', (chars) => `${'a'.repeat(chars)}~2`],
       ['long word with interior punctuation', (chars) => `a${'!'.repeat(chars)}a`],
       ['repeated dollar signs', (chars) => 'a$'.repeat(Math.ceil(chars / 2))],

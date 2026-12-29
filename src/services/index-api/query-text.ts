@@ -92,7 +92,7 @@ const DOUBLE_QUOTE = /(?:(?<=([\p{L}\p{M}\p{N}]))|)["“”„‟«»＂](?:(?=(
 /** A minus sign in front of a word, as search engines take it for `NOT`. */
 const LEADING_HYPHEN = /^-[\p{L}\p{M}]{3}/u;
 
-/** Known database field prefixes before `:` (case-insensitive). */
+/** Known database field prefixes before `:`. Two-letter tags match only all-lowercase or all-uppercase; 3+-letter tags are case-insensitive. */
 const FIELD_PREFIX_TAGS: ReadonlySet<string> = new Set([
   'ti',
   'ab',
@@ -203,6 +203,21 @@ const CURRENCY_CODE_DOLLAR = /^[A-Z]{3}\$[,.;:!?]?$/;
 const HASH_WILDCARD = /(?<=[\p{L}\p{M}])#(?=[\p{L}\p{M}])/u;
 const WORD_CHAR = /[\p{L}\p{N}]/u;
 
+/** Trailing characters that open a subtitle or clause where a bare capital `A` is an article. */
+const CLAUSE_OPENING_END: ReadonlySet<string> = new Set([
+  ':',
+  '?',
+  '.',
+  '!',
+  ';',
+  '：',
+  '？',
+  '！',
+  '；',
+  '–',
+  '—',
+]);
+
 /**
  * Reads `words` and `"quoted phrases"` with uppercase `OR` and `NOT` (plus
  * `and/or` as `OR` unless `options.literalAndOr` is set). Returns `undefined`
@@ -236,10 +251,21 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
   let hasWordOrPhrase = false;
   /** A leading unquoted `A` was dropped; triggers the notice only if an OR operator follows immediately. */
   let pendingLeadingCapitalA = false;
+  /** Whether the previous token ended with clause-opening punctuation (for mid-query bare `A`). */
+  let afterClauseBoundary = false;
+  /** A bare mid-query `A` right after clause-opening punctuation; fires unless a kept non-function term or quoted phrase follows immediately. */
+  let pendingClauseCapitalA = false;
   /** A standalone `NEAR` followed a term; triggers the notice if another term follows. */
   let pendingNear = false;
   /** A standalone `|` or `||` followed a term; triggers the notice if another term follows. */
   let pendingPipe = false;
+
+  const flushPendingClauseCapitalA = () => {
+    if (pendingClauseCapitalA) {
+      hasDroppedCapitalA = true;
+      pendingClauseCapitalA = false;
+    }
+  };
 
   const withoutWildcards = (written: string): string => {
     const { dropped, text: bare } = dropWildcards(written);
@@ -279,48 +305,56 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
     const couldExclude = group !== undefined && !excludeNext;
     const prevQuoteEnd = closedQuoteEnd;
     closedQuoteEnd = undefined;
+    const wasPendingLeadingCapitalA = pendingLeadingCapitalA;
+    pendingLeadingCapitalA = false;
+    const wasAfterClauseBoundary = afterClauseBoundary;
+    afterClauseBoundary = false;
 
     if (phraseText !== undefined) {
-      pendingLeadingCapitalA = false;
       if (token.length >= 2 && token.endsWith('"')) closedQuoteEnd = index + token.length;
       if (isSearchable(phraseText)) {
+        pendingClauseCapitalA = false;
         noteTermAfterPending();
         hasWordOrPhrase = true;
         hasLeadingHyphen ||= couldExclude && index === hyphenatedAt;
         add({ quoted: true, text: withoutWildcards(phraseText).trim().replace(/\s+/g, ' ') });
+      } else {
+        flushPendingClauseCapitalA();
       }
     } else if (token === '(' || token === ')') {
-      pendingLeadingCapitalA = false;
+      flushPendingClauseCapitalA();
+      afterClauseBoundary = token === '(';
       hasParentheses = true;
     } else if (isOrToken(token)) {
-      if (pendingLeadingCapitalA) hasDroppedCapitalA = true;
-      pendingLeadingCapitalA = false;
+      hasDroppedCapitalA ||= wasPendingLeadingCapitalA;
+      flushPendingClauseCapitalA();
       pendingNear = false;
       pendingPipe = false;
       joinNext = true;
     } else if (token === 'NOT') {
-      pendingLeadingCapitalA = false;
+      flushPendingClauseCapitalA();
       pendingNear = false;
       pendingPipe = false;
       excludeNext = true;
     } else if (token === 'AND') {
-      pendingLeadingCapitalA = false;
+      flushPendingClauseCapitalA();
       pendingNear = false;
       pendingPipe = false;
     } else if (token === '|' || token === '||') {
-      if (pendingLeadingCapitalA) hasDroppedCapitalA = true;
-      pendingLeadingCapitalA = false;
+      hasDroppedCapitalA ||= wasPendingLeadingCapitalA;
+      flushPendingClauseCapitalA();
       if (hasWordOrPhrase) pendingPipe = true;
     } else {
-      pendingLeadingCapitalA = false;
       hasLowercaseOperator ||= token === 'or' || token === 'not';
       hasLeadingHyphen ||= couldExclude && LEADING_HYPHEN.test(token);
       if (token === '-') hyphenatedAt = index + 1;
 
       // Unsupported search syntax checks (outside quotes only; query itself is unchanged).
-      hasFieldTag ||= hasFieldTagSyntax(token, index, straightened, prevQuoteEnd);
+      const isTokenFieldTag = hasFieldTagSyntax(token, index, straightened, prevQuoteEnd);
+      hasFieldTag ||= isTokenFieldTag;
+      const isTokenProximity = PROXIMITY_TOKEN.test(token);
       if (
-        PROXIMITY_TOKEN.test(token) ||
+        isTokenProximity ||
         (index === prevQuoteEnd && QUOTE_PROXIMITY.test(token)) ||
         (token.includes('~') && WORD_FUZZY.test(token))
       ) {
@@ -337,18 +371,35 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
 
         const bare = stripEdgePunctuation(word);
         if (FUNCTION_WORDS.has(bare.toLowerCase())) {
+          flushPendingClauseCapitalA();
           if (bare === 'A') {
-            if (hasWordOrPhrase) hasDroppedCapitalA = true;
-            else pendingLeadingCapitalA = true;
+            if (!hasWordOrPhrase) pendingLeadingCapitalA = true;
+            else if (wasAfterClauseBoundary && word === 'A') pendingClauseCapitalA = true;
+            else hasDroppedCapitalA = true;
           }
         } else {
+          const isOperatorLike =
+            token === 'or' ||
+            token === 'not' ||
+            token === 'ANDNOT' ||
+            isStandaloneNear ||
+            isTokenProximity ||
+            isTokenFieldTag ||
+            /^and\/or$/i.test(token);
+          if (isOperatorLike) flushPendingClauseCapitalA();
+          else pendingClauseCapitalA = false;
           // The index reads a word that is split by a wildcard as a phrase.
           add({ quoted: word.includes(' '), text: word });
         }
         hasWordOrPhrase = true;
+      } else {
+        flushPendingClauseCapitalA();
       }
+      afterClauseBoundary = opensClauseAfter(word);
     }
   }
+
+  flushPendingClauseCapitalA();
 
   if (required.length === 0) return;
   return {
@@ -384,9 +435,13 @@ function hasFieldTagSyntax(
   // Known prefix tag before `:` + letter/quote/`(` (never `://`).
   const colon = token.indexOf(':');
   if (colon > 0 && token.slice(colon, colon + 3) !== '://') {
-    const prefix = token.slice(0, colon).toLowerCase();
+    const rawPrefix = token.slice(0, colon);
+    const prefix = rawPrefix.toLowerCase();
     const isDoajField = DOAJ_FIELD_PREFIX.test(prefix);
-    if (FIELD_PREFIX_TAGS.has(prefix) || isDoajField) {
+    const isKnownPrefix =
+      FIELD_PREFIX_TAGS.has(prefix) &&
+      (prefix.length !== 2 || rawPrefix === prefix || rawPrefix === rawPrefix.toUpperCase());
+    if (isKnownPrefix || isDoajField) {
       if (colon + 1 < token.length) {
         const after = token.slice(colon + 1);
         if (isDoajField ? /^[\p{L}\p{N}]/u.test(after) : /^\p{L}/u.test(after)) return true;
@@ -431,6 +486,12 @@ function hasFieldTagSyntax(
   }
 
   return false;
+}
+
+function opensClauseAfter(word: string): boolean {
+  if (word === '-') return true;
+  const last = word.at(-1);
+  return last !== undefined && CLAUSE_OPENING_END.has(last);
 }
 
 function hasOtherWildcardSyntax(token: string): boolean {
