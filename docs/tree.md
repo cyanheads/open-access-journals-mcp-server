@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 05:21:40
+Generated on: 2026-12-28 22:49:29
 
 ```text
 open-access-journals-mcp-server/
@@ -133,7 +133,6 @@ open-access-journals-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
