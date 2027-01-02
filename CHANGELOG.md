@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.2](changelog/0.2.x/0.2.2.md) — 2027-01-01
+
+Bundles DOAJ historical journal snapshots for change-log filters and sibling-ISSN pairing, adds title ISSN extraction and institution accent folding, renders deposited formula images as [image], exposes recorded-no policy flags, and fixes script, look-alike, and title-only withdrawal handling.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-12-28
 
 Fixes title-only cross-title withdrawals and re-addition history in oajournals_check_journals, pre-filters institution before article sampling in oajournals_find_venues, avoids false field-tag and subtitle capital-A notices, and updates the runtime and container image to Bun 1.5.0.
