@@ -136,6 +136,7 @@ out/
 *.7z
 *.dmg
 *.gz
+!assets/*.gz
 *.iso
 *.rar
 *.tar

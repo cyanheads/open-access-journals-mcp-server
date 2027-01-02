@@ -7,6 +7,7 @@
 import { Buffer } from 'node:buffer';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createFileStore, type FileStore } from '@/services/files/file-store.js';
+import { createHistoricalJournalsArchive } from '@/services/files/historical-journals.js';
 import { JOURNAL_STATUSES } from '@/services/journals/check-decision.js';
 import {
   entriesContaining,
@@ -383,6 +384,10 @@ describe('coverage', () => {
       ),
       withdrawal_log: expect.stringMatching(/^Loaded: 35 entries, .*2026-12-21\. /),
     });
+    const withdrawalDescription = describedBy(loaded).withdrawal_log ?? '';
+    expect(withdrawalDescription).not.toMatch(/can't be split by them|cannot be split/i);
+    expect(withdrawalDescription).toMatch(/historical journal file/i);
+    expect(withdrawalDescription).toMatch(/\d{4}-\d{2}-\d{2}/);
     expect(loaded.notes.join(' ')).not.toMatch(/not expanded/i);
     expect(loaded.notes.join(' ')).toMatch(
       /abbreviated journal titles are suggested as candidates/i,
@@ -421,6 +426,19 @@ describe('coverage', () => {
     );
     expect(describedBy(await list('coverage')).false_claims_list).toMatch(
       /^Loaded: 1 rows, with no date stated\. /,
+    );
+  });
+
+  it('reports the injected historical journal archive date in withdrawal_log coverage', async () => {
+    files.dispose();
+    files = createFileStore({
+      fetch: upstream.fetch,
+      historicalJournals: createHistoricalJournalsArchive([], { asOf: '2026-09-15' }),
+      leastJournals: 1,
+      now: clock.now,
+    });
+    expect(describedBy(await list('coverage')).withdrawal_log).toContain(
+      "DOAJ's bundled historical journal file (through 2026-09-15)",
     );
   });
 });

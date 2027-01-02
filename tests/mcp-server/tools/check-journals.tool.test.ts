@@ -10,6 +10,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { checkJournalsTool } from '@/mcp-server/tools/definitions/check-journals.tool.js';
+import { createHistoricalJournalsArchive } from '@/services/files/historical-journals.js';
 import { disposeServices, initServices } from '@/services/init-services.js';
 import {
   FIRST,
@@ -108,7 +109,11 @@ const FLAGS: Readonly<Record<string, (word: 'no' | 'yes') => string>> = {
   'result.journal.fees.apc': (word) => `APC ${word}`,
   'result.journal.fees.other_charges': (word) => `other charges ${word}`,
   'result.journal.fees.waiver': (word) => `waiver policy ${word}`,
+  'result.journal.policy.has_deposit_policy': (word) => `Deposit policy:** ${word}`,
+  'result.journal.policy.license_in_articles': (word) => `License in articles:** ${word}`,
   'result.journal.policy.plagiarism_screening': (word) => `Plagiarism screening:** ${word}`,
+  'result.journal.policy.uses_persistent_identifiers': (word) =>
+    `Uses persistent identifiers:** ${word}`,
   'result.journal.preserved': (word) => `Preserved:** ${word}`,
   'result.title_matches': (word) => `Title matches:** ${word}`,
 };
@@ -505,8 +510,13 @@ const COMPLETE: RawRecord = {
         ],
         url: 'https://example.org/apc?a=1&b=2',
       },
+      article: { license_display: ['Embed'] },
       copyright: { author_retains: false, url: 'https://example.org/copyright' },
-      deposit_policy: { service: ['Open Policy Finder'], url: 'https://example.org/deposit' },
+      deposit_policy: {
+        has_policy: true,
+        service: ['Open Policy Finder'],
+        url: 'https://example.org/deposit',
+      },
       discontinued_date: '2026-10-09',
       editorial: {
         board_url: 'https://example.org/board',
@@ -522,7 +532,7 @@ const COMPLETE: RawRecord = {
       license: [{ type: 'CC BY' }, { type: 'CC BY-NC' }],
       oa_start: 2009,
       other_charges: { has_other_charges: true, url: 'https://example.org/charges' },
-      pid_scheme: { scheme: ['DOI', 'ARK'] },
+      pid_scheme: { has_pid_scheme: true, scheme: ['DOI', 'ARK'] },
       pissn: FIRST,
       plagiarism: { detection: true, url: 'https://example.org/plagiarism' },
       preservation: {
@@ -625,6 +635,54 @@ describe('a value the record lacks', () => {
     expect(text).toContain(
       'APC not recorded; other charges not recorded; waiver policy not recorded',
     );
+  });
+
+  it('distinguishes recorded false policy booleans (none) from unrecorded sparse fields in detail full (#50)', async () => {
+    const recordedFalse = listedJournal('Revista de Educación', {
+      article: { license_display: ['No'] },
+      deposit_policy: { has_policy: false },
+      eissn: '1699-7778',
+      pid_scheme: { has_pid_scheme: false },
+      preservation: { has_preservation: false },
+    });
+    const sparse = listedJournal('Sparse Policy Journal', { pissn: FIRST });
+    serve({ listed: [recordedFalse, sparse] });
+
+    const { isError, structured, text } = await call({
+      detail: 'full',
+      journals: ['1699-7778', FIRST],
+    });
+    expect(isError).toBe(false);
+    const report = structured as unknown as Report;
+    expect(missingFromText(report, text)).toEqual([]);
+
+    expect(report.results[0]?.journal).toMatchObject({
+      preserved: false,
+      policy: {
+        has_deposit_policy: false,
+        license_in_articles: false,
+        uses_persistent_identifiers: false,
+      },
+    });
+    const [firstSection = '', secondSection = ''] = text.split(/^### Input 1:/m);
+    expect(firstSection).toContain('Preserved:** no');
+    expect(firstSection).toContain('Preservation services:** none');
+    expect(firstSection).toContain('National libraries:** none');
+    expect(firstSection).toContain('Deposit policy:** no');
+    expect(firstSection).toContain('Deposit policy directories:** none');
+    expect(firstSection).toContain('Uses persistent identifiers:** no');
+    expect(firstSection).toContain('Persistent identifiers:** none');
+    expect(firstSection).toContain('License in articles:** no');
+
+    expect(report.results[1]?.journal?.policy).not.toHaveProperty('has_deposit_policy');
+    expect(report.results[1]?.journal?.policy).not.toHaveProperty('uses_persistent_identifiers');
+    expect(report.results[1]?.journal?.policy).not.toHaveProperty('license_in_articles');
+    expect(secondSection).toContain('Preservation services:** not recorded');
+    expect(secondSection).toContain('Deposit policy:** not recorded');
+    expect(secondSection).toContain('Deposit policy directories:** not recorded');
+    expect(secondSection).toContain('Uses persistent identifiers:** not recorded');
+    expect(secondSection).toContain('Persistent identifiers:** not recorded');
+    expect(secondSection).toContain('License in articles:** not recorded');
   });
 });
 
@@ -1165,6 +1223,9 @@ describe('similar-title candidates on not_listed, cross-title withdrawals, abbre
       status: 'withdrawn',
       withdrawals: [{ date: '2019-09-17', issns: ['2409-7543'], title: 'Security issue' }],
     });
+    expect(report.results[0]?.guidance).toContain(
+      'The withdrawal is logged under another title for a shared ISSN, shown in withdrawals. Compare the two titles before treating them as one journal.',
+    );
     expect(report.results[1]).toMatchObject({
       candidates: [
         { issns: ['0717-0491', '2452-445X'], listed_now: true, title: 'Revista de Humanidades' },
@@ -1172,7 +1233,7 @@ describe('similar-title candidates on not_listed, cross-title withdrawals, abbre
           added_on: '2014-09-11',
           issns: ['1130-5029'],
           listed_now: false,
-          title: 'Revista de Humanidades',
+          title: 'Revista de Humanidade',
           withdrawn_on: '2025-05-25',
         },
       ],
@@ -1184,6 +1245,7 @@ describe('similar-title candidates on not_listed, cross-title withdrawals, abbre
       status: 'withdrawn',
       withdrawals: [{ date: '2026-05-16', issns: ['1444-3775'] }],
     });
+    expect(report.results[2]?.guidance).not.toContain('another title');
     expect(report.results[2]?.withdrawals?.[0]).not.toHaveProperty('title');
     expect(text).toContain('title: not recorded');
     expect(report.results[3]).toMatchObject({
@@ -1197,5 +1259,314 @@ describe('similar-title candidates on not_listed, cross-title withdrawals, abbre
       status: 'removed_no_reason',
       withdrawals: [{ date: '2016-05-09', issns: ['2322-4649', '2008-6466'] }],
     });
+  });
+
+  it('#43, #49, and #44: keeps structuredContent and content[] in parity across own-withdrawal precedence, embedded ISSNs, and historical sibling pairing', async () => {
+    const { asked } = serve({
+      added: [
+        ['Canadian Journal of Biotechnology', '2560-8304', '20-December-2017'],
+        ['Journal of Project Management', '2371-8374', '20-December-2017'],
+        ['Journal of large-scale research facilities JLSRF', '2412-8260', '3-April-2017'],
+        [
+          'Grenze International Journal of Engineering and Technology',
+          '2502-7131',
+          '15-December-2016',
+        ],
+      ],
+      journalFile: [
+        {
+          'Added on Date': '2012-11-01T00:00:00Z',
+          'Journal EISSN (online version)': '2050-084X',
+          'Journal title': 'eLife',
+        },
+        {
+          'Alternative title': 'Ebre 38: Revista Internacional de la Guerra Civil (1936-1939)',
+          'Journal EISSN (online version)': '1885-2580',
+          'Journal ISSN (print version)': '1696-2672',
+          'Journal title': 'Ebre 38',
+        },
+      ],
+      listed: [
+        listedJournal('eLife', { eissn: '2050-084X' }),
+        listedJournal('Ebre 38', {
+          alternative_title: 'Ebre 38: Revista Internacional de la Guerra Civil (1936-1939)',
+          eissn: '1885-2580',
+          pissn: '1696-2672',
+        }),
+      ],
+      withdrawn: [
+        [
+          'Journal of Project Management',
+          '2371-8374',
+          '26-November-2026',
+          'Journal not adhering to Best practice',
+        ],
+        ['Canadian Journal of Biotechnology', '2371-8374', '13-March-2025', 'Ceased publishing'],
+        [
+          'Journal of large-scale research facilities JLSRF',
+          '2364-091X',
+          '17-April-2025',
+          'Journal not adhering to Best Practice',
+        ],
+        [
+          'Journal für Mineralstoffwechsel & Muskuloskelettale Erkrankungen',
+          '2412-8260',
+          '20-April-2021',
+          'Journal is no longer Open Access',
+        ],
+        [
+          'CESS (Journal of Computer Engineering, System and Science)',
+          '2502-7131',
+          '17-February-2022',
+          'Journal not adhering to Best practice',
+        ],
+      ],
+    });
+
+    const report = await check([
+      { title: 'Canadian Journal of Biotechnology' },
+      { title: 'Journal of large-scale research facilities JLSRF' },
+      { title: 'Grenze International Journal of Engineering and Technology' },
+      { title: 'eLife 2050-084X' },
+      { title: 'Journal of Project Management, ISSN 2371-8366 (print), 2371-8374 (online)' },
+      { title: '(ISSN 2050-084X)' },
+      { title: 'Ebre 38: Revista Internacional de la Guerra Civil (1936-1939)' },
+      { issns: ['2050-084X'], title: 'eLife' },
+      { issns: ['2371-8366'] },
+      { issns: ['2371-8366'], title: 'Journal of Project Management' },
+    ]);
+
+    // #43
+    expect(report.results[0]).toMatchObject({
+      added_on: '2017-12-20',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [
+        { date: '2025-03-13', issns: ['2371-8374'], title: 'Canadian Journal of Biotechnology' },
+      ],
+    });
+    expect(report.results[0]?.withdrawals).toHaveLength(1);
+    expect(report.results[0]?.guidance).not.toContain('another title');
+    expect(report.results[1]).toMatchObject({
+      added_on: '2017-04-03',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2025-04-17', issns: ['2364-091X'] }],
+    });
+    expect(report.results[2]).toMatchObject({
+      added_on: '2016-12-15',
+      matched_by: 'title',
+      status: 'withdrawn',
+      withdrawals: [{ date: '2022-02-17', issns: ['2502-7131'] }],
+    });
+    expect(report.results[2]?.guidance).toContain('logged under another title for a shared ISSN');
+
+    // #49
+    expect(report.results[3]).toMatchObject({
+      guidance: 'Read ISSN 2050-084X from the title.',
+      journal: { title: 'eLife' },
+      matched_by: 'issn',
+      status: 'listed',
+      title_matches: true,
+    });
+    expect(report.results[4]).toMatchObject({
+      added_on: '2017-12-20',
+      matched_by: 'issn',
+      status: 'withdrawn',
+    });
+    expect(report.results[4]?.guidance).toMatch(
+      /^Read ISSNs 2371-8366 and 2371-8374 from the title\./,
+    );
+    expect(report.results[5]).toMatchObject({
+      guidance: 'Read ISSN 2050-084X from the title.',
+      journal: { title: 'eLife' },
+      matched_by: 'issn',
+      status: 'listed',
+    });
+    expect(report.results[5]).not.toHaveProperty('title_matches');
+    expect(report.results[6]).toMatchObject({
+      journal: { title: 'Ebre 38' },
+      matched_by: 'title',
+      status: 'listed',
+    });
+    expect(report.results[7]).toMatchObject({
+      journal: { title: 'eLife' },
+      matched_by: 'issn',
+      status: 'listed',
+      title_matches: true,
+    });
+    expect(report.results[7]).not.toHaveProperty('guidance');
+    expect(asked('issns')).toHaveLength(1);
+
+    // #44 (2371-8366 alone and with title -> withdrawn naming 2371-8374, never Canadian Journal of Biotechnology)
+    for (const idx of [8, 9] as const) {
+      expect(report.results[idx]).toMatchObject({
+        added_on: '2017-12-20',
+        matched_by: 'issn',
+        status: 'withdrawn',
+        withdrawals: [
+          {
+            date: '2026-11-26',
+            issns: ['2371-8374'],
+            reason: 'Journal not adhering to Best practice',
+            title: 'Journal of Project Management',
+          },
+        ],
+      });
+      expect(report.results[idx]?.withdrawals).toHaveLength(1);
+      expect(report.results[idx]?.guidance).toContain('2371-8374');
+      expect(report.results[idx]?.guidance).toContain('2371-8366');
+    }
+  });
+
+  it('#44: prefers a live listing on an archived paired ISSN over historical withdrawal and supports fixture archives', async () => {
+    disposeServices();
+    initServices({
+      historicalJournals: createHistoricalJournalsArchive(
+        [
+          {
+            asOf: '2026-10-27',
+            country: 'Canada',
+            issns: [FIRST, SECOND],
+            publisher: 'Paired Press',
+            title: 'Paired Live Journal',
+          },
+        ],
+        { asOf: '2026-10-27' },
+      ),
+      leastJournals: 1,
+      now: clock.now,
+    });
+
+    serve({
+      listed: [listedJournal('Paired Live Journal', { eissn: SECOND })],
+      withdrawn: [['Paired Live Journal', SECOND, '26-November-2026', 'Ceased publishing']],
+    });
+
+    const report = await check([
+      { issns: [FIRST] },
+      { issns: [FIRST], title: 'Paired Live Journal' },
+    ]);
+    expect(report.results[0]).toMatchObject({
+      candidates: [{ issns: [SECOND], listed_now: true, title: 'Paired Live Journal' }],
+      status: 'ambiguous',
+    });
+    expect(report.results[0]?.guidance).toContain(FIRST);
+    expect(report.results[0]?.guidance).toContain(SECOND);
+    expect(report.results[1]).toMatchObject({
+      candidates: [{ issns: [SECOND], listed_now: true, title: 'Paired Live Journal' }],
+      status: 'ambiguous',
+    });
+  });
+
+  it('#44 & #49: preserves content[] parity for Row 5/6 extraPaired guidance, single-letter/hyphenated ISSN qualifiers, same-year rejection, and non-ISSN prefixes', async () => {
+    disposeServices();
+    initServices({
+      historicalJournals: createHistoricalJournalsArchive(
+        [
+          {
+            asOf: '2026-10-27',
+            issns: [FIRST, THIRD],
+            title: 'Paired Same Title',
+          },
+          {
+            asOf: '2026-10-27',
+            issns: [SECOND, FOURTH],
+            title: 'Paired Old Name',
+          },
+        ],
+        { asOf: '2026-10-27' },
+      ),
+      leastJournals: 1,
+      now: clock.now,
+    });
+
+    serve({
+      journalFile: [
+        { 'Journal EISSN (online version)': THIRD, 'Journal title': 'Paired Same Title' },
+        { 'Journal EISSN (online version)': FOURTH, 'Journal title': 'Paired Renamed Live' },
+        { 'Journal EISSN (online version)': '2050-084X', 'Journal title': 'eLife' },
+      ],
+      listed: [
+        listedJournal('Paired Same Title', { eissn: THIRD }),
+        listedJournal('Paired Renamed Live', { eissn: FOURTH }),
+        listedJournal('eLife', { eissn: '2050-084X' }),
+      ],
+      withdrawn: [['Paired Old Name', SECOND, '1-March-2025', 'Ceased publishing']],
+    });
+
+    const report = await check([
+      { issns: [SECOND] },
+      { issns: [FIRST, SECOND], title: 'Paired Same Title' },
+      { title: 'eLife, ISSN (E): 2050-084X' },
+      { title: 'Annual Report 2012-2012' },
+      { title: 'Contact Journal, Tel: (+886-2) 2050-084X' },
+    ]);
+
+    expect(report.results[0]).toMatchObject({
+      candidates: [{ issns: [FOURTH], listed_now: true, title: 'Paired Renamed Live' }],
+      status: 'withdrawn',
+    });
+    expect(report.results[0]?.guidance).not.toContain('A journal with the same title');
+    expect(report.results[0]?.guidance).toContain(
+      `DOAJ's historical journal file pairs ${SECOND} with ${FOURTH}, which is listed now in candidates.`,
+    );
+
+    expect(report.results[1]).toMatchObject({
+      candidates: [
+        { issns: [THIRD], listed_now: true, title: 'Paired Same Title' },
+        { issns: [FOURTH], listed_now: true, title: 'Paired Renamed Live' },
+      ],
+      status: 'withdrawn',
+    });
+    expect(report.results[1]?.guidance).toContain(
+      `A journal with the same title is listed now under other ISSNs, and DOAJ's historical journal file also pairs ${SECOND} with ${FOURTH}, which is listed now in candidates.`,
+    );
+
+    expect(report.results[2]).toMatchObject({
+      guidance: 'Read ISSN 2050-084X from the title.',
+      journal: { title: 'eLife' },
+      matched_by: 'issn',
+      status: 'listed',
+      title_matches: true,
+    });
+    expect(report.results[3]?.status).toBe('title_unmatched');
+    expect(report.results[4]?.status).toBe('title_unmatched');
+  });
+
+  it('#44: preserves content[] parity for Row 6 (title_listed_elsewhere) with extraPaired historical pairing', async () => {
+    disposeServices();
+    initServices({
+      historicalJournals: createHistoricalJournalsArchive(
+        [
+          { asOf: '2026-10-27', issns: [FIRST, THIRD], title: 'Paired Same Title' },
+          { asOf: '2026-10-27', issns: [SECOND, FOURTH], title: 'Paired Old Name' },
+        ],
+        { asOf: '2026-10-27' },
+      ),
+      leastJournals: 1,
+      now: clock.now,
+    });
+    serve({
+      journalFile: [
+        { 'Journal EISSN (online version)': THIRD, 'Journal title': 'Paired Same Title' },
+        { 'Journal EISSN (online version)': FOURTH, 'Journal title': 'Paired Renamed Live' },
+      ],
+      listed: [
+        listedJournal('Paired Same Title', { eissn: THIRD }),
+        listedJournal('Paired Renamed Live', { eissn: FOURTH }),
+      ],
+    });
+    const row6Report = await check([{ issns: [FIRST, SECOND], title: 'Paired Same Title' }]);
+    expect(row6Report.results[0]).toMatchObject({
+      candidates: [
+        { issns: [THIRD], listed_now: true, title: 'Paired Same Title' },
+        { issns: [FOURTH], listed_now: true, title: 'Paired Renamed Live' },
+      ],
+      status: 'ambiguous',
+    });
+    expect(row6Report.results[0]?.guidance).toContain(
+      `DOAJ's historical journal file also pairs ${SECOND} with ${FOURTH}, which is listed now in candidates.`,
+    );
   });
 });

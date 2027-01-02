@@ -16,7 +16,13 @@ import {
 } from '@/services/files/change-log.js';
 import { FALSE_CLAIMS_SHEET, type FalseClaimsList } from '@/services/files/false-claims.js';
 import { type FileStore, JOURNAL_CSV_URL, type SourceRead } from '@/services/files/file-store.js';
+import {
+  type HistoricalJournalRecord,
+  type HistoricalJournalsArchive,
+  recordMatchesTitle,
+} from '@/services/files/historical-journals.js';
 import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
+import type { SnapshotRow } from '@/services/files/snapshot-types.js';
 import {
   findAbbreviatedTitles,
   findReducedTitles,
@@ -38,6 +44,7 @@ import {
   listedCandidate,
   type MatchedBy,
   needsPredecessors,
+  type PairedIssnEvidence,
   type RecordedRows,
   type SimilarMatchKind,
   titleCandidates,
@@ -48,7 +55,7 @@ import {
   describeJournal,
   type JournalDetail,
 } from '@/services/journals/describe-journal.js';
-import { normalizeIssn } from '@/services/journals/identifiers.js';
+import { extractIssnsFromTitle, normalizeIssn } from '@/services/journals/identifiers.js';
 import { shorterTitleKeys, titleKey, unbracketedTitleKey } from '@/services/journals/title-key.js';
 
 /** The most entries one call answers. A full result is about three times as long as a summary. */
@@ -78,7 +85,11 @@ const CANDIDATE_LIVE_ISSNS_CAP = 500;
 /** Entries read, and later answered, before other calls get a turn. */
 const ENTRIES_PER_TURN = 20;
 
+/** Most distinct valid ISSNs read from a title when `issns` is omitted. */
+const MAX_EXTRACTED_ISSNS = 4;
+
 const JOURNAL_SEARCH_URL = 'https://doaj.org/search/journals';
+const issnConjunction = new Intl.ListFormat('en', { type: 'conjunction' });
 
 /** One journal to check, as the caller wrote it. */
 export interface CheckEntry {
@@ -160,11 +171,22 @@ interface Question {
   shorterKeys: readonly string[];
 }
 
+/** One historical-archive pairing for an unlisted input ISSN. */
+interface HistoricalPairing {
+  inputIssn: string;
+  record: HistoricalJournalRecord;
+  siblings: readonly string[];
+}
+
 /** A question with what the files hold about it. */
 interface Case extends Question {
   addedUnderTitles: readonly ChangeEntry[];
   forIssns: RecordedRows;
   forTitle: RecordedRows;
+  /** Historical-archive pairings for unlisted input ISSNs (not in the live snapshot). */
+  historicalPairings: readonly HistoricalPairing[];
+  /** Distinct archived sibling ISSNs to check live in Stage 3 for unlisted input ISSNs. */
+  historicalSiblingIssns: readonly string[];
   /** Unsuperseded withdrawals under cross-title re-addition titles for title-only entries. */
   readdedTitleWithdrawals: readonly ChangeEntry[];
   /** Valid ISSNs of `readdedTitleWithdrawals`, checked live in Stage 3 without joining `sameTitle`. */
@@ -205,7 +227,7 @@ export async function checkJournals(
   const taken: ReadEntry[] = [];
   for (const entry of entries.slice(0, ENTRIES_PROCESSED[detail])) {
     if (taken.length % ENTRIES_PER_TURN === 0) await setImmediate();
-    taken.push(readEntry(entry));
+    taken.push(readEntry(entry, history));
   }
 
   const outcomes = new Map<string, Outcome>();
@@ -220,11 +242,27 @@ export async function checkJournals(
     }
   }
 
-  const wanted = [...cases.values()].flatMap(({ issns, readdedWithdrawalIssns, titleIssns }) => [
-    ...issns,
-    ...titleIssns,
-    ...readdedWithdrawalIssns,
-  ]);
+  const openedCases = [...cases.values()];
+  const hasUnlistedIssn = openedCases.some(({ issns }) =>
+    issns.some((issn) => !history.snapshot?.issns.has(issn)),
+  );
+  const historicalArchive = hasUnlistedIssn
+    ? await files.historicalJournals(call.ctx.signal)
+    : undefined;
+  if (historicalArchive) {
+    for (const opened of openedCases) {
+      attachHistoricalPairings(opened, history, historicalArchive);
+    }
+  }
+
+  const wanted = [
+    ...openedCases.flatMap(({ issns, readdedWithdrawalIssns, titleIssns }) => [
+      ...issns,
+      ...titleIssns,
+      ...readdedWithdrawalIssns,
+    ]),
+    ...openedCases.flatMap(({ historicalSiblingIssns }) => historicalSiblingIssns),
+  ];
   const listed = readListed(await index.findJournalsByIssn(wanted, call));
   const pending: {
     abbreviatedKey: string;
@@ -324,11 +362,13 @@ export async function checkJournals(
     } else if ('deferred' in outcome) {
       deferred.push({ input_index, input, reason: outcome.deferred });
     } else {
-      const { invalidIssns } = processed;
+      const { extractedIssns, invalidIssns } = processed;
+      const guidance = prependExtractedGuidance(extractedIssns, outcome.answer.guidance);
       results.push({
         input_index,
         input,
         ...outcome.answer,
+        ...(guidance !== undefined && { guidance }),
         ...(invalidIssns.length > 0 && { invalid_issns: invalidIssns }),
       });
     }
@@ -414,23 +454,60 @@ function currentSheet(change: ChangeKind): Pick<SourceCheck, 'url'> {
 }
 
 interface ReadEntry {
+  /** Valid ISSNs read out of `title` when `issns` was omitted and no exact title matched. */
+  extractedIssns: readonly string[];
   /** The same for entries that ask the same. */
   id: string;
   invalidIssns: string[];
   question: Question;
 }
 
-function readEntry({ issns = [], title = '' }: CheckEntry): ReadEntry {
+function hasExactTitleMatch(key: string, history: History): boolean {
+  return Boolean(
+    history.snapshot?.titles.has(key) ||
+      history.added?.titles.has(key) ||
+      history.withdrawn?.titles.has(key) ||
+      history.claims?.titles.has(key),
+  );
+}
+
+function prependExtractedGuidance(
+  extractedIssns: readonly string[],
+  guidance: string | undefined,
+): string | undefined {
+  if (extractedIssns.length === 0) return guidance;
+  const label = extractedIssns.length === 1 ? 'ISSN' : 'ISSNs';
+  const note = `Read ${label} ${issnConjunction.format(extractedIssns)} from the title.`;
+  return guidance ? `${note} ${guidance}` : note;
+}
+
+function readEntry({ issns, title = '' }: CheckEntry, history: History): ReadEntry {
   const valid = new Set<string>();
   const invalidIssns: string[] = [];
-  for (const given of issns) {
+  for (const given of issns ?? []) {
     const issn = normalizeIssn(given);
     if (issn) valid.add(issn);
     else invalidIssns.push(given);
   }
-  const givenTitle = titleKey(title);
-  const shorterKeys = givenTitle ? shorterTitleKeys(title) : [];
-  const abbreviatedKey = givenTitle ? unbracketedTitleKey(title) : '';
+  let extractedIssns: readonly string[] = [];
+  let effectiveTitle = title;
+  const rawTitleKey = titleKey(title);
+  if (
+    issns === undefined &&
+    history.snapshot !== undefined &&
+    rawTitleKey !== '' &&
+    !hasExactTitleMatch(rawTitleKey, history)
+  ) {
+    const extracted = extractIssnsFromTitle(title, MAX_EXTRACTED_ISSNS);
+    if (extracted) {
+      extractedIssns = extracted.issns;
+      for (const issn of extracted.issns) valid.add(issn);
+      effectiveTitle = extracted.title ?? '';
+    }
+  }
+  const givenTitle = effectiveTitle === title ? rawTitleKey : titleKey(effectiveTitle);
+  const shorterKeys = givenTitle ? shorterTitleKeys(effectiveTitle) : [];
+  const abbreviatedKey = givenTitle ? unbracketedTitleKey(effectiveTitle) : '';
   // Each shorter key begins the key of the title, so its length tells which one it is;
   // abbreviatedKey separates trailing brackets from other separators with the same words.
   const id = [
@@ -445,7 +522,7 @@ function readEntry({ issns = [], title = '' }: CheckEntry): ReadEntry {
     shorterKeys,
     ...(givenTitle && { givenTitle }),
   };
-  return { id, invalidIssns, question };
+  return { extractedIssns, id, invalidIssns, question };
 }
 
 interface KeyedRows<T> {
@@ -483,7 +560,7 @@ function openCase(question: Question, history: History): Case {
   const forTitle = recorded(history, 'titles', givenTitle === undefined ? [] : [givenTitle]);
   const baseTitleIssns = issnsOf(underTitles);
   const withdrawnUnderTitles =
-    issns.length === 0
+    issns.length === 0 && !hasUnsupersededOwnWithdrawal(forTitle, underTitles.withdrawn, history)
       ? withCrossTitleWithdrawals(underTitles.withdrawn, baseTitleIssns, history)
       : underTitles.withdrawn;
   const readdedTitleWithdrawals =
@@ -495,6 +572,8 @@ function openCase(question: Question, history: History): Case {
     addedUnderTitles: underTitles.added,
     forIssns,
     forTitle,
+    historicalPairings: [],
+    historicalSiblingIssns: [],
     readdedTitleWithdrawals,
     readdedWithdrawalIssns: issnsOf({
       added: [],
@@ -560,6 +639,30 @@ function findReaddedTitleWithdrawals(
     },
   );
   return matched.length > 0 ? newestFirst(matched) : [];
+}
+
+/**
+ * Whether any withdrawal under the queried title is unsuperseded under both
+ * `forTitle` and its own ISSN-expanded history. When true, cross-title
+ * withdrawals sharing an ISSN are not unioned into `withdrawnUnderTitles`, so
+ * mistyped ISSNs cannot precede an own withdrawal or split it into `ambiguous`.
+ */
+function hasUnsupersededOwnWithdrawal(
+  forTitle: RecordedRows,
+  ownWithdrawals: readonly ChangeEntry[],
+  history: History,
+): boolean {
+  if (ownWithdrawals.length === 0) return false;
+  const snapshotDate = history.snapshot?.date;
+  const forTitleLastListed = lastKnownListed(forTitle, snapshotDate);
+  return ownWithdrawals.some((entry) => {
+    if (isSuperseded(entry, forTitleLastListed)) return false;
+    const ownHistory = expandHistoryByIssns(
+      { added: [], snapshot: [], withdrawn: [entry] },
+      history,
+    );
+    return !isSuperseded(entry, lastKnownListed(ownHistory, snapshotDate));
+  });
 }
 
 /**
@@ -637,6 +740,34 @@ function expandHistoryByIssns(seed: RecordedRows, history: History): RecordedRow
   };
 }
 
+/**
+ * Looks up historical-archive sibling ISSNs for input ISSNs absent from the
+ * live journal snapshot. Journals already present in `history.snapshot` add
+ * zero extra Stage 3 ISSNs.
+ */
+function attachHistoricalPairings(
+  opened: Case,
+  history: History,
+  archive: HistoricalJournalsArchive,
+): void {
+  if (opened.issns.length === 0) return;
+  const inputSet = new Set(opened.issns);
+  const pairings: HistoricalPairing[] = [];
+  const siblingIssns = new Set<string>();
+  for (const inputIssn of opened.issns) {
+    if (history.snapshot?.issns.has(inputIssn)) continue;
+    for (const record of archive.pairedIssnsFor(inputIssn)) {
+      const siblings = record.issns.filter((issn) => !inputSet.has(issn));
+      if (siblings.length === 0) continue;
+      pairings.push({ inputIssn, record, siblings });
+      for (const sibling of siblings) siblingIssns.add(sibling);
+    }
+  }
+  if (pairings.length === 0) return;
+  opened.historicalPairings = pairings;
+  opened.historicalSiblingIssns = [...siblingIssns];
+}
+
 /** `undefined` when one of the entry's lookups was not answered. */
 function gather(opened: Case, live: Listed, history: History): UndecidedEvidence | undefined {
   const { snapshot, unread, withdrawn } = history;
@@ -644,12 +775,18 @@ function gather(opened: Case, live: Listed, history: History): UndecidedEvidence
     forIssns,
     forTitle,
     givenTitle,
+    historicalPairings,
+    historicalSiblingIssns,
     issns,
     readdedWithdrawalIssns,
     recordedTitles,
     titleIssns,
   } = opened;
-  if ([...issns, ...titleIssns, ...readdedWithdrawalIssns].some((issn) => live.unread.has(issn))) {
+  if (
+    [...issns, ...titleIssns, ...readdedWithdrawalIssns, ...historicalSiblingIssns].some((issn) =>
+      live.unread.has(issn),
+    )
+  ) {
     return;
   }
 
@@ -659,6 +796,7 @@ function gather(opened: Case, live: Listed, history: History): UndecidedEvidence
     ...recordsHolding(titleIssns, live.lookup),
     ...rowsUnder(live.titles, titlesOf(opened)),
   ]).filter((record) => !listedIds.has(record.id));
+  const paired = gatherPairedEvidence(historicalPairings, listedIds, live, history);
   const connected = new Set([...issns, ...[...listed, ...sameTitle].flatMap(recordIssns)]);
   const isApart = (entry: ChangeEntry) => !entry.issns.some((issn) => connected.has(issn));
   const answering = issns.length > 0 ? listed : sameTitle;
@@ -681,6 +819,7 @@ function gather(opened: Case, live: Listed, history: History): UndecidedEvidence
     issns,
     journalWithdrawals: newestFirst(rowsUnder(withdrawn?.issns, answering.flatMap(recordIssns))),
     listed: distinctJournals(listed),
+    ...(paired && { paired }),
     ...(readdedTitleWithdrawals.length > 0 && { readdedTitleWithdrawals }),
     recordedTitles,
     sameTitle: distinctJournals(sameTitle),
@@ -689,6 +828,86 @@ function gather(opened: Case, live: Listed, history: History): UndecidedEvidence
     ...(titleCandidateHistory && { titleCandidateHistory }),
     titleWithdrawals,
     unread,
+  };
+}
+
+function gatherPairedEvidence(
+  pairings: readonly HistoricalPairing[],
+  listedIds: ReadonlySet<string>,
+  live: Listed,
+  history: History,
+): PairedIssnEvidence | undefined {
+  if (pairings.length === 0) return;
+  const liveRecords: JournalRecord[] = [];
+  const liveInputIssns = new Set<string>();
+  const liveSiblingIssns = new Set<string>();
+  const liveLinks: { inputIssn: string; siblingIssn: string }[] = [];
+  const liveLinkSeen = new Set<string>();
+  const added: ChangeEntry[] = [];
+  const addedSeen = new Set<ChangeEntry>();
+  const snapshot: SnapshotRow[] = [];
+  const snapshotSeen = new Set<SnapshotRow>();
+  const withdrawn: { entry: ChangeEntry; inputIssn: string }[] = [];
+  const withdrawnInputsByEntry = new Map<ChangeEntry, Set<string>>();
+
+  for (const { inputIssn, record, siblings } of pairings) {
+    for (const sibling of siblings) {
+      const liveHits = (live.lookup.found.get(sibling) ?? []).filter(
+        (candidate) => !listedIds.has(candidate.id),
+      );
+      if (liveHits.length > 0) {
+        liveRecords.push(...liveHits);
+        liveInputIssns.add(inputIssn);
+        liveSiblingIssns.add(sibling);
+        const linkKey = `${inputIssn}\t${sibling}`;
+        if (!liveLinkSeen.has(linkKey)) {
+          liveLinkSeen.add(linkKey);
+          liveLinks.push({ inputIssn, siblingIssn: sibling });
+        }
+      }
+    }
+    for (const entry of rowsUnder(history.added?.issns, siblings)) {
+      if (!addedSeen.has(entry) && recordMatchesTitle(record, entry.title)) {
+        addedSeen.add(entry);
+        added.push(entry);
+      }
+    }
+    for (const row of rowsUnder(history.snapshot?.issns, siblings)) {
+      if (
+        !snapshotSeen.has(row) &&
+        (recordMatchesTitle(record, row.title) || recordMatchesTitle(record, row.alternativeTitle))
+      ) {
+        snapshotSeen.add(row);
+        snapshot.push(row);
+      }
+    }
+    for (const entry of rowsUnder(history.withdrawn?.issns, siblings)) {
+      if (!recordMatchesTitle(record, entry.title)) continue;
+      let seenInputs = withdrawnInputsByEntry.get(entry);
+      if (!seenInputs) {
+        seenInputs = new Set();
+        withdrawnInputsByEntry.set(entry, seenInputs);
+      }
+      if (!seenInputs.has(inputIssn)) {
+        seenInputs.add(inputIssn);
+        withdrawn.push({ entry, inputIssn });
+      }
+    }
+  }
+
+  const liveDistinct = distinctJournals(eachOnce(liveRecords));
+  if (liveDistinct.length === 0 && withdrawn.length === 0) return;
+  const sortedWithdrawals = newestFirst([...withdrawnInputsByEntry.keys()]);
+  const orderIndex = new Map(sortedWithdrawals.map((entry, idx) => [entry, idx]));
+  withdrawn.sort((a, b) => (orderIndex.get(a.entry) ?? 0) - (orderIndex.get(b.entry) ?? 0));
+  return {
+    added,
+    live: liveDistinct,
+    liveInputIssns: [...liveInputIssns],
+    liveLinks,
+    liveSiblingIssns: [...liveSiblingIssns],
+    snapshot,
+    withdrawn,
   };
 }
 

@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { listChangesTool } from '@/mcp-server/tools/definitions/list-changes.tool.js';
+import { createHistoricalJournalsArchive } from '@/services/files/historical-journals.js';
 import { disposeServices, initServices } from '@/services/init-services.js';
 import { PLOS_ONE } from '../../fixtures/index-controls.js';
 import { FILES_RECOVERY, FILES_UNAVAILABLE, invalidCursor } from '../../fixtures/texts.js';
@@ -20,10 +21,12 @@ import { answerOf, failureOf, movedTo, textOf, walkPages } from '../../helpers/t
 import { hang, htmlPage, isIndexRequest, refuseConnection } from '../../helpers/upstream.js';
 import {
   csv,
+  csvFileAnswer,
   type Endpoint,
   fakeUpstream,
   heldAnswer,
   htmlAnswer,
+  journalCsv,
   sheetAnswer,
   type Upstream,
   withdrawnSheet,
@@ -44,6 +47,7 @@ type Input = z.input<typeof listChangesTool.input>;
 type Change = z.infer<typeof listChangesTool.output>['changes'][number];
 interface Page {
   changes: Change[];
+  filters_applied: Record<string, boolean | number | string | string[]>;
   listed_now_checked: boolean;
   log_through: string;
   next_cursor?: string;
@@ -68,6 +72,7 @@ beforeEach(() => {
       const request = new Request(input, init);
       return isIndexRequest(request) ? answerSearch(request) : files.fetch(request);
     },
+    leastJournals: 1,
     now: clock.now,
   });
 });
@@ -185,6 +190,17 @@ describe('withdrawals', () => {
     expect(row('Conflict & Communication Online')).toEqual({
       date: '2026-12-14',
       issns: ['1618-0747'],
+      journal_file: {
+        as_of: '2026-10-27',
+        country: 'Germany',
+        issns: ['1618-0747'],
+        publisher: 'Berlin Regener Publishing House',
+        subjects: [
+          'Philosophy. Psychology. Religion: Psychology',
+          'Social Sciences: Sociology (General)',
+        ],
+        title: 'Conflict & Communication Online',
+      },
       listed_now: true,
       reason: 'Ceased publishing',
       title: 'Conflict & Communication Online',
@@ -216,6 +232,14 @@ describe('withdrawals', () => {
     expect(row('Cross-Currents: East Asian History and Culture Review')).toEqual({
       date_text: '12-Aug-0202',
       issns: ['2158-9674'],
+      journal_file: {
+        as_of: '2021-04-30',
+        country: 'United States',
+        issns: ['2158-9666', '2158-9674'],
+        publisher: 'University of Hawaii Press',
+        subjects: ['History (General) and history of Europe: History of Asia'],
+        title: 'Cross-Currents: East Asian History and Culture Review',
+      },
       listed_now: false,
       reason: 'Ceased publishing',
       title: 'Cross-Currents: East Asian History and Culture Review',
@@ -223,6 +247,14 @@ describe('withdrawals', () => {
     expect(row('AASA Journal of Scholarship and Practice')).toEqual({
       date: '2016-05-09',
       issns: ['1550-9850', '1931-6569'],
+      journal_file: {
+        as_of: '2015-09-09',
+        country: 'United States',
+        issns: ['1550-9850', '1931-6569'],
+        publisher: 'American Association of School Administrators',
+        subjects: ['Education: Education (General)'],
+        title: 'AASA Journal of Scholarship and Practice',
+      },
       listed_now: false,
       reason: BULK_REASON,
       title: 'AASA Journal of Scholarship and Practice',
@@ -239,6 +271,8 @@ describe('withdrawals', () => {
   it('do not need the other lists', async () => {
     await list();
     expect(files.requested().toSorted()).toEqual([
+      'csv-file',
+      'csv-link',
       'removed-2016',
       'withdrawn-archived',
       'withdrawn-current',
@@ -272,6 +306,14 @@ describe('additions', () => {
     // A blank date has no text to show either.
     expect(page.changes[5]).toEqual({
       issns: ['2444-8656'],
+      journal_file: {
+        as_of: '2024-03-28',
+        country: 'Poland',
+        issns: ['2444-8656'],
+        publisher: 'Sciendo',
+        subjects: ['Science: Mathematics'],
+        title: 'Applied Mathematics and Nonlinear Sciences',
+      },
       listed_now: false,
       title: 'Applied Mathematics and Nonlinear Sciences',
     });
@@ -845,7 +887,7 @@ describe('failures', () => {
   ])('turn down %j, whose filter has nothing to work on', async (input) => {
     const error = await failure(input);
     const hint =
-      'Use since and until only with withdrawn or added, and reason_contains only with withdrawn.';
+      'Use since, until, country, publisher, and subject only with withdrawn or added, and reason_contains only with withdrawn.';
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'conflicting_filters', recovery: { hint } },
@@ -858,8 +900,11 @@ describe('failures', () => {
   it('do not come from filters left blank', async () => {
     const page = await list({
       change: 'false_claim',
+      country: '',
+      publisher: ' ',
       reason_contains: ' ',
       since: '',
+      subject: '  ',
       title_contains: '   ',
     });
     expect(page.total).toBe(11);
@@ -870,7 +915,7 @@ describe('failures', () => {
     'turn down punctuation-only %j in title_contains and reason_contains before loading sheets',
     async (value) => {
       const hint =
-        'Give at least one letter or digit in title_contains or reason_contains, or leave the filter out.';
+        'Give at least one letter or digit in title_contains, reason_contains, or publisher, or leave the filter out.';
       for (const [field, input] of [
         ['title_contains', { title_contains: value }],
         ['reason_contains', { reason_contains: value }],
@@ -957,6 +1002,7 @@ describe('both surfaces', () => {
           title: 'Physics',
         },
       ],
+      filters_applied: {},
       listed_now_checked: true,
       log_through: '2026-12-03',
       next_cursor: expect.any(String),
@@ -1002,5 +1048,264 @@ describe('both surfaces', () => {
       '\\- \\<b>no\\</b> articles\\',
       '\\- C:\\old\\\\ · listed now: not checked',
     ]);
+  });
+});
+
+describe('#44: country, publisher, subject filters and journal_file enrichment', () => {
+  it('filters withdrawals by country, publisher, and subject using the bundled archive, counts unjoined rows in notice only when set, and renders journal_file on both surfaces', async () => {
+    const result = await call({
+      country: 'ID',
+      since: '2026-08-01',
+      until: '2026-12-22',
+    });
+    expect(result.isError).toBeFalsy();
+    const page = answerOf<Page>(result);
+    expect(page.filters_applied).toEqual({
+      country: ['Indonesia'],
+      since: '2026-08-01',
+      until: '2026-12-22',
+    });
+    expect(page.total).toBe(3);
+    expect(page.changes.map((c) => c.title)).toEqual([
+      'Psychocentrum Review',
+      'Lingua Franca: Jurnal Bahasa, Sastra, dan Pengajarannya',
+      'Vok@Sindo: Jurnal Ilmu-Ilmu Terapan dan Hasil Karya Nyata',
+    ]);
+    // Every row in 2026-08-01..2026-12-22 is joined in the sample, so no unjoined notice here;
+    // widening to 2026-05-01 includes two unjoined rows (Revista Cubana & blank-title 1444-3775).
+    expect(page.notice).toBeUndefined();
+    const wider = await list({ country: 'ID', since: '2026-05-01', until: '2026-12-22' });
+    expect(wider.total).toBe(3);
+    expect(wider.notice).toBe(
+      'Entries left out because they could not be matched to a DOAJ journal file for country, publisher, or subject: 2.',
+    );
+    // Without country/publisher/subject, the unjoined-row notice is omitted.
+    const unfiltered = await list({ since: '2026-05-01', until: '2026-12-22' });
+    expect(unfiltered.notice).toBeUndefined();
+
+    for (const row of page.changes) {
+      expect(row.journal_file).toMatchObject({
+        as_of: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        country: 'Indonesia',
+        issns: expect.any(Array),
+        subjects: expect.any(Array),
+        title: expect.any(String),
+      });
+    }
+    const text = textOf(result);
+    expect(text).toContain(
+      '**Filters:** since = 2026-08-01; until = 2026-12-22; country = Indonesia',
+    );
+    expect(text).toContain('  - **Journal file:** title: Psychocentrum Review');
+    expect(text).toContain('country: Indonesia');
+
+    // Publisher phrase match + subject hierarchy match on withdrawn and added
+    const byPublisher = await list({ publisher: 'PAGEPress' });
+    expect(titles(byPublisher)).toEqual([
+      'Archivio Italiano di Urologia e Andrologia',
+      'Entomologia',
+      'Wine Studies',
+    ]);
+    expect(byPublisher.filters_applied).toEqual({ publisher: ['PAGEPress'] });
+
+    const bySubject = await list({ change: 'added', subject: 'QA1-939' });
+    expect(titles(bySubject)).toEqual([
+      'Applied Mathematics and Nonlinear Sciences',
+      'AUT Journal of Mathematics and Computing',
+      'Автоматика и телемеханика',
+    ]);
+    expect(bySubject.filters_applied).toEqual({ subject: ['Mathematics'] });
+  });
+
+  it('works offline via bundled SubjectIndex when live journal CSV fails, and overlays live CSV when newer as_of wins', async () => {
+    // 1. Offline degrade: live CSV fails, subject/country/publisher still work via bundled archive.
+    files.answers['csv-link'] = htmlAnswer;
+    const offline = await list({ change: 'added', country: 'BR', subject: 'Social Sciences' });
+    expect(offline.total).toBeGreaterThan(0);
+    expect(offline.changes.every((c) => c.journal_file?.country === 'Brazil')).toBe(true);
+    expect(
+      offline.changes.every(
+        (c) => c.journal_file?.as_of === '2026-10-27' || c.journal_file?.as_of === '2026-01-01',
+      ),
+    ).toBe(true);
+
+    // 2. Live CSV overlay: live snapshot (2026-11-21) is strictly newer than archive (2026-10-27).
+    disposeServices();
+    files = fakeUpstream();
+    files.answers['csv-file'] = csvFileAnswer(
+      journalCsv([
+        {
+          'Country of publisher': 'Brazil',
+          'Journal EISSN (online version)': '2602-2974',
+          'Journal title': 'Türk Yoğun Bakım Dergisi',
+          Publisher: 'Overlay Publisher Press',
+          Subjects: 'Medicine: Internal medicine',
+        },
+      ]),
+    );
+    initServices({
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        return isIndexRequest(request) ? answerSearch(request) : files.fetch(request);
+      },
+      leastJournals: 1,
+      now: clock.now,
+    });
+    const overlaid = await list({
+      change: 'added',
+      country: 'BR',
+      publisher: 'Overlay Publisher',
+      title_contains: 'yogun bakim',
+    });
+    expect(overlaid.total).toBe(1);
+    expect(overlaid.changes[0]?.journal_file).toEqual({
+      as_of: '2026-11-21',
+      country: 'Brazil',
+      issns: ['2602-2974'],
+      publisher: 'Overlay Publisher Press',
+      subjects: ['Medicine: Internal medicine'],
+      title: 'Türk Yoğun Bakım Dergisi',
+    });
+  });
+
+  it('keeps listed_now strictly on entry.issns without adding journal_file.issns to live index requests', async () => {
+    const page = await list({ title_contains: 'cross-currents' });
+    expect(page.total).toBe(1);
+    expect(page.changes[0]?.issns).toEqual(['2158-9674']);
+    expect(page.changes[0]?.journal_file?.issns).toEqual(['2158-9666', '2158-9674']);
+    expect(index.seen).toHaveLength(1);
+    expect(index.seen[0]?.query).toContain('2158-9674');
+    expect(index.seen[0]?.query).not.toContain('2158-9666');
+  });
+
+  it('supports fixture archive injection, retired historical subjects, sparse journal_file formatting, Markdown escaping, zero-hit hints, and cursor binding', async () => {
+    disposeServices();
+    const fixture = createHistoricalJournalsArchive(
+      [
+        {
+          asOf: '2020-05-01',
+          country: 'DE',
+          issns: ['2090-3758', '2090-3677'],
+          publisher: 'Alpha *Press* | [Site](https://example.org)',
+          subjects: ['Fine Arts: Painting'],
+          title: 'Journal One',
+        },
+        {
+          asOf: '2019-01-01',
+          issns: ['2447-018X'],
+          title: 'Sparse Journal',
+        },
+      ],
+      { asOf: '2020-05-01', subjectCodes: { 'Fine Arts: Painting': 'ND' } },
+    );
+    files = fakeUpstream();
+    files.answers['csv-link'] = htmlAnswer;
+    serveWithdrawals([
+      ['Journal One', '2090-3758', '3-December-2026', 'Ceased publishing'],
+      ['Sparse Journal', '2447-018X', '2-December-2026', 'Ceased publishing'],
+      ['Unjoined Journal', '1234-5679', '1-December-2026', 'Ceased publishing'],
+    ]);
+    initServices({
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        return isIndexRequest(request) ? answerSearch(request) : files.fetch(request);
+      },
+      historicalJournals: fixture,
+      leastJournals: 1,
+      now: clock.now,
+    });
+
+    // Retired subject matches offline + Markdown in journal_file is escaped via _text.ts
+    const byRetired = await call({ publisher: 'Alpha*', subject: 'ND' });
+    expect(byRetired.isError).toBeFalsy();
+    const retiredPage = answerOf<Page>(byRetired);
+    expect(retiredPage.total).toBe(1);
+    expect(retiredPage.notice).toContain('Wildcards (* and ?) in publisher were ignored.');
+    expect(retiredPage.notice).toContain('could not be matched to a DOAJ journal file');
+    const retiredText = textOf(byRetired);
+    expect(retiredText).toContain('Alpha \\*Press\\* \\| \\[Site\\](https://example.org)');
+    expect(retiredText).toContain('subjects: Fine Arts: Painting');
+    expect(retiredText).toContain('as of 2020-05-01');
+
+    // Sparse journal_file renders absent publisher/country/subjects as not recorded
+    const sparse = await call({ title_contains: 'sparse journal' });
+    const sparseText = textOf(sparse);
+    expect(sparseText).toContain(
+      '  - **Journal file:** title: Sparse Journal · ISSN 2447-018X · publisher: not recorded · country: not recorded · subjects: not recorded · as of 2019-01-01',
+    );
+
+    // Zero-hit notice lists country, publisher, and subject in Widen or drop:
+    const zeroHit = await list({ country: 'BR', publisher: 'Nonexistent', subject: 'Fine Arts' });
+    expect(zeroHit.total).toBe(0);
+    expect(zeroHit.notice).toContain('Widen or drop: country, publisher, subject.');
+
+    // Cursor is bound to country/publisher/subject
+    const first = await list({ limit: 1 });
+    expect(await failure({ country: 'DE', cursor: first.next_cursor })).toMatchObject(
+      invalidCursor('This cursor belongs to another tool or to different inputs.'),
+    );
+  });
+
+  it('never populates journal_file on false_claim and rejects country, publisher, and subject with conflicting_filters before loading files', async () => {
+    const claimsPage = await list({ change: 'false_claim' });
+    expect(claimsPage.changes.every((row) => !('journal_file' in row))).toBe(true);
+    files = fakeUpstream();
+    disposeServices();
+    initServices({
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        return isIndexRequest(request) ? answerSearch(request) : files.fetch(request);
+      },
+      leastJournals: 1,
+      now: clock.now,
+    });
+    for (const input of [
+      { change: 'false_claim', country: 'BR' },
+      { change: 'false_claim', publisher: 'Elsevier' },
+      { change: 'false_claim', subject: 'Medicine' },
+    ] as Input[]) {
+      const error = await failure(input);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'conflicting_filters', retryable: false },
+      });
+      expect(files.requested()).toEqual([]);
+    }
+  });
+
+  it('throws unknown_filter_value for bad country/subject and invalid_query for punctuation-only publisher', async () => {
+    const badCountry = await failure({ country: 'Atlantis' });
+    expect(badCountry).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'unknown_filter_value',
+        recovery: {
+          hint: 'Call oajournals_list_reference with topic subjects or countries and part of the name in contains, then pass a returned value.',
+        },
+        retryable: false,
+      },
+    });
+    expect(files.requested()).toEqual([]);
+
+    const badPublisher = await failure({ publisher: '—' });
+    expect(badPublisher).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'invalid_query',
+        recovery: {
+          hint: 'Give at least one letter or digit in title_contains, reason_contains, or publisher, or leave the filter out.',
+        },
+        retryable: false,
+      },
+    });
+    expect(files.requested()).toEqual([]);
+
+    // Offline subject validation works without live CSV
+    files.answers['csv-link'] = htmlAnswer;
+    const badSubject = await failure({ subject: 'Zymurgy Studies' });
+    expect(badSubject).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'unknown_filter_value', retryable: false },
+    });
   });
 });

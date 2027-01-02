@@ -14,16 +14,29 @@ import {
 } from '@/services/files/change-log.js';
 import type { FalseClaimsList } from '@/services/files/false-claims.js';
 import type { SourceRead } from '@/services/files/file-store.js';
+import {
+  type HistoricalJournalsArchive,
+  type HistoricalMatch,
+  mergeSubjectIndexes,
+} from '@/services/files/historical-journals.js';
+import type { JournalSnapshot } from '@/services/files/journal-snapshot.js';
+import type { SnapshotRow } from '@/services/files/snapshot-types.js';
 import { callDeadline } from '@/services/http/deadline.js';
 import type { IndexCall } from '@/services/index-api/index-service.js';
 import { isSearchable } from '@/services/index-api/query-text.js';
 import { getClock, getFileStore, getIndexService } from '@/services/init-services.js';
+import {
+  type AppliedFilters,
+  type PolicyFilters,
+  resolvePolicyFilters,
+} from '@/services/journals/filters.js';
 import { containsWords, foldText } from '@/services/journals/title-key.js';
+import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
 import { writeNotice } from './_notices.js';
-import { blankAsUnset } from './_schemas.js';
-import { labeled, NOT_RECORDED, nextPage, recorded, recordedList } from './_text.js';
+import { blankAsUnset, policyFilterShape } from './_schemas.js';
+import { labeled, NOT_RECORDED, nestedField, nextPage, recorded, recordedList } from './_text.js';
 
 const NAME = 'oajournals_list_changes';
 
@@ -69,7 +82,7 @@ function fromClaims({ entries, sheet, updatedOn }: FalseClaimsList): List {
   return { entries, through: updatedOn ?? NOT_RECORDED, urls: [sheet.url] };
 }
 
-/** An entry as callers see it, before its live check. */
+/** An entry as callers see it, before its live check and journal-file join. */
 function toRow({ continuation, date, dateText, issns, reason, title }: ListEntry) {
   return {
     ...(title !== undefined && { title }),
@@ -81,10 +94,70 @@ function toRow({ continuation, date, dateText, issns, reason, title }: ListEntry
   };
 }
 
+function toJournalFile(match: HistoricalMatch) {
+  return {
+    title: match.title,
+    issns: [...match.issns],
+    ...(match.publisher !== undefined && { publisher: match.publisher }),
+    ...(match.country !== undefined && { country: match.country }),
+    subjects: [...match.subjects],
+    as_of: match.asOf,
+  };
+}
+
+const EMPTY_LIST: readonly never[] = [];
+
+/** Adapts a {@link HistoricalMatch} to the `SnapshotRow` fields read by country/publisher/subject filters. */
+function asFilterRow(match: HistoricalMatch): SnapshotRow {
+  return {
+    addedAt: match.asOf,
+    ...(match.country !== undefined && { country: match.country }),
+    issns: match.issns,
+    languages: EMPTY_LIST,
+    licenses: EMPTY_LIST,
+    preserved: false,
+    prices: EMPTY_LIST,
+    ...(match.publisher !== undefined && { publisher: match.publisher }),
+    recordId: '',
+    reviewProcess: EMPTY_LIST,
+    subjectPaths: match.subjects,
+    title: match.title,
+  };
+}
+
+const journalFileSchema = z
+  .object({
+    title: z.string().describe('Journal title in the matched DOAJ journal file.'),
+    issns: z
+      .array(z.string())
+      .describe('Normalized ISSNs recorded for the journal in the matched journal file.'),
+    publisher: z
+      .string()
+      .optional()
+      .describe("Publisher's name. Absent when the matched journal file does not state it."),
+    country: z
+      .string()
+      .optional()
+      .describe(
+        "Publisher's country, named as the country filter accepts it. Absent when the matched journal file does not state it.",
+      ),
+    subjects: z
+      .array(z.string())
+      .describe(
+        'Full Library of Congress subject paths from the matched journal file. Empty when none is recorded.',
+      ),
+    as_of: z
+      .string()
+      .describe('Date of the journal file edition these facts come from, YYYY-MM-DD.'),
+  })
+  .describe(
+    "Facts from DOAJ's bundled historical journal file or live journal file, joined on a shared ISSN and matching title. Absent when unmatched, and never present on false_claim.",
+  );
+
 export const listChangesTool = tool(NAME, {
   title: 'List withdrawn and added journals',
   description:
-    'List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date and title, and withdrawals by reason. Each row with an ISSN says whether that ISSN is listed now, because many withdrawn journals return. The logs record no country, subject, or publisher: for additions by country or subject that are still listed, call oajournals_search_journals with those filters and added_since. Withdrawals cannot be split that way.',
+    "List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date, title, country, publisher, and subject, and withdrawals by reason. Country, publisher, subject, and paired ISSNs are joined by ISSN and title from DOAJ's bundled historical journal files (credited to DOAJ) and the live journal file when loaded; unmatched rows are counted in notice when those filters are used. Each row with an ISSN says whether that ISSN is listed now, because many withdrawn journals return.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -102,6 +175,15 @@ export const listChangesTool = tool(NAME, {
     ),
     reason_contains: blankAsUnset(z.string().max(500).optional()).describe(
       'Keep only withdrawals whose reason holds every one of these words, matched as in title_contains. oajournals_list_reference topic withdrawal_reasons lists the reasons.',
+    ),
+    country: policyFilterShape.country.describe(
+      "Countries of the journal's publisher, any of which may match, as two- or three-letter ISO 3166-1 codes such as BR or BRA, dotted initialisms such as U.S.A. or U.K., or English names and common aliases. Only for withdrawn and added (matched via DOAJ's journal files); not for false_claim.",
+    ),
+    publisher: policyFilterShape.publisher.describe(
+      'Publisher names, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, so University Press finds every publisher with those words together. & and "and" find each other. Only for withdrawn and added (matched via DOAJ\'s journal files); not for false_claim.',
+    ),
+    subject: policyFilterShape.subject.describe(
+      "Subjects, any of which may match, narrower subjects included. Each is a term such as Surgery, a path such as Medicine: Surgery, or a Library of Congress code such as R or QA1-939. oajournals_list_reference topic subjects lists them. Only for withdrawn and added (matched via DOAJ's journal files); not for false_claim.",
     ),
     limit: limit.schema.describe('Most rows to return.'),
     cursor: blankAsUnset(z.string().optional()).describe(
@@ -151,6 +233,7 @@ export const listChangesTool = tool(NAME, {
               .describe(
                 'Whether a journal with one of these ISSNs is listed today. false covers these ISSNs only: the journal can be listed under another one. Absent when the row has no ISSN or could not be checked.',
               ),
+            journal_file: journalFileSchema.optional(),
           })
           .describe('One entry of the list.'),
       )
@@ -169,6 +252,7 @@ export const listChangesTool = tool(NAME, {
         `How far the source reaches, YYYY-MM-DD: its newest entry, or the day the false-claims list was last updated. "${NOT_RECORDED}" when that list doesn't say.`,
       ),
     order_applied: z.string().describe('Order of the entries.'),
+    filters_applied: appliedFiltersSchema,
     source_name: z.string().describe('The source to credit.'),
     source_urls: z.array(z.string()).describe('The public sheets the entries come from.'),
     listed_now_checked: z
@@ -180,6 +264,7 @@ export const listChangesTool = tool(NAME, {
     total: { label: 'Total' },
     log_through: { label: 'Source reaches' },
     order_applied: { render: (text) => labeled('Order', recorded(text)) },
+    filters_applied: { render: appliedFiltersText },
     source_name: { render: (text) => labeled('Source', recorded(text)) },
     // This server's own constants, so an autolink holds them as they are.
     source_urls: { render: (urls) => labeled('Sheets', urls.map((url) => `<${url}>`).join(' ')) },
@@ -198,18 +283,27 @@ export const listChangesTool = tool(NAME, {
     {
       reason: 'conflicting_filters',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A date was given with false_claim, or reason_contains without withdrawn.',
+      when: 'A date, country, publisher, or subject was given with false_claim, or reason_contains without withdrawn.',
       retryable: false,
       recovery:
-        'Use since and until only with withdrawn or added, and reason_contains only with withdrawn.',
+        'Use since, until, country, publisher, and subject only with withdrawn or added, and reason_contains only with withdrawn.',
     },
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'title_contains or reason_contains holds no letter or digit.',
+      when: 'title_contains, reason_contains, or publisher holds no letter or digit.',
       retryable: false,
       recovery:
-        'Give at least one letter or digit in title_contains or reason_contains, or leave the filter out.',
+        'Give at least one letter or digit in title_contains, reason_contains, or publisher, or leave the filter out.',
+    },
+    {
+      reason: 'unknown_filter_value',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "A country or subject isn't recognized.",
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Call oajournals_list_reference with topic subjects or countries and part of the name in contains, then pass a returned value.',
     },
     {
       reason: 'invalid_cursor',
@@ -223,10 +317,16 @@ export const listChangesTool = tool(NAME, {
   ],
 
   async handler(input, ctx) {
-    const { change, cursor, reason_contains, title_contains } = input;
+    const { change, country, cursor, publisher, reason_contains, subject, title_contains } = input;
     let { since, until } = input;
     if (change === 'false_claim' && (since ?? until) !== undefined) {
       throw ctx.fail('conflicting_filters', 'The false-claims list has no dates to filter by.');
+    }
+    if (change === 'false_claim' && (country ?? publisher ?? subject) !== undefined) {
+      throw ctx.fail(
+        'conflicting_filters',
+        'The false-claims list cannot be filtered by country, publisher, or subject.',
+      );
     }
     if (change !== 'withdrawn' && reason_contains !== undefined) {
       throw ctx.fail('conflicting_filters', 'Only withdrawals have a reason to filter by.');
@@ -254,8 +354,38 @@ export const listChangesTool = tool(NAME, {
       [since, until] = [until, since];
     }
 
+    const hasJournalFilter = (country ?? publisher ?? subject) !== undefined;
+    let journalFilters: PolicyFilters | undefined;
+    // Validate country and publisher before any sheet fetch when subject does not need a SubjectIndex.
+    if (change !== 'false_claim' && subject === undefined && hasJournalFilter) {
+      journalFilters = resolvePolicyFilters({ apc_currency: 'USD', country, publisher }, undefined);
+    }
+
     const deadline = callDeadline(ctx, getClock());
-    const list = await readList(change, ctx.signal, deadline.remainingMs());
+    let list: SourceRead<List>;
+    let archive: HistoricalJournalsArchive | undefined;
+    let liveSnapshot: JournalSnapshot | undefined;
+    if (change === 'false_claim') {
+      list = await readList(change, ctx.signal, deadline.remainingMs());
+    } else {
+      const files = getFileStore();
+      const [listRead, loadedArchive, snapshotRead] = await Promise.all([
+        readList(change, ctx.signal, deadline.remainingMs()),
+        files.historicalJournals(ctx.signal),
+        files.journals(ctx.signal, deadline.remainingMs()),
+      ]);
+      list = listRead;
+      archive = loadedArchive;
+      liveSnapshot = snapshotRead.loaded ? snapshotRead.data : undefined;
+      if (subject !== undefined) {
+        const mergedSubjects = mergeSubjectIndexes(archive.subjects, liveSnapshot?.subjects);
+        journalFilters = resolvePolicyFilters(
+          { apc_currency: 'USD', country, publisher, subject },
+          mergedSubjects,
+        );
+      }
+    }
+
     if (!list.loaded) {
       throw ctx.fail(
         'files_unavailable',
@@ -265,21 +395,37 @@ export const listChangesTool = tool(NAME, {
       );
     }
 
+    if (journalFilters) notices.push(...journalFilters.notices);
+
     const { dated = {}, entries, through, urls } = list.data;
     const titleFits = title_contains === undefined ? undefined : containsWords(title_contains);
     const reasonFits = reason_contains === undefined ? undefined : containsWords(reason_contains);
     const hasDates = (since ?? until) !== undefined;
     const window: DaySpan = { from: since, to: until };
-    const matches: { entry: ListEntry; remaining: number }[] = [];
+    const matches: { entry: ListEntry; joined?: HistoricalMatch; remaining: number }[] = [];
     let undated = 0;
+    let unjoined = 0;
     for (const [i, entry] of entries.entries()) {
       const { date, possibleDates = {}, reason = '', title = '' } = entry;
       if (titleFits && !titleFits(title)) continue;
       if (reasonFits && !reasonFits(reason)) continue;
       const days = date === undefined ? possibleDates : { from: date, to: date };
       if (endsBefore(days, window) || endsBefore(window, days)) continue;
-      if (hasDates && date === undefined) undated++;
-      else matches.push({ entry, remaining: entries.length - i });
+      if (hasDates && date === undefined) {
+        undated++;
+        continue;
+      }
+      if (hasJournalFilter && archive && journalFilters) {
+        const joined = archive.matchLogEntry(entry.issns, entry.title, liveSnapshot);
+        if (!joined) {
+          unjoined++;
+          continue;
+        }
+        if (!journalFilters.matches(asFilterRow(joined))) continue;
+        matches.push({ entry, joined, remaining: entries.length - i });
+      } else {
+        matches.push({ entry, remaining: entries.length - i });
+      }
     }
     const start = from ? matches.findIndex(({ remaining }) => remaining <= from.r) : 0;
     const shown = start < 0 ? [] : matches.slice(start, start + page.count);
@@ -289,14 +435,29 @@ export const listChangesTool = tool(NAME, {
       shown.flatMap(({ entry }) => entry.issns),
       { ctx, deadline },
     );
-    const changes = shown.map(({ entry }) => ({ ...toRow(entry), ...live(entry.issns) }));
+    const changes = shown.map(({ entry, joined }) => {
+      const match = joined ?? archive?.matchLogEntry(entry.issns, entry.title, liveSnapshot);
+      return {
+        ...toRow(entry),
+        ...live(entry.issns),
+        ...(match && { journal_file: toJournalFile(match) }),
+      };
+    });
     const checkable = changes.filter(({ issns }) => issns.length > 0);
     const checked = checkable.filter(({ listed_now }) => listed_now !== undefined).length;
+    const filtersApplied: AppliedFilters = {
+      ...(since !== undefined && { since }),
+      ...(until !== undefined && { until }),
+      ...(title_contains !== undefined && { title_contains }),
+      ...(reason_contains !== undefined && { reason_contains }),
+      ...(journalFilters?.applied ?? {}),
+    };
 
     ctx.enrich({
       total: matches.length,
       log_through: through,
       order_applied: change === 'false_claim' ? "In the list's own order." : 'Newest first.',
+      filters_applied: filtersApplied,
       source_name: SOURCE_NAMES[change],
       source_urls: urls,
       listed_now_checked: checked === checkable.length,
@@ -306,18 +467,31 @@ export const listChangesTool = tool(NAME, {
         `Entries that could fall in this window, left out because their date could not be read: ${undated}.`,
       );
     }
+    if (hasJournalFilter && unjoined > 0) {
+      notices.push(
+        `Entries left out because they could not be matched to a DOAJ journal file for country, publisher, or subject: ${unjoined}.`,
+      );
+    }
     if (checked < checkable.length) {
       notices.push(
         `Rows checked for listed_now: ${checked} of ${checkable.length}. Pass the other ISSNs to oajournals_check_journals.`,
       );
     }
     if (matches.length === 0) {
-      const given = Object.entries({ since, until, title_contains, reason_contains })
+      const given = Object.entries({
+        since,
+        until,
+        title_contains,
+        reason_contains,
+        country,
+        publisher,
+        subject,
+      })
         .filter(([, value]) => value !== undefined)
         .map(([name]) => name);
       const isAfterLog = endsBefore(dated, window);
       const isBeforeLog = endsBefore(window, dated);
-      // Outside the log's dates no title or reason could match, so those filters are not to blame.
+      // Outside the log's dates no title, reason, or journal-file filter could match.
       const isOutside = isAfterLog || isBeforeLog;
       notices.push(
         'No entry matches.',
@@ -346,7 +520,7 @@ export const listChangesTool = tool(NAME, {
   },
 
   format: ({ changes, next_cursor }) => {
-    const lines = changes.map((row) =>
+    const lines = changes.flatMap((row) => [
       [
         `- **${recorded(row.title)}**`,
         `ISSN ${recordedList(row.issns)}`,
@@ -356,7 +530,22 @@ export const listChangesTool = tool(NAME, {
         ...(row.continuation === undefined ? [] : [`continuation: ${recorded(row.continuation)}`]),
         `listed now: ${row.listed_now === undefined ? 'not checked' : recorded(row.listed_now)}`,
       ].join(' · '),
-    );
+      ...(row.journal_file === undefined
+        ? []
+        : [
+            nestedField(
+              'Journal file',
+              [
+                `title: ${recorded(row.journal_file.title)}`,
+                `ISSN ${recordedList(row.journal_file.issns)}`,
+                `publisher: ${recorded(row.journal_file.publisher)}`,
+                `country: ${recorded(row.journal_file.country)}`,
+                `subjects: ${recordedList(row.journal_file.subjects)}`,
+                `as of ${recorded(row.journal_file.as_of)}`,
+              ].join(' · '),
+            ),
+          ]),
+    ]);
     const text = [...(lines.length > 0 ? lines : ['No entries.']), ...nextPage(next_cursor)];
     return [{ type: 'text', text: text.join('\n') }];
   },

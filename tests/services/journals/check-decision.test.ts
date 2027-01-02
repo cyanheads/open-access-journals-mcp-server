@@ -860,7 +860,7 @@ describe('entries of one journal under a title', () => {
       status: 'ambiguous',
     });
 
-    // Title precedence in row 12: matched-title addition beats cross-title typo withdrawal; matched-title withdrawal beats cross-title withdrawal; snapshot beats all
+    // Title precedence in row 12: snapshot beats all; matched-title withdrawal beats cross-title withdrawal; cross-title-only withdrawal keeps its own non-empty title ahead of matched-title addition
     const typoVsMatchedAdd = withTitle({
       sameTitle: [listedJournal('Alpha', GIVEN)],
       titleAdded: [added('2014-09-11', [OTHER], 'Alpha')],
@@ -869,7 +869,7 @@ describe('entries of one journal under a title', () => {
     expect(decide(typoVsMatchedAdd).candidates[1]).toMatchObject({
       added_on: '2014-09-11',
       issns: [OTHER],
-      title: 'Alpha',
+      title: 'Alphas',
       withdrawn_on: '2025-05-25',
     });
 
@@ -945,7 +945,8 @@ describe('entries of one journal under a title', () => {
       unchecked: ['predecessors'],
     });
 
-    // Unrelated journal in titleCandidateHistory must not bleed added_on or supersede
+    // Unrelated journal in titleCandidateHistory must not bleed added_on or supersede;
+    // on an unsuperseded same-title row-15 withdrawal, forTitle's own dated addition stays ahead of cross-title additions
     const unrelatedInExtra = decide(
       withTitle({
         titleAdded: [added('2018-01-01', [FURTHER], 'Alpha')],
@@ -961,9 +962,49 @@ describe('entries of one journal under a title', () => {
       }),
     );
     expect(told(unrelatedInExtra)).toMatchObject({
+      addedOn: '2018-01-01',
+      matchedBy: 'title',
+      status: 'withdrawn',
+    });
+
+    // When forTitle has no dated addition, unsuperseded same-title row-15 withdrawal falls back to the matched journal's cross-title addition without bleeding FURTHER
+    const undatedOwnAdded = decide(
+      withTitle({
+        titleAdded: [undated(added('2018-01-01', [FURTHER], 'Alpha'))],
+        titleCandidateHistory: {
+          added: [
+            added('2026-06-01', [FURTHER], 'Unrelated Readded'),
+            added('2019-02-01', [OTHER], 'Matched Cross Added'),
+          ],
+          snapshot: [],
+          withdrawn: [],
+        },
+        titleWithdrawals: [withdrawn('2024-06-01', [OTHER], 'Alpha')],
+      }),
+    );
+    expect(told(undatedOwnAdded)).toMatchObject({
       addedOn: '2019-02-01',
       matchedBy: 'title',
       status: 'withdrawn',
+    });
+
+    // Cross-title withdrawal on row 15 still uses history's latest addition even when forTitle has an earlier date
+    const crossTitleWithdrawal = decide(
+      withTitle({
+        titleAdded: [added('2018-01-01', [OTHER], 'Alpha')],
+        titleCandidateHistory: {
+          added: [added('2020-06-01', [OTHER], 'Beta')],
+          snapshot: [],
+          withdrawn: [],
+        },
+        titleWithdrawals: [withdrawn('2020-06-01', [OTHER], 'Beta')],
+      }),
+    );
+    expect(told(crossTitleWithdrawal)).toMatchObject({
+      addedOn: '2020-06-01',
+      matchedBy: 'title',
+      status: 'withdrawn',
+      withdrawnUnderOtherTitle: true,
     });
 
     // No withdrawals: single journal in forTitle.added with undated entry picks up dated cross-title addition;
@@ -1118,6 +1159,8 @@ const ADVICE = {
     'Read the reason before drawing a conclusion: some concern publishing practice, others a closed journal, a dead website, or a missed reapplication deadline.',
   withdrawnUnderTitle:
     'The withdrawal is logged under the same title and another ISSN, shown in withdrawals.',
+  withdrawnUnderOtherTitle:
+    'The withdrawal is logged under another title for a shared ISSN, shown in withdrawals. Compare the two titles before treating them as one journal.',
   addedUnderTitle: 'The date in added_on is logged under the same title and another ISSN.',
   withdrawnBesideListed:
     'A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.',
@@ -1203,6 +1246,41 @@ describe('guidance', () => {
     ['continued, by title', withTitle({ successors: [alpha] }), ['continued']],
     ['withdrawn', withIssn({ withdrawn: [own] }), ['withdrawn']],
     ['withdrawn, by title', withTitle({ titleWithdrawals: [own] }), ['withdrawn']],
+    [
+      'withdrawn, by title under another title',
+      withTitle({ titleWithdrawals: [withdrawn('2022-02-17', [OTHER], 'Beta')] }),
+      ['withdrawn', 'withdrawnUnderOtherTitle'],
+    ],
+    [
+      'withdrawn, by title via post-readdition cross-title withdrawal',
+      withTitle({
+        readdedTitleWithdrawals: [withdrawn('2025-01-20', [ANOTHER], 'Beta')],
+        titleAdded: [added('2014-11-07', [OTHER], 'Alpha')],
+        titleCandidateHistory: {
+          added: [added('2020-04-22', [OTHER], 'Beta')],
+          snapshot: [],
+          withdrawn: [],
+        },
+        titleWithdrawals: [withdrawn('2019-12-05', [OTHER], 'Alpha')],
+      }),
+      ['withdrawn', 'withdrawnUnderOtherTitle'],
+    ],
+    [
+      'withdrawn, by title with blank withdrawal title',
+      withTitle({
+        titleWithdrawals: [
+          {
+            change: 'withdrawn',
+            date: '2026-05-16',
+            issns: [OTHER],
+            orderDate: '2026-05-16',
+            reason: 'Transferred',
+            sheet: SHEET,
+          },
+        ],
+      }),
+      ['withdrawn'],
+    ],
     [
       'withdrawn under another ISSN',
       withIssn({ ...wasAdded, ...elsewhere }),
@@ -1359,5 +1437,272 @@ describe('guidance', () => {
     const held = withIssn({ unread: [...HISTORY_SOURCES] });
     const guidance = guidanceFor(decide(held), { titleGiven: false });
     for (const source of HISTORY_SOURCES) expect(guidance).toContain(source);
+  });
+});
+
+describe('#44: paired historical ISSN evidence', () => {
+  it('returns withdrawn_under_paired_issn with paired added_on and guidance naming both ISSNs', () => {
+    const siblingWithdrawal = withdrawn('2026-11-26', [OTHER], 'Alpha');
+    const siblingAddition = added('2017-12-20', [OTHER], 'Alpha');
+    const verdict = decide(
+      withIssn({
+        paired: {
+          added: [siblingAddition],
+          live: [],
+          liveInputIssns: [],
+          liveSiblingIssns: [],
+          snapshot: [],
+          withdrawn: [{ entry: siblingWithdrawal, inputIssn: GIVEN }],
+        },
+        recordedTitles: [],
+      }),
+    );
+
+    expect(verdict).toMatchObject({
+      addedOn: '2017-12-20',
+      finding: 'withdrawn_under_paired_issn',
+      matchedBy: 'issn',
+      pairedInputIssns: [GIVEN],
+      pairedSiblingIssns: [OTHER],
+      status: 'withdrawn',
+      withdrawals: [siblingWithdrawal],
+    });
+    const guidance = guidanceFor(verdict, { titleGiven: false });
+    expect(guidance).toContain(
+      `DOAJ's withdrawal log records this journal under ISSN ${OTHER}, paired with ${GIVEN} in DOAJ's historical journal file.`,
+    );
+  });
+
+  it('skips a paired withdrawal superseded by a later addition on either ISSN', () => {
+    const oldWithdrawal = withdrawn('2018-05-01', [OTHER], 'Alpha');
+    const laterAdd = added('2020-01-10', [OTHER], 'Alpha');
+    const verdict = decide(
+      withIssn({
+        paired: {
+          added: [laterAdd],
+          live: [],
+          liveInputIssns: [],
+          liveSiblingIssns: [],
+          snapshot: [],
+          withdrawn: [{ entry: oldWithdrawal, inputIssn: GIVEN }],
+        },
+        recordedTitles: [],
+      }),
+    );
+    expect(verdict.status).toBe('not_listed');
+    expect(verdict.withdrawals).toEqual([]);
+  });
+
+  it('prefers a live listing on a paired sibling ISSN over a paired withdrawal and deduplicates with sameTitle', () => {
+    const liveSibling = listedJournal('Alpha', OTHER);
+    const siblingWithdrawal = withdrawn('2026-11-26', [OTHER], 'Alpha');
+
+    const noTitle = decide(
+      withIssn({
+        paired: {
+          added: [],
+          live: [liveSibling],
+          liveInputIssns: [GIVEN],
+          liveSiblingIssns: [OTHER],
+          snapshot: [],
+          withdrawn: [{ entry: siblingWithdrawal, inputIssn: GIVEN }],
+        },
+        recordedTitles: [],
+      }),
+    );
+    expect(noTitle).toMatchObject({
+      candidates: [listedAs('Alpha', OTHER)],
+      finding: 'paired_issn_listed',
+      status: 'ambiguous',
+    });
+    expect(guidanceFor(noTitle, { titleGiven: false })).toContain(
+      `DOAJ's historical journal file pairs ${GIVEN} with ${OTHER}, which is listed now in candidates.`,
+    );
+
+    const withSameTitle = decide(
+      withIssn({
+        givenTitle: 'alpha',
+        paired: {
+          added: [],
+          live: [liveSibling],
+          liveInputIssns: [GIVEN],
+          liveSiblingIssns: [OTHER],
+          snapshot: [],
+          withdrawn: [{ entry: siblingWithdrawal, inputIssn: GIVEN }],
+        },
+        sameTitle: [liveSibling],
+      }),
+    );
+    expect(withSameTitle).toMatchObject({
+      candidates: [listedAs('Alpha', OTHER)],
+      finding: 'title_listed_elsewhere',
+      status: 'ambiguous',
+    });
+    expect(withSameTitle).not.toHaveProperty('pairedInputIssns');
+    expect(withSameTitle).not.toHaveProperty('pairedSiblingIssns');
+    expect(guidanceFor(withSameTitle, { titleGiven: true })).toBe(ADVICE.titleListedElsewhere);
+  });
+
+  it('preserves exact v0.2.1 guidance on row 5 when paired.live adds no record outside sameTitle', () => {
+    const liveSibling = listedJournal('Turkish Journal of Physics', OTHER);
+    const verdict = decide(
+      withIssn({
+        paired: {
+          added: [],
+          live: [liveSibling],
+          liveInputIssns: [GIVEN],
+          liveLinks: [{ inputIssn: GIVEN, siblingIssn: OTHER }],
+          liveSiblingIssns: [OTHER],
+          snapshot: [],
+          withdrawn: [],
+        },
+        sameTitle: [liveSibling],
+        withdrawn: [withdrawn('2020-06-01', [GIVEN], 'Turkish Journal of Physics')],
+      }),
+    );
+    expect(verdict).toMatchObject({
+      candidates: [listedAs('Turkish Journal of Physics', OTHER)],
+      finding: 'issn_withdrawn',
+      status: 'withdrawn',
+    });
+    expect(verdict).not.toHaveProperty('pairedInputIssns');
+    expect(verdict).not.toHaveProperty('pairedSiblingIssns');
+    expect(guidanceFor(verdict, { titleGiven: false })).toBe(
+      `${ADVICE.withdrawn} ${ADVICE.withdrawnBesideListed}`,
+    );
+  });
+
+  it('emits historical-pairing guidance (never false same-title text) on row 5 when only paired.live supplies candidates', () => {
+    const diffTitleLive = listedJournal('Different Title Live', OTHER);
+    const secondDiffLive = listedJournal('Second Paired Live', ANOTHER);
+    const own = withdrawn('2020-06-01', [GIVEN], 'Alpha');
+
+    const single = decide(
+      withIssn({
+        paired: {
+          added: [],
+          live: [diffTitleLive],
+          liveInputIssns: [GIVEN],
+          liveLinks: [{ inputIssn: GIVEN, siblingIssn: OTHER }],
+          liveSiblingIssns: [OTHER],
+          snapshot: [],
+          withdrawn: [],
+        },
+        withdrawn: [own],
+      }),
+    );
+    expect(single).toMatchObject({
+      candidates: [listedAs('Different Title Live', OTHER)],
+      finding: 'issn_withdrawn',
+      pairedInputIssns: [GIVEN],
+      pairedSiblingIssns: [OTHER],
+      status: 'withdrawn',
+    });
+    const singleGuidance = guidanceFor(single, { titleGiven: false });
+    expect(singleGuidance).not.toContain('A journal with the same title');
+    expect(singleGuidance).toBe(
+      `${ADVICE.withdrawn} DOAJ's historical journal file pairs ${GIVEN} with ${OTHER}, which is listed now in candidates. Compare title, publisher, and ISSNs before reporting this one as withdrawn.`,
+    );
+
+    const plural = decide(
+      withIssn({
+        issns: [GIVEN, ALSO_GIVEN],
+        paired: {
+          added: [],
+          live: [diffTitleLive, secondDiffLive],
+          liveInputIssns: [GIVEN, ALSO_GIVEN],
+          liveLinks: [
+            { inputIssn: GIVEN, siblingIssn: OTHER },
+            { inputIssn: ALSO_GIVEN, siblingIssn: ANOTHER },
+          ],
+          liveSiblingIssns: [OTHER, ANOTHER],
+          snapshot: [],
+          withdrawn: [],
+        },
+        withdrawn: [own],
+      }),
+    );
+    const pluralGuidance = guidanceFor(plural, { titleGiven: false });
+    expect(pluralGuidance).not.toContain('A journal with the same title');
+    expect(pluralGuidance).toBe(
+      `${ADVICE.withdrawn} DOAJ's historical journal file pairs ${GIVEN} and ${ALSO_GIVEN} with ${OTHER} and ${ANOTHER}, which are listed now in candidates. Compare title, publisher, and ISSNs before reporting this one as withdrawn.`,
+    );
+
+    // Plural verb on paired_issn_listed too
+    const pluralPairedOnly = decide(
+      withIssn({
+        issns: [GIVEN, ALSO_GIVEN],
+        paired: {
+          added: [],
+          live: [diffTitleLive, secondDiffLive],
+          liveInputIssns: [GIVEN, ALSO_GIVEN],
+          liveLinks: [
+            { inputIssn: GIVEN, siblingIssn: OTHER },
+            { inputIssn: ALSO_GIVEN, siblingIssn: ANOTHER },
+          ],
+          liveSiblingIssns: [OTHER, ANOTHER],
+          snapshot: [],
+          withdrawn: [],
+        },
+        recordedTitles: [],
+      }),
+    );
+    expect(guidanceFor(pluralPairedOnly, { titleGiven: false })).toBe(
+      `No ISSN given is listed, but DOAJ's historical journal file pairs ${GIVEN} and ${ALSO_GIVEN} with ${OTHER} and ${ANOTHER}, which are listed now in candidates. Compare title, publisher, and ISSNs before treating them as one journal.`,
+    );
+  });
+
+  it('filters multi-input paired ISSNs to extraPaired records and combines guidance cleanly when both sameTitle and extraPaired contribute on rows 5 and 6', () => {
+    const sameTitleLive = listedJournal('Alpha', OTHER);
+    const extraPairedLive = listedJournal('Renamed Beta', ANOTHER);
+    const paired = {
+      added: [],
+      live: [sameTitleLive, extraPairedLive],
+      liveInputIssns: [GIVEN, ALSO_GIVEN],
+      liveLinks: [
+        { inputIssn: GIVEN, siblingIssn: OTHER },
+        { inputIssn: ALSO_GIVEN, siblingIssn: ANOTHER },
+      ],
+      liveSiblingIssns: [OTHER, ANOTHER],
+      snapshot: [],
+      withdrawn: [],
+    };
+
+    const row5 = decide(
+      withIssn({
+        issns: [GIVEN, ALSO_GIVEN],
+        paired,
+        sameTitle: [sameTitleLive],
+        withdrawn: [withdrawn('2020-06-01', [GIVEN], 'Alpha')],
+      }),
+    );
+    expect(row5).toMatchObject({
+      candidates: [listedAs('Alpha', OTHER), listedAs('Renamed Beta', ANOTHER)],
+      finding: 'issn_withdrawn',
+      pairedInputIssns: [ALSO_GIVEN],
+      pairedSiblingIssns: [ANOTHER],
+      status: 'withdrawn',
+    });
+    expect(guidanceFor(row5, { titleGiven: false })).toBe(
+      `${ADVICE.withdrawn} A journal with the same title is listed now under other ISSNs, and DOAJ's historical journal file also pairs ${ALSO_GIVEN} with ${ANOTHER}, which is listed now in candidates. Compare title, publisher, and ISSNs before reporting this one as withdrawn.`,
+    );
+
+    const row6 = decide(
+      withIssn({
+        issns: [GIVEN, ALSO_GIVEN],
+        paired,
+        sameTitle: [sameTitleLive],
+      }),
+    );
+    expect(row6).toMatchObject({
+      candidates: [listedAs('Alpha', OTHER), listedAs('Renamed Beta', ANOTHER)],
+      finding: 'title_listed_elsewhere',
+      pairedInputIssns: [ALSO_GIVEN],
+      pairedSiblingIssns: [ANOTHER],
+      status: 'ambiguous',
+    });
+    expect(guidanceFor(row6, { titleGiven: false })).toBe(
+      `No ISSN given is listed, but candidates holds listed journals with the same title, and DOAJ's historical journal file also pairs ${ALSO_GIVEN} with ${ANOTHER}, which is listed now in candidates. Compare title, publisher, and ISSNs: it may be the same journal under a new ISSN or title, or another journal.`,
+    );
   });
 });

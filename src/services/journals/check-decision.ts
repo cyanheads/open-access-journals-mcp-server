@@ -46,6 +46,24 @@ export interface RecordedRows {
   withdrawn: readonly ChangeEntry[];
 }
 
+/** Evidence from DOAJ's historical journal file pairing unlisted input ISSNs with sibling ISSNs. */
+export interface PairedIssnEvidence {
+  /** Additions on sibling ISSNs whose title matches the archived record. */
+  added: readonly ChangeEntry[];
+  /** Live listed records holding a paired sibling ISSN (outside `listed`). */
+  live: readonly JournalRecord[];
+  /** Input ISSNs paired with a live sibling record. */
+  liveInputIssns: readonly string[];
+  /** Per-pair `(inputIssn, siblingIssn)` links that produced `live`, for multi-input filtering. */
+  liveLinks?: readonly { inputIssn: string; siblingIssn: string }[];
+  /** Sibling ISSNs on `live` that matched the historical pairing. */
+  liveSiblingIssns: readonly string[];
+  /** Snapshot rows on sibling ISSNs whose title matches the archived record. */
+  snapshot: readonly SnapshotRow[];
+  /** Withdrawals on sibling ISSNs whose title matches the archived record, newest first. */
+  withdrawn: readonly { entry: ChangeEntry; inputIssn: string }[];
+}
+
 /** What the sources hold about one entry. A list is empty when its source has nothing or was not read. */
 export interface Evidence {
   /** Rows holding one of `issns`. */
@@ -60,6 +78,8 @@ export interface Evidence {
   journalWithdrawals: readonly ChangeEntry[];
   /** Listed journals holding one of `issns`. */
   listed: readonly JournalRecord[];
+  /** Historical-archive sibling-ISSN evidence for unlisted input ISSNs. */
+  paired?: PairedIssnEvidence;
   /**
    * Unsuperseded withdrawals under a title that a title-only entry's matched
    * journal was later re-added under (sharing another ISSN), excluding entries
@@ -102,7 +122,9 @@ const FINDINGS = {
   issn_continued: { status: 'continued', matchedBy: 'predecessor_issn' },
   issn_withdrawn: { status: 'withdrawn', matchedBy: 'issn' },
   title_listed_elsewhere: { status: 'ambiguous' },
+  paired_issn_listed: { status: 'ambiguous' },
   withdrawn_under_title: { status: 'withdrawn', matchedBy: 'title' },
+  withdrawn_under_paired_issn: { status: 'withdrawn', matchedBy: 'issn' },
   issn_removed: { status: 'removed_no_reason', matchedBy: 'issn' },
   title_recorded_elsewhere: { status: 'ambiguous' },
   issn_unknown: { status: 'not_listed' },
@@ -140,9 +162,15 @@ export interface Verdict {
   addedOn?: string;
   candidates: readonly Candidate[];
   finding: Finding;
+  /** Set when `issn_withdrawn` has candidates from both `sameTitle` and `paired.live`. */
+  hasSameTitleCandidates?: boolean;
   /** The listed journal that answers. For a continued one, its successor. */
   journal?: JournalRecord;
   matchedBy?: MatchedBy;
+  /** Input ISSNs linked via DOAJ's historical journal file for paired findings. */
+  pairedInputIssns?: readonly string[];
+  /** Sibling ISSNs linked via DOAJ's historical journal file for paired findings. */
+  pairedSiblingIssns?: readonly string[];
   status: JournalStatus;
   /** Whether a listed `journal` goes by the title given. Absent when none was. */
   titleMatches?: boolean;
@@ -152,6 +180,8 @@ export interface Verdict {
   unmatchedIssns: readonly string[];
   /** Newest first. */
   withdrawals: readonly ChangeEntry[];
+  /** Set when `title_withdrawn` rests on a withdrawal logged under a different non-empty title. */
+  withdrawnUnderOtherTitle?: boolean;
 }
 
 type Decision = { finding: Finding } & Partial<Omit<Verdict, 'finding' | 'matchedBy' | 'status'>>;
@@ -209,18 +239,41 @@ function decideByIssn(evidence: Evidence): Decision {
     return { finding: 'issn_continued', ...known, ...journalOrCandidates(successors) };
   }
   const lastListed = lastKnownListed(forIssns, evidence.snapshotDate);
+  const { paired } = evidence;
   if (newest && !isSuperseded(newest, lastListed)) {
+    const { candidates, extraPaired, pairedInputIssns, pairedSiblingIssns } = mergePairedCandidates(
+      sameTitle,
+      paired,
+    );
     return {
       finding: 'issn_withdrawn',
       ...known,
-      candidates: sameTitle.map(listedCandidate),
+      candidates,
+      ...(pairedInputIssns && { pairedInputIssns }),
+      ...(pairedSiblingIssns && { pairedSiblingIssns }),
+      ...(sameTitle.length > 0 && extraPaired.length > 0 && { hasSameTitleCandidates: true }),
     };
   }
   if (sameTitle.length > 0) {
+    const { candidates, pairedInputIssns, pairedSiblingIssns } = mergePairedCandidates(
+      sameTitle,
+      paired,
+    );
     return {
       finding: 'title_listed_elsewhere',
       ...known,
-      candidates: sameTitle.map(listedCandidate),
+      candidates,
+      ...(pairedInputIssns && { pairedInputIssns }),
+      ...(pairedSiblingIssns && { pairedSiblingIssns }),
+    };
+  }
+  if (paired && paired.live.length > 0) {
+    return {
+      finding: 'paired_issn_listed',
+      ...known,
+      candidates: paired.live.map(listedCandidate),
+      pairedInputIssns: paired.liveInputIssns,
+      pairedSiblingIssns: paired.liveSiblingIssns,
     };
   }
   const wasListed = forIssns.added.length > 0 || forIssns.snapshot.length > 0;
@@ -235,6 +288,39 @@ function decideByIssn(evidence: Evidence): Decision {
       ...known,
       withdrawals: newestFirst([...forIssns.withdrawn, ...underTitle]),
     };
+  }
+  if (paired && paired.withdrawn.length > 0) {
+    const pairedHistory: RecordedRows = {
+      added: [...forIssns.added, ...paired.added],
+      snapshot: [...forIssns.snapshot, ...paired.snapshot],
+      withdrawn: [],
+    };
+    const pairedLastListed = lastKnownListed(pairedHistory, evidence.snapshotDate);
+    const activePairs = paired.withdrawn.filter(
+      ({ entry }) => !isSuperseded(entry, pairedLastListed),
+    );
+    if (activePairs.length > 0) {
+      const pairedWithdrawals = newestFirst([...new Set(activePairs.map(({ entry }) => entry))]);
+      const pairedInputIssns = [...new Set(activePairs.map(({ inputIssn }) => inputIssn))];
+      const pairedSiblingIssns = [
+        ...new Set(
+          pairedWithdrawals.flatMap((entry) =>
+            entry.issns
+              .flatMap((issn) => normalizeIssn(issn) ?? [])
+              .filter((issn) => !issns.includes(issn)),
+          ),
+        ),
+      ];
+      const pairedAdded = known.addedOn !== undefined ? {} : addedOn(pairedHistory);
+      return {
+        finding: 'withdrawn_under_paired_issn',
+        ...known,
+        ...pairedAdded,
+        pairedInputIssns,
+        pairedSiblingIssns,
+        withdrawals: newestFirst([...forIssns.withdrawn, ...pairedWithdrawals]),
+      };
+    }
   }
   if (unread.length > 0) return { finding: 'source_unread', ...known };
   if (wasListed) return { finding: 'issn_removed', ...known };
@@ -289,7 +375,17 @@ function decideByTitle(evidence: Evidence, givenTitle: string): Decision {
   const lastListed = lastKnownListed(history, evidence.snapshotDate);
   const [newest] = titleWithdrawals;
   if (newest && !isSuperseded(newest, lastListed)) {
-    return { finding: 'title_withdrawn', ...known };
+    const isSameTitleWithdrawal =
+      newest.title !== undefined && titleKey(newest.title) === givenTitle;
+    const ownAdded = isSameTitleWithdrawal ? addedOn(forTitle) : {};
+    const withdrawnUnderOtherTitle =
+      newest.title !== undefined && newest.title !== '' && !isSameTitleWithdrawal;
+    return {
+      finding: 'title_withdrawn',
+      ...known,
+      ...(ownAdded.addedOn !== undefined && ownAdded),
+      ...(withdrawnUnderOtherTitle && { withdrawnUnderOtherTitle: true }),
+    };
   }
   const underReadded = postReadditionWithdrawals(
     forTitle,
@@ -301,10 +397,17 @@ function decideByTitle(evidence: Evidence, givenTitle: string): Decision {
     givenTitle,
   );
   if (underReadded.length > 0) {
+    const withdrawals = newestFirst([...titleWithdrawals, ...underReadded]);
+    const [operative] = withdrawals;
+    const withdrawnUnderOtherTitle =
+      operative?.title !== undefined &&
+      operative.title !== '' &&
+      titleKey(operative.title) !== givenTitle;
     return {
       finding: 'title_withdrawn',
       ...known,
-      withdrawals: newestFirst([...titleWithdrawals, ...underReadded]),
+      withdrawals,
+      ...(withdrawnUnderOtherTitle && { withdrawnUnderOtherTitle: true }),
     };
   }
   if (unread.length > 0) return { finding: 'source_unread', ...known };
@@ -486,6 +589,45 @@ export function listedCandidate(record: JournalRecord): Candidate {
   };
 }
 
+function mergePairedCandidates(
+  sameTitle: readonly JournalRecord[],
+  paired: PairedIssnEvidence | undefined,
+): {
+  candidates: Candidate[];
+  extraPaired: JournalRecord[];
+  pairedInputIssns?: readonly string[];
+  pairedSiblingIssns?: readonly string[];
+} {
+  const sameTitleIds = new Set(sameTitle.map((record) => record.id));
+  const seenExtra = new Set<string>();
+  const extraPaired: JournalRecord[] = [];
+  for (const record of paired?.live ?? []) {
+    if (sameTitleIds.has(record.id) || seenExtra.has(record.id)) continue;
+    seenExtra.add(record.id);
+    extraPaired.push(record);
+  }
+  const candidates = [...sameTitle, ...extraPaired].map(listedCandidate);
+  if (!paired || extraPaired.length === 0) return { candidates, extraPaired };
+  const extraIssns = new Set(extraPaired.flatMap(recordIssns));
+  const pairedSiblingIssns = paired.liveSiblingIssns.filter((issn) => extraIssns.has(issn));
+  const pairedSiblingSet = new Set(pairedSiblingIssns);
+  const pairedInputIssns = paired.liveLinks
+    ? [
+        ...new Set(
+          paired.liveLinks
+            .filter(({ siblingIssn }) => pairedSiblingSet.has(siblingIssn))
+            .map(({ inputIssn }) => inputIssn),
+        ),
+      ]
+    : [...paired.liveInputIssns];
+  return {
+    candidates,
+    extraPaired,
+    ...(pairedInputIssns.length > 0 &&
+      pairedSiblingIssns.length > 0 && { pairedInputIssns, pairedSiblingIssns }),
+  };
+}
+
 /** What one row of a log or of the journal file says about a journal. */
 type HistoryRow = Omit<Candidate, 'issns' | 'listed_now'> & { issns: readonly string[] };
 
@@ -630,9 +772,9 @@ function expandGroupRows(
     ...moreAdditions.snapshot.map(snapshotRow),
     ...matchedExtra.snapshot.map(snapshotRow),
     ...matchedGroup,
+    ...otherGroup,
     ...logRows(matchedAdditions.added),
     ...logRows(moreAdditions.added),
-    ...otherGroup,
     ...matchedExtra.withdrawn.map(toHistoryRow),
     ...matchedExtra.added.map(toHistoryRow),
   ];
@@ -698,9 +840,23 @@ export function guidanceFor(
 ): string {
   // A false claim found by the title given is itself on record, under every word of that title.
   const titlesRead = falseClaimBy === 'title' ? "in DOAJ's journal file or logs" : 'on record';
-  const { addedBy, candidates, finding, journal, status, titleMatches, unchecked, withdrawals } =
-    verdict;
+  const {
+    addedBy,
+    candidates,
+    finding,
+    hasSameTitleCandidates,
+    journal,
+    pairedInputIssns = [],
+    pairedSiblingIssns = [],
+    status,
+    titleMatches,
+    unchecked,
+    withdrawals,
+    withdrawnUnderOtherTitle,
+  } = verdict;
   const isListed = status === 'listed';
+  const hasPairedIssns = pairedSiblingIssns.length > 0 && pairedInputIssns.length > 0;
+  const pairedVerb = pairedSiblingIssns.length === 1 ? 'is' : 'are';
   const held = journal ? recordIssns(journal) : [];
   const withdrawnUnderHeldIssn = withdrawals.some((entry) =>
     entry.issns.some((issn) => held.includes(issn)),
@@ -734,10 +890,29 @@ export function guidanceFor(
       finding === 'withdrawn_under_title',
       'The withdrawal is logged under the same title and another ISSN, shown in withdrawals.',
     ],
+    [
+      finding === 'withdrawn_under_paired_issn' && hasPairedIssns,
+      `DOAJ's withdrawal log records this journal under ${pairedSiblingIssns.length === 1 ? 'ISSN' : 'ISSNs'} ${conjunction.format(pairedSiblingIssns)}, paired with ${conjunction.format(pairedInputIssns)} in DOAJ's historical journal file.`,
+    ],
+    [
+      finding === 'title_withdrawn' && withdrawnUnderOtherTitle === true,
+      'The withdrawal is logged under another title for a shared ISSN, shown in withdrawals. Compare the two titles before treating them as one journal.',
+    ],
     [addedBy === 'title', 'The date in added_on is logged under the same title and another ISSN.'],
     [
-      status === 'withdrawn' && candidates.length > 0,
+      status === 'withdrawn' && candidates.length > 0 && !hasPairedIssns,
       'A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.',
+    ],
+    [
+      status === 'withdrawn' && candidates.length > 0 && hasPairedIssns && !hasSameTitleCandidates,
+      `DOAJ's historical journal file pairs ${conjunction.format(pairedInputIssns)} with ${conjunction.format(pairedSiblingIssns)}, which ${pairedVerb} listed now in candidates. Compare title, publisher, and ISSNs before reporting this one as withdrawn.`,
+    ],
+    [
+      status === 'withdrawn' &&
+        candidates.length > 0 &&
+        hasPairedIssns &&
+        hasSameTitleCandidates === true,
+      `A journal with the same title is listed now under other ISSNs, and DOAJ's historical journal file also pairs ${conjunction.format(pairedInputIssns)} with ${conjunction.format(pairedSiblingIssns)}, which ${pairedVerb} listed now in candidates. Compare title, publisher, and ISSNs before reporting this one as withdrawn.`,
     ],
     [
       status === 'removed_no_reason',
@@ -784,8 +959,16 @@ export function guidanceFor(
       'The ISSNs given belong to different listed journals, shown in candidates. Call oajournals_check_journals with one journal per entry.',
     ],
     [
-      finding === 'title_listed_elsewhere',
+      finding === 'title_listed_elsewhere' && !hasPairedIssns,
       'No ISSN given is listed, but candidates holds listed journals with the same title. Compare publisher and ISSNs: it may be the same journal under a new ISSN, or another journal with that name.',
+    ],
+    [
+      finding === 'title_listed_elsewhere' && hasPairedIssns,
+      `No ISSN given is listed, but candidates holds listed journals with the same title, and DOAJ's historical journal file also pairs ${conjunction.format(pairedInputIssns)} with ${conjunction.format(pairedSiblingIssns)}, which ${pairedVerb} listed now in candidates. Compare title, publisher, and ISSNs: it may be the same journal under a new ISSN or title, or another journal.`,
+    ],
+    [
+      finding === 'paired_issn_listed' && hasPairedIssns,
+      `No ISSN given is listed, but DOAJ's historical journal file pairs ${conjunction.format(pairedInputIssns)} with ${conjunction.format(pairedSiblingIssns)}, which ${pairedVerb} listed now in candidates. Compare title, publisher, and ISSNs before treating them as one journal.`,
     ],
     [
       finding === 'title_recorded_elsewhere',

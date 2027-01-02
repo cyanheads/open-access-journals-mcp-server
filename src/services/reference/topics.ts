@@ -219,8 +219,8 @@ export async function readTopic(
         files.falseClaims(signal, waitMs),
       ];
       // Only for the wait: status() also tells a stale copy from a fresh one.
-      await Promise.all(reads);
-      return fixed(topic, NO_COUNTS, coverageEntries(files.status()));
+      const [archive] = await Promise.all([files.historicalJournals(signal), ...reads]);
+      return fixed(topic, NO_COUNTS, coverageEntries(files.status(), archive.asOf));
     }
     default:
       return topic satisfies never;
@@ -330,7 +330,10 @@ function reasonEntries({ entries }: ChangeLog): ReferenceEntry[] {
     .sort((a, b) => b.journals - a.journals || (a.value < b.value ? -1 : 1));
 }
 
-function coverageEntries(statuses: Readonly<Record<SourceName, SourceStatus>>): ReferenceEntry[] {
+function coverageEntries(
+  statuses: Readonly<Record<SourceName, SourceStatus>>,
+  historicalAsOf: string,
+): ReferenceEntry[] {
   return [
     {
       value: 'live_index',
@@ -347,7 +350,7 @@ function coverageEntries(statuses: Readonly<Record<SourceName, SourceStatus>>): 
     },
     {
       value: 'withdrawal_log',
-      description: `${stateOf(statuses.withdrawal_log, 'entries', 'the newest from')} Journals withdrawn since 19 March 2014, with title, ISSN, date, and reason. An earlier withdrawal leaves no record. Nine in ten entries hold only one ISSN. Country, subject, and publisher are not logged, so withdrawals can't be split by them.`,
+      description: `${stateOf(statuses.withdrawal_log, 'entries', 'the newest from')} Journals withdrawn since 19 March 2014, with title, ISSN, date, and reason. An earlier withdrawal leaves no record. Nine in ten entries hold only one ISSN, and country, subject, and publisher are not logged directly; oajournals_list_changes and oajournals_check_journals match entries on ISSN and title against DOAJ's bundled historical journal file (through ${historicalAsOf}) and the live journal file when loaded.`,
     },
     {
       value: 'false_claims_list',

@@ -83,7 +83,7 @@ const entrySchema = z
         'Every ISSN known for the journal, print and electronic, such as 1932-6203. Any one of them can match.',
       ),
       title: blankAsUnset(z.string().max(500).optional()).describe(
-        'Full journal title. Case, accents, punctuation, and a leading "the" are ignored; abbreviated titles are suggested as candidates rather than matched directly.',
+        'Full journal title. Case, accents, punctuation, and a leading "the" are ignored; abbreviated titles are suggested as candidates rather than matched directly. When issns is omitted and no exact title matches, valid ISSNs written inside title are read automatically.',
       ),
     }),
   )
@@ -266,7 +266,7 @@ const countsSchema = z.object(
 export const checkJournalsTool = tool(NAME, {
   title: 'Check journals against DOAJ',
   description:
-    "Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded. A match on DOAJ's list of false claims is flagged beside it. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its full title too: DOAJ's records often hold only one of its ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.",
+    "Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded. A match on DOAJ's list of false claims is flagged beside it. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its full title too (valid ISSNs written inside a title are also read when issns is omitted and no exact title matches): DOAJ's records often hold only one of its ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({

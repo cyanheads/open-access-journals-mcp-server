@@ -5,6 +5,8 @@
  * @module services/files/file-store
  */
 
+import { readFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import {
   type ChangeEntry,
@@ -21,6 +23,12 @@ import {
   type FalseClaimsList,
   parseFalseClaims,
 } from '@/services/files/false-claims.js';
+import {
+  HISTORICAL_ARCHIVE_URL,
+  type HistoricalJournalsArchive,
+  isHistoricalArchiveData,
+  parseHistoricalJournals,
+} from '@/services/files/historical-journals.js';
 import { type JournalSnapshot, parseJournalCsv } from '@/services/files/journal-snapshot.js';
 import { BodyTooLargeError, readBody } from '@/services/http/body.js';
 import { waitFor } from '@/services/http/deadline.js';
@@ -96,6 +104,11 @@ export interface FileStore {
   /** Aborts running loads. Copies already held stay readable, and nothing loads again. */
   dispose(): void;
   falseClaims: SourceReader<FalseClaimsList>;
+  /**
+   * Lazily loads the bundled historical DOAJ journal archive (zero startup cost,
+   * zero runtime network calls). Rejects if `signal` aborts before it resolves.
+   */
+  historicalJournals(signal?: AbortSignal): Promise<HistoricalJournalsArchive>;
   journals: SourceReader<JournalSnapshot>;
   /** Reports without loading anything. */
   status(): Record<SourceName, SourceStatus>;
@@ -104,6 +117,8 @@ export interface FileStore {
 
 export interface FileStoreOptions {
   fetch: typeof globalThis.fetch;
+  /** Fixture archive for tests. Defaults to lazy-loading the bundled asset. */
+  historicalJournals?: HistoricalJournalsArchive | undefined;
   /** Fewest journals the journal CSV may hold. */
   leastJournals?: number | undefined;
   now: () => number;
@@ -316,12 +331,44 @@ class LogSource {
   }
 }
 
+let bundledHistoricalArchive: HistoricalJournalsArchive | undefined;
+
+/**
+ * Lazily reads and parses the bundled historical archive once per process.
+ * Uses synchronous `readFileSync` + `gunzipSync` alongside the synchronous
+ * JSON parse and index build so callers settle cleanly under fake-timer event
+ * loops without stalling on libuv threadpool work.
+ */
+function loadBundledHistoricalArchive(): HistoricalJournalsArchive {
+  if (!bundledHistoricalArchive) {
+    const parsed: unknown = JSON.parse(
+      gunzipSync(readFileSync(HISTORICAL_ARCHIVE_URL)).toString('utf8'),
+    );
+    if (!isHistoricalArchiveData(parsed)) {
+      throw new Error('Historical journals archive is malformed or uses an unsupported version.');
+    }
+    bundledHistoricalArchive = parseHistoricalJournals(parsed);
+  }
+  return bundledHistoricalArchive;
+}
+
 /** The files behind every tool. Nothing is requested until the first read. */
 export function createFileStore({
   fetch,
+  historicalJournals,
   leastJournals = LEAST_JOURNALS,
   now,
 }: FileStoreOptions): FileStore {
+  let cachedArchive: HistoricalJournalsArchive | undefined = historicalJournals;
+  const readHistorical = (signal?: AbortSignal): Promise<HistoricalJournalsArchive> => {
+    try {
+      signal?.throwIfAborted();
+      cachedArchive ??= loadBundledHistoricalArchive();
+      return Promise.resolve(cachedArchive);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
   const journals = new SourceFile<JournalSnapshot>({
     leastRows: leastJournals,
     load: (signal, held) => loadJournals(fetch, signal, held),
@@ -375,6 +422,7 @@ export function createFileStore({
       const copy = await falseClaims.read(signal, waitMs);
       return readResult(copy, falseClaims.status());
     },
+    historicalJournals: readHistorical,
     journals: async (signal, waitMs) => {
       const copy = await journals.read(signal, waitMs);
       return readResult(copy, journals.status());

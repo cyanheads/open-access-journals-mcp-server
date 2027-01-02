@@ -128,6 +128,7 @@ COPY --from=deps /usr/src/app/node_modules ./node_modules
 # Copy the compiled application code from the build stage
 COPY --from=build /usr/src/app/dist ./dist
 COPY --from=build /usr/src/app/skills ./skills
+COPY --from=build /usr/src/app/assets ./assets
 
 # The 'oven/bun' image already provides a non-root user named 'bun'.
 # We will use this existing user for enhanced security.

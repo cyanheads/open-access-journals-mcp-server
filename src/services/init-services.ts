@@ -5,6 +5,7 @@
  */
 
 import { createFileStore, type FileStore } from '@/services/files/file-store.js';
+import type { HistoricalJournalsArchive } from '@/services/files/historical-journals.js';
 import { TtlCache } from '@/services/http/ttl-cache.js';
 import { createIndexService, type IndexService } from '@/services/index-api/index-service.js';
 import type { VenueSample } from '@/services/journals/venue-sample.js';
@@ -17,6 +18,8 @@ export type Clock = () => number;
 
 export interface ServiceOptions {
   fetch?: typeof globalThis.fetch;
+  /** Fixture archive for tests. Defaults to lazy-loading the bundled asset. */
+  historicalJournals?: HistoricalJournalsArchive;
   /** Fewest journals the journal CSV may hold. */
   leastJournals?: number;
   now?: Clock;
@@ -34,6 +37,7 @@ let services: Services | undefined;
 /** Replaces the services with new ones. Nothing is requested until a tool asks for it. */
 export function initServices({
   fetch = globalThis.fetch,
+  historicalJournals,
   leastJournals,
   // Read on each call, so a clock faked after this one still counts.
   now = () => Date.now(),
@@ -41,7 +45,7 @@ export function initServices({
   disposeServices();
   services = {
     clock: now,
-    files: createFileStore({ fetch, leastJournals, now }),
+    files: createFileStore({ fetch, historicalJournals, leastJournals, now }),
     index: createIndexService({ fetch, now }),
     venueSamples: new TtlCache({ maxEntries: VENUE_SAMPLES_KEPT, now, ttlMs: VENUE_SAMPLE_TTL_MS }),
   };
