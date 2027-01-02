@@ -35,7 +35,7 @@ describe('a tag', () => {
     ],
     ['has no space between attributes', '<img width="1"height="2">a', 'a'],
     ['has a prefix', 'a<o:p> b', 'a b'],
-    ['ends in a slash', 'a<graphic/> b', 'a b'],
+    ['ends in a slash', 'a<xref/> b', 'a b'],
     ['stands alone as p', 'one<p>two', 'one two'],
     ['stands alone as br', 'one<br>two', 'one two'],
     ['stands alone as hr', 'one<HR>two', 'one two'],
@@ -52,6 +52,7 @@ describe('a tag', () => {
     '<正>',
     TAGS_NAMED,
     'the elements <article> and <note>',
+    'tags <graphic> and <inline-graphic> in prose',
     'write to <ilse@example.org> or see <https://example.org/a>',
     'see <urn:isbn:0451450523> and <doi:10.5555>',
     'a stray </i> and a last <',
@@ -258,6 +259,274 @@ describe('what is no text', () => {
   });
 });
 
+describe('an image formula', () => {
+  it.each([
+    [
+      'a self-closing graphic in the middle (DOAJ 0078d29b)',
+      'Eigenvalues of the <inline-formula><graphic file="1029-242X-2006-37191-i1.gif"/></inline-formula>-Laplacian and disconjugacy criteria',
+      'Eigenvalues of the [image]-Laplacian and disconjugacy criteria',
+    ],
+    [
+      'a graphic at the start',
+      '<graphic file="a.gif"/>-Laplacian criteria',
+      '[image]-Laplacian criteria',
+    ],
+    [
+      'a graphic at the end',
+      'Two polynomial division inequalities in <inline-formula><graphic file="1029-242X-2006-37191-i1.gif"/></inline-formula>',
+      'Two polynomial division inequalities in [image]',
+    ],
+    ['a standalone graphic', '<graphic file="a.gif"/>', '[image]'],
+    [
+      'a paired graphic with a closing tag',
+      'Value of <graphic xlink:href="a.jpg"></graphic> here',
+      'Value of [image] here',
+    ],
+    [
+      'a paired inline-graphic with a closing tag',
+      'Value of <inline-graphic xlink:href="a.jpg"></inline-graphic> here',
+      'Value of [image] here',
+    ],
+    [
+      'a prefixed jats/m/mml graphic or inline-graphic',
+      '<jats:graphic xlink:href="a.jpg"/>, <m:inline-graphic xlink:href="b.jpg"/>, <mml:graphic xlink:href="c.jpg"></mml:graphic>',
+      '[image], [image], [image]',
+    ],
+    [
+      'adjacent standalone inline-graphic triplets with processing instructions (DOAJ 0113315a)',
+      '磺胺甲<inline-graphic specific-use="print" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="media/F502.jpg" id="InlineGraphic1"><?fx-imagestate width="5.5" height="6.5"?></inline-graphic><inline-graphic specific-use="big" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="alternativeImage/F502.jpg"><?fx-imagestate width="5.5" height="6.5"?></inline-graphic><inline-graphic specific-use="small" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="alternativeImage/F502c.jpg"><?fx-imagestate width="5.5" height="6.5"?></inline-graphic>唑与砷复合污染',
+      '磺胺甲[image]唑与砷复合污染',
+    ],
+    [
+      'tags separated by punctuation emit one each',
+      'Let <graphic file="a.gif"/>, <graphic file="b.gif"/> and <inline-graphic file="c.gif"/>.',
+      'Let [image], [image] and [image].',
+    ],
+    [
+      'adjacent graphics separated by whitespace collapse to one [image]',
+      'a <graphic file="1.gif"/> <graphic file="2.gif"/> b',
+      'a [image] b',
+    ],
+    [
+      'img and graphic separated by whitespace collapse to one [image]',
+      'a <img src="1.png"/> <graphic file="2.gif"/> b',
+      'a [image] b',
+    ],
+    [
+      'graphic and img separated by whitespace collapse to one [image]',
+      'a <graphic file="1.gif"/> <img src="2.png"/> b',
+      'a [image] b',
+    ],
+    [
+      'a single graphic keeps space before following text or inline-tagged text',
+      'a <graphic file="1.gif"/> <i>b</i>',
+      'a [image] b',
+    ],
+    [
+      'an image-only inline-formula with inner whitespace (DOAJ 00ea681d)',
+      'Second-Order <inline-formula> <graphic file="1687-2770-2010-254928-i1.gif"/></inline-formula>-Point',
+      'Second-Order [image]-Point',
+    ],
+    [
+      'an image-only inline-formula between hyphens without leaking inner space',
+      'Quasi-<inline-formula> <graphic file="1.gif"/></inline-formula>-Asymptotically',
+      'Quasi-[image]-Asymptotically',
+    ],
+    [
+      'an image-only inline-formula with inner whitespace on both sides',
+      'a<inline-formula>  <graphic file="a.gif"/>  </inline-formula>b',
+      'a[image]b',
+    ],
+    [
+      'a disp-formula with label and graphic keeps both with clean spacing',
+      'Eq: <disp-formula><label>(1)</label><graphic file="eq1.gif"/></disp-formula>',
+      'Eq: (1) [image]',
+    ],
+    [
+      'a disp-formula with label and alternatives graphic keeps both',
+      '<disp-formula><label>(1)</label><alternatives><graphic file="eq1.gif"/></alternatives></disp-formula>',
+      '(1) [image]',
+    ],
+    [
+      'a disp-formula with graphic before label keeps document order and spacing',
+      '<disp-formula><graphic file="eq1.gif"/><label>(1)</label></disp-formula>',
+      '[image] (1)',
+    ],
+    [
+      'a disp-formula with label and tex-math suppresses fallback graphic and separates label',
+      '<disp-formula><label>(1)</label><tex-math>x = 1</tex-math><graphic file="eq1.gif"/></disp-formula>',
+      '(1) x = 1',
+    ],
+    [
+      'a disp-formula with label, space, and tex-math avoids doubling spaces',
+      '<disp-formula><label>(1)</label> <tex-math>x = 1</tex-math><graphic file="eq1.gif"/></disp-formula>',
+      '(1) x = 1',
+    ],
+    [
+      'a disp-formula with label and MathML suppresses fallback graphic',
+      '<disp-formula><label>(1)</label><math><mi>x</mi><mo>=</mo><mn>1</mn></math><graphic file="eq1.gif"/></disp-formula>',
+      '(1) x=1',
+    ],
+    [
+      'a disp-formula with whitespace-only label emits only [image]',
+      '<disp-formula><label>  </label><graphic file="eq1.gif"/></disp-formula>',
+      '[image]',
+    ],
+    [
+      'a disp-formula with nested labels and adjacent graphics',
+      '<disp-formula><label><label>(1)</label></label><graphic file="1.gif"/> <graphic file="2.gif"/></disp-formula>',
+      '(1) [image]',
+    ],
+    [
+      'a three-size alternatives container inside inline-formula (DOAJ 3a2f281a)',
+      '伴错<inline-formula><alternatives><inline-graphic specific-use="print" xlink:href="media/E001.jpg"/><inline-graphic specific-use="big" xlink:href="alternativeImage/E001.jpg"/><inline-graphic specific-use="small" xlink:href="alternativeImage/E001c.jpg"/></alternatives></inline-formula>畸形',
+      '伴错[image]畸形',
+    ],
+    [
+      'a disp-formula image-only container',
+      'Equation: <disp-formula> <graphic file="eq1.gif"/> </disp-formula> holds.',
+      'Equation: [image] holds.',
+    ],
+    [
+      'a container with tex-math suppresses sibling/nested graphics (DOAJ 00b44658)',
+      '0.0251 mm, <inline-formula><tex-math id="Z-20220701134244">$\\phi $</tex-math><alternatives><graphic xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="a.jpg"/><graphic xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="a.png"/></alternatives></inline-formula>0.057 3 mm',
+      '0.0251 mm, $\\phi $0.057 3 mm',
+    ],
+    [
+      'a container with MathML suppresses sibling graphics',
+      'modulo <inline-formula><alternatives><math xmlns:mml="http://www.w3.org/1998/Math/MathML"><msup><mrow><mi>p</mi></mrow><mrow><mn>2</mn></mrow></msup></math><graphic xlink:href="a.jpg"><?fx-imagestate width="4" height="5"?></graphic><graphic xlink:href="b.jpg"/></alternatives></inline-formula>',
+      'modulo p^2',
+    ],
+    [
+      'a container with a graphic before MathML still suppresses the graphic',
+      'value <alternatives><graphic xlink:href="a.jpg"/><math><mfrac><mn>1</mn><mn>2</mn></mfrac></math></alternatives> here',
+      'value 1/2 here',
+    ],
+    [
+      'a disp-formula with MathML suppresses its fallback graphic',
+      'See <disp-formula><alternatives><math><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math><graphic file="e.gif"/></alternatives></disp-formula>.',
+      'See E=mc^2.',
+    ],
+    [
+      'a container whose math yields empty output falls back to [image]',
+      'Let <inline-formula><alternatives><math><mphantom><mi>x</mi></mphantom></math><graphic file="x.gif"/></alternatives></inline-formula> be real',
+      'Let [image] be real',
+    ],
+    [
+      'a container with an empty math element falls back to [image]',
+      'Let <alternatives><math></math><graphic file="x.gif"/></alternatives> be real',
+      'Let [image] be real',
+    ],
+    [
+      'an unclosed inline-formula does not swallow following text',
+      'A <inline-formula id="f1"><graphic file="x.gif"/> and following text',
+      'A [image] and following text',
+    ],
+    [
+      'an unclosed outer inline-formula around a closed one does not swallow following text',
+      'A <inline-formula><inline-formula><graphic file="x.gif"/></inline-formula> and following text',
+      'A [image] and following text',
+    ],
+    [
+      'an unclosed alternatives does not swallow following text',
+      'A <alternatives id="a1">x + 1',
+      'A x + 1',
+    ],
+    [
+      'an unclosed disp-formula does not swallow following text',
+      'A <disp-formula id="d1">x + 1',
+      'A x + 1',
+    ],
+    [
+      'a closing graphic or inline-graphic tag emits nothing',
+      'a</jats:graphic>b</jats:inline-graphic>c<graphic/>d</graphic>e',
+      'abc[image]de',
+    ],
+    [
+      'a mid-text img becomes [image] and ignores alt',
+      'The expression <img src="sym.gif" alt="ignored text"/> as the key',
+      'The expression [image] as the key',
+    ],
+    [
+      'a mid-text img with no space between attributes (DOAJ 09e754fb)',
+      'Henrique Leonel Lenzi (<img src="/img/a34est.jpg" width="21" height="22"align="texttop">1943 †2011)',
+      'Henrique Leonel Lenzi ([image]1943 †2011)',
+    ],
+    [
+      'adjacent mid-text imgs collapse to one [image] (DOAJ 02082c64)',
+      'T : D(T) <img src="art06-03.jpg" alt="Descripción: x"><img src="art06-05.jpg" alt="Descripción: y">a maximal monotone map',
+      'T : D(T) [image]a maximal monotone map',
+    ],
+    [
+      'mid-text imgs separated by punctuation emit one each',
+      'ratios <img SRC="s2.gif"/>/<img SRC="s1.gif"/>>0.5',
+      'ratios [image]/[image]>0.5',
+    ],
+  ])('renders %s', (_, deposited, expected) => {
+    expect(line(deposited)).toBe(expected);
+  });
+
+  it('drops leading, trailing, and standalone img runs cleanly in abstracts and titles', () => {
+    // Leading CEU logo in title (DOAJ 059c91bf)
+    expect(
+      line(
+        '<img src="http://openjournals.net/files/pics/CEU.gif"/>  Exploring organisational culture',
+      ),
+    ).toBe('Exploring organisational culture');
+    // Leading graphical abstract wrapped in <p><a><strong> (DOAJ 07238a19)
+    expect(
+      block(
+        '<p><a href="/ga.jpg"><strong><img src="/small.jpg" alt="" /></strong></a></p><p>Body text.</p>',
+      ),
+    ).toBe('Body text.');
+    // Leading graphical abstract followed by newlines (DOAJ 011925cc)
+    expect(block('<img src="https://example.org/ga.jpg">\n\nExtracellular vesicles.')).toBe(
+      'Extracellular vesicles.',
+    );
+    // Trailing OA + PR badges separated by space (DOAJ 011749eb)
+    expect(
+      block(
+        '<p>My Bright Idea.</p><img src="oa.jpg" alt="Open Access" /> <img src="pr.jpg" alt="Peer Reviewed" />',
+      ),
+    ).toBe('My Bright Idea.');
+    // Trailing badges wrapped in <p><a> and <br/> (DOAJ 046dd850)
+    expect(
+      block(
+        '<p>Summary text.</p><p><a href="/x"><img src="a.png" alt="" /></a></p><br /> <img src="oa.jpg" alt="Open Access" />',
+      ),
+    ).toBe('Summary text.');
+    // Trailing adjacent CC badges
+    expect(block('Licensed under CC BY 4.0<img src="cc.svg"/><img src="by.svg"/>')).toBe(
+      'Licensed under CC BY 4.0',
+    );
+    // Standalone img-only abstract empties to "" (DOAJ 01ab8a8b)
+    expect(block('<img src="/public/site/images/marta/348.JPG" alt="" />')).toBe('');
+    expect(block('<p><a href="/x"><img src="a.jpg"/></a><br/><img src="b.jpg"/></p>')).toBe('');
+    // Mid-text img in its own paragraph keeps paragraph breaks around [image]
+    expect(block('<p>First.</p><p><img src="fig.png"/></p><p>Second.</p>')).toBe(
+      'First.\n[image]\nSecond.',
+    );
+  });
+
+  it('keeps paragraph breaks around image-only formulas in abstracts (DOAJ 0078d29b)', () => {
+    expect(
+      block(
+        '<p/> <p>We derive criteria for the <inline-formula><graphic file="i2.gif"/></inline-formula>-Laplacian.</p>',
+      ),
+    ).toBe('We derive criteria for the [image]-Laplacian.');
+    expect(block('a <graphic file="1.gif"/>\n<graphic file="2.gif"/> b')).toBe('a [image] b');
+    expect(block('<p><graphic file="1.gif"/></p><p><graphic file="2.gif"/></p>')).toBe(
+      '[image]\n[image]',
+    );
+    expect(block('<p><graphic file="1.gif"/> <graphic file="2.gif"/></p>')).toBe('[image]');
+    expect(
+      block(
+        '<disp-formula>\n  <label>(1)</label>\n  <alternatives>\n    <graphic file="eq1.gif"/>\n  </alternatives>\n</disp-formula>',
+      ),
+    ).toBe('(1) [image]');
+  });
+});
+
 describe('the time it takes', () => {
   /** What is repeated, and what follows once. */
   const HOSTILE: Record<string, readonly [unit: string, end?: string]> = {
@@ -293,6 +562,19 @@ describe('the time it takes', () => {
     'long prefix before thin-spaced superscript': ['a', '1.5 × 10\u2009<sup>5</sup>'],
     'long line ending in a break': ['§1 x', '\ny'],
     'line breaks throughout': ['  \r\n'],
+    'repeated graphics': ['<graphic file="a.gif"/>'],
+    'repeated spaced graphics': ['<graphic file="a.gif"/> '],
+    'repeated inline-graphics': ['<inline-graphic xlink:href="a.jpg"></inline-graphic>'],
+    'repeated separated graphics': ['<graphic/>, '],
+    'repeated labeled disp-formulas': [
+      '<disp-formula><label>(1)</label><graphic file="a.gif"/></disp-formula> ',
+    ],
+    'repeated imgs': ['<img src="a.png"/>'],
+    'repeated spaced mid-text imgs': ['<img src="a.png"/> ', 'b'],
+    'repeated separated mid-text imgs': ['<img src="a.png"/>, ', 'b'],
+    'unclosed inline-formulas': ['<inline-formula>'],
+    'unclosed disp-formulas': ['<disp-formula>'],
+    'unclosed alternatives': ['<alternatives>'],
   };
   const START: Record<string, string> = {
     'an ampersand encoded over and over': '&',
@@ -303,6 +585,8 @@ describe('the time it takes', () => {
     'long line ending in a break': '<i>',
     'line breaks throughout': '<p>',
     'one opener and spaces': '<i',
+    'repeated separated mid-text imgs': 'a ',
+    'repeated spaced mid-text imgs': 'a ',
     'superscripts that hold only spaces': '10<sup>',
   };
 
@@ -311,6 +595,50 @@ describe('the time it takes', () => {
     (name, [unit, end = '']) => {
       expectLinear((chars) => {
         const text = `${START[name] ?? ''}${unit.repeat(Math.ceil(chars / unit.length))}${end}`;
+        return () => block(text);
+      });
+    },
+    0,
+  );
+
+  const nestedContainer = (open: string, close: string, core: string) => (chars: number) => {
+    const deep = Math.ceil(chars / (open.length + close.length));
+    return `${open.repeat(deep)}${core}${close.repeat(deep)}`;
+  };
+
+  it.each<[string, (chars: number) => string]>([
+    [
+      'deeply nested inline-formula around graphic',
+      nestedContainer('<inline-formula>', '</inline-formula>', '<graphic file="a.gif"/>'),
+    ],
+    [
+      'deeply nested alternatives around text and graphic',
+      nestedContainer('<alternatives>', '</alternatives>', 'x<graphic file="a.gif"/>'),
+    ],
+    [
+      'deeply nested disp-formula around graphic',
+      nestedContainer('<disp-formula>', '</disp-formula>', '<graphic file="a.gif"/>'),
+    ],
+    [
+      'deeply nested mixed formula containers',
+      nestedContainer(
+        '<inline-formula><alternatives>',
+        '</alternatives></inline-formula>',
+        '<graphic file="a.gif"/>',
+      ),
+    ],
+    [
+      'deeply nested labels inside disp-formula',
+      (chars) => {
+        const inner = nestedContainer('<label>', '</label>', '(1)')(chars);
+        return `<disp-formula>${inner}<graphic file="a.gif"/></disp-formula>`;
+      },
+    ],
+  ])(
+    'grows with the text for %s',
+    (_, build) => {
+      expectLinear((chars) => {
+        const text = build(chars);
         return () => block(text);
       });
     },

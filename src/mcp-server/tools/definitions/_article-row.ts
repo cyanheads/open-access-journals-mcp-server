@@ -39,7 +39,7 @@ export const articleRowSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Article title as plain text. A power of a number reads 10^5, other superscripts stay in line, as in m2, and a MathML formula reads x^2 or 1/4. Absent on a few records.',
+      'Article title as plain text. A power of a number reads 10^5, other superscripts stay in line, as in m2, a MathML formula reads x^2 or 1/4, and a formula deposited as an image reads [image]. Absent on a few records.',
     ),
   year: z.number().optional().describe('Publication year. Absent when none can be read.'),
   month: z
@@ -112,7 +112,7 @@ export const articleRowSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Abstract as plain text, its paragraphs on lines of their own. A power of a number reads 10^5, other superscripts stay in line, as in m2, and a MathML formula reads x^2 or 1/4. Absent unless include has abstract, or when the record has none.',
+      'Abstract as plain text, its paragraphs on lines of their own. A power of a number reads 10^5, other superscripts stay in line, as in m2, a MathML formula reads x^2 or 1/4, and a formula deposited as an image reads [image]. Absent unless include has abstract, or when the record has none.',
     ),
   keywords: z
     .array(z.string())
