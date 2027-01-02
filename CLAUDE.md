@@ -6,6 +6,11 @@
 **Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
+**Visibility:** public
+**GitHub Issues:** yes — run `gh issue list` before starting; file what you don't fix
+**Releases:** yes — version bump, dated changelog, annotated tag, GitHub Release
+**Gate:** `bun run devcheck`
+**Ships to:** npm, the MCP Registry, and GHCR, on release
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -107,7 +112,7 @@ This server registers no resources or prompts. Its root `skills/` tree is served
 
 - **One pacer for the search API.** Every `doaj.org/api` request goes through `IndexService` (`src/services/index-api/index-service.ts`), which holds the process's only pacer: starts 500 ms apart, at most 4 in flight, and a cooldown after a 429. One tool call has at most 2 requests running or waiting in it (`Turns`), so a large call leaves room for others. Optional side reads wait in a separate queue behind primaries (at most 1 active), yield to any waiting primary, and pause only side reads for 5 s–60 s on a side-read 429 instead of triggering the shared cooldown. Don't call `fetch` on the API from anywhere else.
 - **One deadline per call.** `callDeadline(ctx, getClock())` is 45 s from `ctx.timestamp`. File waits, queueing, retries, and body reads all spend from it.
-- **Files stay in memory.** `FileStore` (`src/services/files/file-store.ts`) loads the journal CSV and the sheets on first use. A read after 24 h (CSV) or 6 h (live sheets) checks for a newer copy, and the archived log is read once. A failed or rejected refresh keeps the last good copy, and a first journal CSV needs 10,000 rows. These requests don't go through the pacer.
+- **Files stay in memory.** `FileStore` (`src/services/files/file-store.ts`) loads the journal CSV and the sheets on first use. A read after 24 h (CSV) or 6 h (live sheets) checks for a newer copy, and the archived log is read once. A failed or rejected refresh keeps the last good copy, and a first journal CSV needs 10,000 rows. These requests don't go through the pacer. The bundled historical journal archive (`assets/historical-journals.json.gz`, loaded via `src/services/files/historical-journals.ts`) loads lazily on first use with zero runtime network calls.
 - **Every body has a size limit.** `readBody()` (`src/services/http/body.ts`) stops an API answer at 16 MB and a file at 130 MB. Don't read an upstream body with `.text()` or `.json()`. When an API page hits 16 MB, `IndexService` halves `pageSize` down to 1 before failing with `record_too_large`.
 - **Caller-sized work is bounded.** Count what an input can expand to before looping over it, avoid patterns that backtrack, and yield to other calls in a long loop (`checkJournals` does every 20 entries, while reading them and while answering).
 - **Faked in tests:** only `fetch` and the clock, through `initServices({ fetch, now })`. `leastJournals: 1` admits a small journal CSV.
@@ -222,9 +227,10 @@ errors: [
   {
     reason: 'conflicting_filters',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'A date was given with false_claim, or reason_contains without withdrawn.',
+    when: 'A date, country, publisher, or subject was given with false_claim, or reason_contains without withdrawn.',
     retryable: false,
-    recovery: 'Use since and until only with withdrawn or added, and reason_contains only with withdrawn.',
+    recovery:
+      'Use since, until, country, publisher, and subject only with withdrawn or added, and reason_contains only with withdrawn.',
   },
 ],
 async handler(input, ctx) {
@@ -271,8 +277,9 @@ src/
       batches.ts                        # ISSN and DOI batches, control ISSNs
       records.ts                        # Zod schemas for upstream records
       mappers.ts                        # Records → output rows
-    files/                              # Journal CSV and public sheets
+    files/                              # Journal CSV, public sheets, and bundled historical archive
       file-store.ts                     # Load, refresh, keep in memory
+      historical-journals.ts            # Bundled historical journal archive, ISSN pairing, log joins
       journal-snapshot.ts               # Journal CSV parser
       change-log.ts                     # Added and withdrawn logs
       false-claims.ts                   # False-claims list
@@ -288,6 +295,7 @@ src/
     tools/definitions/
       *.tool.ts                         # The seven tool definitions
       _*.ts                             # Shared helpers (see above)
+assets/historical-journals.json.gz      # Bundled DOAJ Zenodo journal snapshots (2014–2026)
 skills/open-access-journals-guide/      # Published skill for agents that call the tools
 tests/                                  # Mirrors src/, plus fixtures/, helpers/, fuzz/, smoke/
 docs/design.md                          # Design and the reasons for it

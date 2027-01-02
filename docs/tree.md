@@ -1,6 +1,6 @@
 # open-access-journals-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 22:49:29
+Generated on: 2027-01-02 05:41:59
 
 ```text
 open-access-journals-mcp-server/
@@ -23,6 +23,8 @@ open-access-journals-mcp-server/
 ├── .vscode/
 │   ├── extensions.json
 │   └── settings.json
+├── assets/
+│   └── historical-journals.json.gz
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
@@ -120,6 +122,7 @@ open-access-journals-mcp-server/
 │       └── SKILL.md
 ├── scripts/
 │   ├── build-changelog.ts
+│   ├── build-historical-journals.ts
 │   ├── build.ts
 │   ├── check-dependency-specifiers.ts
 │   ├── check-docs-sync.ts
@@ -166,6 +169,7 @@ open-access-journals-mcp-server/
 │   │   │   ├── csv-bytes.ts
 │   │   │   ├── false-claims.ts
 │   │   │   ├── file-store.ts
+│   │   │   ├── historical-journals.ts
 │   │   │   ├── journal-snapshot.ts
 │   │   │   ├── snapshot-types.ts
 │   │   │   ├── subject-path.ts
@@ -273,6 +277,7 @@ open-access-journals-mcp-server/
 │   │   │   ├── csv-bytes.test.ts
 │   │   │   ├── false-claims.test.ts
 │   │   │   ├── file-store.test.ts
+│   │   │   ├── historical-journals.test.ts
 │   │   │   ├── journal-snapshot.test.ts
 │   │   │   ├── support.ts
 │   │   │   └── title-index.test.ts

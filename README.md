@@ -49,7 +49,7 @@ Ships the [`open-access-journals-guide`](./skills/open-access-journals-guide/SKI
 
 ### `oajournals_check_journals` <sub>tool</sub>
 
-- `journals` takes up to 1,000 entries, each with up to four `issns`, a full `title`, or both. Give both when you have them: DOAJ's records often hold only one of a journal's ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches
+- `journals` takes up to 1,000 entries, each with up to four `issns`, a full `title`, or both. Give both when you have them: DOAJ's records often hold only one of a journal's ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches. When `issns` is omitted and no exact title matches, valid ISSNs written inside `title` are read automatically, and unlisted ISSNs are checked against DOAJ's bundled historical journal files (through `2026-10-27`) to surface paired withdrawn or listed sibling ISSNs
 - `detail: "full"` adds each journal's policies, with links to pages such as author instructions, fees, and self-archiving, for up to 375 entries. Entries a call doesn't reach come back in `deferred`
 - Each result has one of the statuses below. A match on DOAJ's list of false claims is in `false_claim`, and `sources` dates each source
 - Subscription and hybrid journals are never listed, and listing is by application, so `not_listed` says nothing about quality
@@ -103,10 +103,10 @@ Ships the [`open-access-journals-guide`](./skills/open-access-journals-guide/SKI
 ### `oajournals_list_changes` <sub>tool</sub>
 
 - `change` is `withdrawn` (default), `added`, or `false_claim`; `limit` up to 1,000 rows (default 25), paged by `cursor`
-- Filter with `title_contains`, withdrawals also with `reason_contains`, and withdrawals and additions with `since` and `until`
+- Filter with `title_contains`, withdrawals also with `reason_contains`, and withdrawals and additions with `since`, `until`, `country`, `publisher`, and `subject`
 - `reason` is DOAJ's own wording. Reasons range from publishing practice to a closed journal or a dead website
 - `listed_now` says whether the ISSNs on a row are listed today, since many withdrawn journals return. A journal with `false` can still be listed under another ISSN
-- The logs start in March 2014 and hold no country, subject, or publisher; `log_through` says how far they reach
+- The logs start in March 2014; `log_through` says how far they reach. Country, publisher, subject, and paired ISSNs are joined on ISSN and title from DOAJ's bundled historical journal files (dated Zenodo snapshots through `2026-10-27`) and the live journal file, attached as `journal_file`; unmatched rows are counted in `notice` when those filters are used
 - Journals withdrawn over publishing practice since January 2026: `{ "since": "2026-01-01", "reason_contains": "best practice" }`
 
 ---
@@ -145,7 +145,7 @@ Ships the [`open-access-journals-guide`](./skills/open-access-journals-guide/SKI
 | `preserved` | `true` when the content goes to a long-term archive or national library |
 | `waiver` | `true` when the journal has a fee-waiver policy |
 | `publisher` | A phrase in the publisher's name |
-| `institution` | A phrase in the society or institution's name (accents count) |
+| `institution` | A phrase in the society or institution's name (accents folded via DOAJ's journal file) |
 | `added_since` | Date added to DOAJ, `YYYY-MM-DD`. A journal that came back after a withdrawal can keep its first date |
 
 ## Features
@@ -155,9 +155,9 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 DOAJ-specific:
 
 - Listing status and searches are live, from DOAJ's search API. Summaries and title lookups use its journal file, and withdrawals, additions, and false claims come from its public Google Sheets
-- The journal file (about 26 MB) and the sheets load on first use and stay in memory. The next use after a day checks for a newer file, and after six hours for newer sheets
+- The journal file (about 26 MB) and the sheets load on first use and stay in memory. The next use after a day checks for a newer file, and after six hours for newer sheets. Bundled historical DOAJ journal snapshots (15 dated Zenodo copies from `2014-11-12` to `2026-10-27`) load lazily from disk with zero network calls to enrich change logs and pair unlisted ISSNs
 - Countries, languages, and subjects go by name or code, such as `Türkiye`, `Turkey`, or `TR`. An unknown one fails, with close matches when there are any, instead of finding nothing
-- Article titles, abstracts, keywords, and author names come as plain text, without the HTML or MathML that publishers deposit
+- Article titles, abstracts, keywords, and author names come as plain text, without the HTML or MathML that publishers deposit (formulas deposited as images render as `[image]`)
 - Search API requests start at least half a second apart for all callers of one server, and a tool call has 45 seconds, so send journals and DOIs in batches
 
 Agent-friendly output:
@@ -165,7 +165,7 @@ Agent-friendly output:
 - Repeatable searches: journal and article searches return the exact `index_query` and `searched_at`, and `added_since` finds what was added after that
 - Outages don't read as misses: a journal not found while a log or the journal file can't be read is `undetermined`, never `not_listed`
 - Per-item results: each journal gets a result or a `deferred` row, and every DOI without an article is named
-- Missing values stay missing: what DOAJ doesn't record is left out of `structuredContent` and reads "not recorded" in the text, never "no" or zero
+- Missing values stay missing: what DOAJ doesn't record is left out of `structuredContent` and reads "not recorded" in the text, never "no" or zero (in `detail: "full"`, policy lists read "none" only when DOAJ explicitly recorded "no")
 
 ## Getting started
 
@@ -273,6 +273,7 @@ This serves Streamable HTTP at `http://localhost:3010/mcp`, reachable only from 
 | `src/services/journals` | Journal checks, policy filters, summaries, venue ranking, and vocabularies. |
 | `src/services/reference` | The topics behind `oajournals_list_reference`. |
 | `src/services/http` | Deadlines, body size limit, and an in-process cache. |
+| `assets/` | Bundled historical DOAJ journal snapshots (gzipped) used for change-log joins and ISSN pairing. |
 | `skills/` | The published `open-access-journals-guide` agent skill. |
 | `tests/` | Vitest tests mirroring the `src/` structure, with fixtures, fuzz tests, and a smoke test. |
 
@@ -298,6 +299,6 @@ bun run test
 
 This project is licensed under the Apache 2.0 License. See the [LICENSE](./LICENSE) file for details.
 
-DOAJ's [terms](https://doaj.org/terms/) put its metadata, change log, and false-claims list under a CC0 waiver, though the change log's own banner says CC BY-SA 4.0. Credit DOAJ, with the sheet links that results carry.
+DOAJ's [terms](https://doaj.org/terms/) put its metadata, change log, and false-claims list under a CC0 waiver, though the change log's own banner says CC BY-SA 4.0. The bundled historical journal archive (`assets/historical-journals.json.gz`) is derived from 15 dated DOAJ Journal CSV snapshots deposited by DOAJ on Zenodo (`2014-11-12` through `2026-10-27`; marked CC0 on Zenodo and CC BY in DOAJ's announcement). Credit DOAJ, with the sheet links that results carry.
 
 This project is not affiliated with or endorsed by DOAJ.

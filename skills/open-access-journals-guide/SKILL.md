@@ -4,7 +4,7 @@ description: Use with oajournals_* tools to vet journals in a reference list, in
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -13,7 +13,7 @@ The Directory of Open Access Journals (DOAJ) lists fully open-access, peer-revie
 
 ## Identifiers
 
-- **ISSNs** come from the caller, a journal row, an article row, or a DOI's registry record. Most journals have two, print and electronic, and DOAJ's logs usually hold only one of them. Pass every ISSN you have for a journal, and its title.
+- **ISSNs** come from the caller, a journal row, an article row, or a DOI's registry record. Most journals have two, print and electronic, and DOAJ's logs usually hold only one of them. Pass every ISSN you have for a journal, and its full title. When `issns` is omitted and no exact title matches, `oajournals_check_journals` reads up to 4 valid-checksum ISSNs written inside `title` (echoing `input` verbatim and noting `Read ISSN(s) ... from the title.` in `guidance`); still pass explicit `issns` and the full title when available.
 - **DOIs and ORCID iDs** come from the caller or an article row.
 - **Countries, languages, subjects, licenses, and review types** are names or codes that `oajournals_list_reference` lists. Countries also accept three-letter ISO 3166-1 codes (`BRA`) and dotted initialisms (`U.S.A.`, `U.K.`); languages also accept BCP 47 regional or script tags (`pt-BR`, `zh-Hans`), where a region tag matches the language and not the publisher country. A value that isn't recognized fails, naming close matches or the accepted values, instead of matching nothing.
 - No tool takes a DOAJ record ID. Use `record_url` to link to a record.
@@ -33,6 +33,8 @@ The Directory of Open Access Journals (DOAJ) lists fully open-access, peer-revie
 
 - Quote the reason as written. Some reasons concern publishing practice; others are a closed journal, a dead website, or a missed reapplication deadline, as for the 2,859 journals removed on 9 May 2016.
 - Check for a current listing: `listed` with past withdrawals means the journal came back, unless `guidance` says the withdrawal is for an ISSN not on its record, which can be another journal. `candidates` can hold the same title under other ISSNs, with live `listed_now` (up to 500 new ISSNs checked per call; `guidance` notes any unchecked) and `added_on`/`withdrawn_on` following ISSNs across title spellings. `listed_now: false` in `oajournals_list_changes` covers only the ISSNs on that log entry.
+- On a title-only lookup, when `guidance` says the withdrawal is logged under another title for a shared ISSN, compare the two titles before treating them as one journal.
+- When an unlisted ISSN is paired with a withdrawn ISSN in DOAJ's bundled historical journal file (through `2026-10-27`), `oajournals_check_journals` returns `withdrawn` and names the logged ISSN in `guidance`. A live listing on a paired ISSN comes before a paired withdrawal (`ambiguous` with that journal in `candidates`), and when the input ISSN itself has an unsuperseded withdrawal alongside a live paired sibling, the status stays `withdrawn` with that journal in `candidates` and `guidance` naming the historical pairing.
 - Credit DOAJ and link the sheet given as the source.
 
 **Before treating two records as one journal**
@@ -49,12 +51,12 @@ The Directory of Open Access Journals (DOAJ) lists fully open-access, peer-revie
 - "No APC" is not "free". Use `fees: none` when authors must pay nothing at all. `no_apc` allows submission, page, or other charges.
 - Check a proceedings series on its own site: its record can show no fees while papers arrive through a paid conference.
 - Counts from `oajournals_find_venues` cover the sampled articles, not a journal's output. About one listed journal in six deposits no articles and never appears there.
-- A value rendered as "not recorded" is unknown. Don't report it as "no".
+- A value rendered as "not recorded" is unknown. Don't report it as "no". In `detail: full`, policy lists rendered as "none" (`Preservation services`, `National libraries`, `Deposit policy directories`, `Persistent identifiers`) mean DOAJ recorded "no" (`preserved`, `has_deposit_policy`, or `uses_persistent_identifiers` is `false`).
 
 **Before dating or splitting the history**
 
 - For a withdrawn or removed journal with nothing in `unchecked`, a missing `added_on` usually means the addition is older than the logs, which start in March 2014. A listed journal has its date in `journal.added_on`. On a `not_listed` result a missing date means nothing.
-- The withdrawal log records no country, subject, or publisher. To report withdrawals for a country, take the country from another source and match by ISSN.
+- `oajournals_list_changes` joins `withdrawn` and `added` entries (strictly on a shared ISSN and matching title) against DOAJ's bundled historical journal files (dated copies on Zenodo through `2026-10-27`, CC0 on Zenodo / CC BY per DOAJ's announcement—credit DOAJ) and the live journal file when loaded. It supports `country`, `publisher`, and `subject` filters and attaches `journal_file` to joined rows; when any of those filters is set, `notice` counts entries in the window that could not be matched and were left out.
 
 **Before saying an article is not open access**
 
@@ -70,13 +72,13 @@ The Directory of Open Access Journals (DOAJ) lists fully open-access, peer-revie
 
 ## Core chain
 
-For a reference list or a CV: collect every ISSN and title, send them all to `oajournals_check_journals` in one call, repeat what was deferred or undetermined, retry misses with a title, then report by status with reasons quoted.
+For a reference list or a CV: collect every ISSN and full title, send them all to `oajournals_check_journals` in one call (pass explicit `issns` and full title when available rather than relying on ISSN extraction from `title`), repeat what was deferred or undetermined, retry misses with a title, then report by status with reasons quoted.
 
 ## Workflows
 
-**Choosing where to submit.** For a specific research topic start with `oajournals_find_venues`, which looks at what journals publish. Use `oajournals_search_journals` when the need is a policy (fees, license, language, speed) within a broad subject: journal records hold only a title, a few keywords, and broad subjects, so narrow topic words find little there. For journals run by a university or society through a commercial publisher, filter by `institution` rather than `publisher` (accents count in `institution`, so `Universidade de São Paulo` differs from `Universidade de Sao Paulo`). Before recommending one, read its author instructions, fee pages, self-archiving, and waivers: set `detail: full` on `oajournals_search_journals`, or on `oajournals_check_journals` for venues found by topic. `policy.record_updated` is the day the record was last edited, not proof that the fees were confirmed then.
+**Choosing where to submit.** For a specific research topic start with `oajournals_find_venues`, which looks at what journals publish. Use `oajournals_search_journals` when the need is a policy (fees, license, language, speed) within a broad subject: journal records hold only a title, a few keywords, and broad subjects, so narrow topic words find little there. For journals run by a university or society through a commercial publisher, filter by `institution` rather than `publisher`; `institution` folds accents and non-NFD Latin letters using DOAJ's journal file (`Universidade de Sao Paulo` finds `Universidade de São Paulo`), falling back to exact accents with a notice only if the journal file could not load in time. Before recommending one, read its author instructions, fee pages, self-archiving, and waivers: set `detail: full` on `oajournals_search_journals`, or on `oajournals_check_journals` for venues found by topic. `policy.record_updated` is the day the record was last edited, not proof that the fees were confirmed then.
 
-**Auditing withdrawals over a period.** List them by date with `oajournals_list_changes`, narrow by words in the reason, and group the reasons before summarizing. Rows whose date could not be read are left out by a date filter, and the notice counts those that could fall in the window.
+**Auditing withdrawals over a period.** List them by date with `oajournals_list_changes`, narrow by `country`, `publisher`, `subject`, `title_contains`, or words in `reason_contains`, and group the reasons before summarizing. Joined rows carry `journal_file` from DOAJ's bundled historical journal files (through `2026-10-27`) or the live journal file; credit DOAJ alongside the sheet links. Rows whose date could not be read are left out by a date filter, and rows that could not be matched to a journal file are left out when `country`, `publisher`, or `subject` is set; `notice` counts each exclusion.
 
 **Profiling a country.** Call `oajournals_summarize_journals` once for each grouping of interest. Group by currency before quoting a median fee: a median in one currency covers only the journals that quote it. For recent growth, use `oajournals_search_journals` with `country` and `added_since`, which finds the journals still listed. The summary comes from a file that can be a month old, so its totals can differ from a live search.
 
@@ -88,6 +90,6 @@ For a reference list or a CV: collect every ISSN and title, send them all to `oa
 
 - Words are joined by AND. Put a phrase in quotes.
 - `OR` and `NOT` work in capitals and join neighboring terms only: `malaria brazil OR peru` means malaria, and either country. In `query` and `topic`, `and/or` acts as `OR` (kept literal in article `title`). Parentheses are ignored.
-- There is no stemming and no wildcard, so write the variants: `mangrove OR mangroves`. Accents count in keywords (`saude OR saúde`). Apostrophes expand in keywords, and `&`, `and`, and `&amp;` expand across text fields. A hyphen before a word does not exclude it.
-- In article search, tags that publishers left in the text are indexed as words: write `CO2 OR "CO sub 2"`, and expect a phrase to miss a text with a tag inside it.
+- There is no stemming and no wildcard, so write the variants: `mangrove OR mangroves`. Accents count in keywords (`saude OR saúde`). Apostrophes expand in keywords, and `&`, `and`, `&amp;`, and look-alike characters (`µ`/`μ`, `ϕ`/`φ`, `ϵ`/`ε`, plus non-German `ß` → `β`) expand automatically across text fields (`∆` is rewritten one-way to Greek `Δ` because DOAJ strips `∆`). A hyphen before a word does not exclude it.
+- Unicode subscript and superscript digits and signs (`CO₂`, `PM₂.₅`, `H₂O`, `¹³C`, `m⁻²`, `Ca²⁺`, `SO₄²⁻`) are expanded to plain and tag (`sub`/`sup`) forms because DOAJ drops script digits (put a term in a multi-word quoted phrase such as `"CO₂ capture"` to also find Unicode records; single-token quoted terms like `"CO₂"` omit raw Unicode so they do not flood results with bare prefixes). In article search, tags that publishers left in the text are indexed as words, so plain `CO2` still needs explicit `CO2 OR "CO sub 2"` to match `CO<sub>2</sub>` records, and expect a phrase to miss a text with a tag inside it. Standalone `C++`, `C#`, `F#`, and `g++` emit a dropped-symbol notice because DOAJ strips trailing `++` and `#` to the bare letter; add another topic word or a version such as `C++17`.
 - Read `query_read_as` to confirm how the text was understood before reporting a count.

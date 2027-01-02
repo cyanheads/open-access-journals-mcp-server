@@ -10,7 +10,7 @@
 | `oajournals_search_journals` | Find listed journals by topic words, author fees, subject, country, language, license, review type, and speed; optionally with full policies. | `query?`, policy filters, `sort?`, `detail?`, `limit?`, `cursor?` | same |
 | `oajournals_find_venues` | Find journals that already publish on a specific topic and fit the author's limits. | `topic`, policy filters, `published_since?`, `sample?`, `limit?`, `cursor?` | same |
 | `oajournals_summarize_journals` | Count and compare listed journals by one or two groupings. | `group_by`, policy filters, `sort?`, `limit?`, `cursor?` | same |
-| `oajournals_list_changes` | List journals added, withdrawn, or on the false-claims list. | `change?`, `since?`, `until?`, `title_contains?`, `reason_contains?`, `limit?`, `cursor?` | same |
+| `oajournals_list_changes` | List journals added, withdrawn, or on the false-claims list. | `change?`, `since?`, `until?`, `title_contains?`, `reason_contains?`, `country?`, `publisher?`, `subject?`, `limit?`, `cursor?` | same |
 | `oajournals_search_articles` | Search open-access articles, or look up a list of DOIs. | `query?`, field filters, `dois?`, `include?`, `sort?`, `limit?`, `cursor?` | same |
 | `oajournals_list_reference` | List accepted filter values, explain statuses, and report what each source covers. | `topic`, `contains?`, `limit?`, `cursor?` | same |
 
@@ -33,11 +33,11 @@ The server answers two questions from that record: where can this be published, 
 ## Requirements
 
 - **Read-only and keyless.** No accounts, submissions, or personal credentials. The data is public, so tools declare no auth scopes.
-- **Sources.** The search API at `https://doaj.org/api/v4`, the journal CSV at `https://doaj.org/csv`, and three public Google Sheets exported as CSV: the current change log, the archived change log, and the false-claims list.
+- **Sources.** The search API at `https://doaj.org/api/v4`, the journal CSV at `https://doaj.org/csv`, three public Google Sheets exported as CSV (the current change log, the archived change log, and the false-claims list), and a bundled offline historical journal archive (`assets/historical-journals.json.gz`, built from 15 dated DOAJ Journal CSV snapshots on Zenodo from `2014-11-12` to `2026-10-27`).
 - **Rate.** The API allows two requests per second on average. One process-wide pacer spaces `doaj.org/api` starts 500 ms apart. It protects the upstream and is not a per-client limit.
 - **Deployment.** stdio and Streamable HTTP, `sessionMode: 'stateless'`. No tool asks the caller for input. Not a Workers target, because the source files stay in memory.
 - **Runtime.** Node ≥ 24 and Bun ≥ 1.5.0, with no `Bun.*` in shipped code.
-- **Licensing.** DOAJ's terms place journal and article metadata, the CSV, the change log, and the false-claims list under a CC0 waiver. The current change-log sheet's own banner says CC BY-SA 4.0. Every withdrawal and false-claim result therefore credits DOAJ and links its sheet.
+- **Licensing.** DOAJ's terms place journal and article metadata, the CSV, the change log, and the false-claims list under a CC0 waiver. The current change-log sheet's own banner says CC BY-SA 4.0, and the dated Zenodo journal copies behind `assets/historical-journals.json.gz` are marked CC0 on Zenodo and CC BY in DOAJ's announcement. Every withdrawal and false-claim result therefore credits DOAJ and links its sheet, and documentation and tool descriptions credit DOAJ for the bundled historical journal files.
 - **Name.** DOAJ's terms protect its name and acronym. They appear only in descriptive text that credits the source: never in the server name, tool names, field names, env vars, or skill name.
 - **Neutral wording.** Withdrawal reasons are returned verbatim. The server never calls a journal predatory or low quality, and `not_listed` is explained as not being evidence of either.
 - **Untrusted text.** Titles, publishers, reasons, abstracts, keywords, names, affiliations, and URLs are third-party data.
@@ -108,7 +108,7 @@ Two list inputs have a processing cap instead of a `limit`; what is past it come
 
 `last_updated` is never returned: bulk migrations reset it. The day a record was last edited by hand comes from the journal CSV instead, as `policy.record_updated`.
 
-**Policy block** (`detail: full`, adds about 1,200 to 1,500 bytes): `keywords[]`, `institution {name, country?}?`, `open_access_since?`, `plagiarism_screening?`, `preservation_services[]?`, `national_libraries[]?`, `deposit_policy_directories[]?`, `persistent_identifiers[]?`, `replaces[]?`, `labels[]?` (`s2o` Subscribe to Open, `mirror`, `ojc` Open Journals Collective), `article_records {count, latest_added?, snapshot_date}?` and `record_updated {date, snapshot_date}?` from the journal CSV, and `urls` with optional `apc`, `other_charges`, `waiver`, `copyright`, `review_process`, `editorial_board`, `aims_scope`, `author_instructions`, `open_access_statement`, `license_terms`, `plagiarism`, `preservation`, `deposit_policy`.
+**Policy block** (`detail: full`, adds about 1,200 to 1,500 bytes): `keywords[]`, `institution {name, country?}?`, `open_access_since?`, `plagiarism_screening?`, `preservation_services[]?`, `national_libraries[]?`, `has_deposit_policy?` (`deposit_policy.has_policy`), `deposit_policy_directories[]?`, `uses_persistent_identifiers?` (`pid_scheme.has_pid_scheme`), `persistent_identifiers[]?`, `license_in_articles?` (from `article.license_display`: `Embed`/`Display` → `true`, `No` alone → `false`, empty/unknown/contradictory → absent), `replaces[]?`, `labels[]?` (`s2o` Subscribe to Open, `mirror`, `ojc` Open Journals Collective), `article_records {count, latest_added?, snapshot_date}?` and `record_updated {date, snapshot_date}?` from the journal CSV, and `urls` with optional `apc`, `other_charges`, `waiver`, `copyright`, `review_process`, `editorial_board`, `aims_scope`, `author_instructions`, `open_access_statement`, `license_terms`, `plagiarism`, `preservation`, `deposit_policy`. In `content[]` (`_journal-row.ts`), each of the four policy lists (`preservation_services`, `national_libraries`, `deposit_policy_directories`, `persistent_identifiers`) renders `"none"` when absent and its governing flag (`preserved`, `has_deposit_policy`, or `uses_persistent_identifiers`) is `false`, and `"not recorded"` otherwise.
 
 Both CSV fields are matched to the live record by record ID, because another journal can hold one of its ISSNs. Each is absent when the file could not be read or doesn't hold the journal. `record_updated.date` is the CSV's `Last updated Date` (`last_manual_update`): nobody edited the record between that day and `snapshot_date`. It doesn't say which field changed or that anyone confirmed the fees, and records are also edited in batches (999 in one hour on 17 March 2026). `describeJournal` in `describe-journal.ts` builds the row and policy block for both tools that take `detail`.
 
@@ -129,7 +129,7 @@ Both CSV fields are matched to the live record by record ID, because another jou
 | `max_weeks` | integer ≥ 1 | `bibjson.publication_time_weeks:[0 TO n]` | |
 | `author_keeps_copyright`, `preserved`, `waiver` | boolean | `bibjson.copyright.author_retains`, `bibjson.preservation.has_preservation`, `bibjson.waiver.has_waiver` | |
 | `publisher` | string[] | `bibjson.publisher.name:("…" OR …)` | each value is a phrase: words in order, any case, sent with its other [spellings](#names) |
-| `institution` | string[] | `bibjson.institution.name:("…" OR …)` | society or institution recorded on the journal (CSV `Other organisation`); phrase in any case, accents count (`Universidade de São Paulo` differs from `Universidade de Sao Paulo`), sent with its other [spellings](#names). No `articleClause` (article records don't carry it), and not a `group_by` dimension. In `find_venues`, pre-fetches up to 150 matching still-publishing journals to narrow article sampling via `index.issn.exact` (falling back to post-sample filtering above 150, on incomplete pre-lookup, or when ISSNs exceed the URL limit) |
+| `institution` | string[] | `bibjson.institution.name:("…" OR …)` | society or institution recorded on the journal (CSV `Other organisation`); phrase in any case, with accents and non-NFD Latin letters folded using DOAJ's journal file (`expandInstitutionSpellings` / `containsInstitutionPhrases`, so `Universidade de Sao Paulo` finds `Universidade de São Paulo`), plus apostrophe and conjunction [spellings](#names). When the journal file could not be read in time, falls back to exact accents with the notice `The journal file could not be read in time, so accents count in institution.` No `articleClause` (article records don't carry it), and not a `group_by` dimension. In `find_venues`, pre-fetches up to 150 matching still-publishing journals to narrow article sampling via `index.issn.exact` (falling back to post-sample filtering above 150, on incomplete pre-lookup, or when ISSNs exceed the URL limit) |
 | `added_since` | `YYYY-MM-DD` | `created_date:[d TO 2100-01-01]` | a journal that came back after a withdrawal can keep its first date (281 in the November 2026 file have a later withdrawal in the logs), so this can miss it |
 
 ### Filter vocabulary
@@ -153,10 +153,10 @@ While the CSV has never loaded, a `subject` shaped like an LCC code that carries
 1. Repair the text (below), then turn control characters, lone surrogates, `<`, and `>` into spaces.
 2. Split into words and quoted phrases. Outside quotes, parentheses are turned into spaces. Wildcards are dropped from words and phrases.
 3. Uppercase `AND` is dropped. Uppercase `OR` joins its neighbors, and unquoted `and/or` (any case) acts as `OR` in `query` and `topic` (in article `title`, `literalAndOr: true` keeps it literal). Uppercase `NOT` excludes the next term. A leading, trailing, or doubled operator is ignored. A dropped word doesn't break an operator: `malaria OR the gambia` joins malaria and gambia. `NOT a OR b` excludes both, and in `a OR NOT b` the `OR` is ignored.
-4. A term with no letter or digit is dropped, and so are the unquoted words `a`, `an`, `and`, `by`, `for`, `from`, `in`, `of`, `on`, `the`, `to`, and `with`, in any case. The index treats them as required words: `health and education` finds 119 journals with `and` and 307 without. If no positive term remains, fail with `invalid_query`.
-5. Every term is sent as a quoted phrase, once per field: `(f1:"t" OR f2:"t" OR f3:"t")`, with conjunction spellings (` and `, ` & `, ` &amp; `) expanded across every text field and apostrophe spellings (`'` and `’`) expanded on `bibjson.keywords` alone (where the index does not fold them). Groups join with `AND`, exclusions with `AND NOT`. Because exclusions expand too, `NOT "a & b"` excludes all three conjunction spellings (and `&` alone also matches spaces because the index drops `&`). When alternate spellings make a query too long, `textCondition` and `composeQueryClause` supply `asGiven` so the search can fall back to the text as written.
+4. A term with no letter or digit is dropped (after `repairText()` rewrites `∆` (`\u2206`) one-way to Greek `Δ` (`\u0394`), while `isSearchable()` still admits `\u2206` so pre-repair name checks accept it), and so are the unquoted words `a`, `an`, `and`, `by`, `for`, `from`, `in`, `of`, `on`, `the`, `to`, and `with`, in any case. The index treats them as required words: `health and education` finds 119 journals with `and` and 307 without. If no positive term remains, fail with `invalid_query`.
+5. Tokens containing runs of Unicode subscript or superscript digits and signs (`U+2080`–`U+208B`, `U+2070`, `U+00B9`, `U+00B2`, `U+00B3`, `U+2074`–`U+207B`, plus `.` or `/` between script digits such as `PM₂.₅`) expand into plain ASCII (omitted when a script run immediately follows a plain digit or another script run, as in `10⁶` or `SO₄²⁻`) and DOAJ tag (`sub`/`sup`) forms. Multi-word quoted phrases anchored by at least two whitespace-separated tokens containing non-script letters or digits (such as `"CO₂ capture"`) keep the typed Unicode form too; unquoted tokens and single-token or unanchored quoted phrases (such as `"CO₂"`, `"SO₄²⁻"`, `"H₂O"`, `"CO₂-based"`) omit the raw Unicode form and emit `SCRIPT_NOTICE` (since DOAJ drops script digits, turning `CO₂` into `CO`). Every term is then sent as a quoted phrase, once per field: `(f1:"t" OR f2:"t" OR f3:"t")`, with look-alike character spellings (`withLookalikeSpellings`: bidirectional `µ`/`μ`, `ϕ`/`φ`, `ϵ`/`ε` and one-way `(?<!\p{Ll})ß → β` preserving German words, one spelling per pair per term, bounded to ≤ 8 forms—or canonical all-Greek and all-alternate endpoints when all 4 pairs appear in one term) and conjunction spellings (` and `, ` & `, ` &amp; `) expanded across every text field, and apostrophe spellings (`'` and `’`) expanded on `bibjson.keywords` alone (where the index does not fold them). Groups join with `AND`, exclusions with `AND NOT`. Because exclusions expand too, `NOT "a & b"` excludes all three conjunction spellings (and `&` alone also matches spaces because the index drops `&`). When alternate spellings or script expansions make a query too long, `textCondition` and `composeQueryClause` supply `asGiven` so the search can fall back to the text as written (without duplicating expanded script variants), and `parsedForSentQuery` aligns `query_read_as` to those typed terms and drops `SCRIPT_NOTICE` for any input sent `asGiven`.
 
-`OR` binds tighter than the implied AND, so `malaria brazil OR peru` means malaria, and either country. Ten notices apply on every tool that takes this text, in this order:
+`OR` binds tighter than the implied AND, so `malaria brazil OR peru` means malaria, and either country. Twelve notices apply on every tool that takes this text, in this order:
 
 | Condition | Fragment |
 |:--|:--|
@@ -170,12 +170,15 @@ While the CSV has never loaded, a `subject` shaped like an LCC code that carries
 | standalone `\|` or `\|\|` stands between terms outside quotes | `\| and \|\| are not supported and were ignored, so the words were joined with AND. Write OR in capitals instead.` |
 | `$` (after three or more letters or inside a word, never leading, and excluding bare 3-letter uppercase currency codes such as `USD$`) or `#` (inside a word) stands outside quotes | `$ and # are not supported as wildcards. Join the variants with OR, as in nurse OR nursing.` |
 | an unquoted capital `A` was dropped as a function word when not the first word (except a bare `A` right after clause-opening punctuation—`:`, `?`, `.`, `!`, `;`, full-width `：？！；`, trailing `–`/`—`, standalone `-`/`–`/`—`, or `(`, never `/`—that is immediately followed by a kept non-function, non-operator term or quoted phrase), or at the start when immediately followed by `OR`, `and/or`, `\|`, or `\|\|` | `An unquoted A is ignored as a common word. Put it in a quoted phrase to search for it, as in "hepatitis A".` |
+| a script term omitted its raw Unicode form (unquoted, or a single-token / unanchored quoted phrase; `SCRIPT_NOTICE`; omitted when the input fell back to `asGiven`) | `DOAJ drops subscript and superscript digits (so CO₂ searches for CO), so script terms were expanded to plain and tag forms. Put a term in a multi-word quoted phrase (such as "CO₂ capture") to also find Unicode records.` |
+| a standalone unquoted `C++`, `C#`, `F#`, or `g++` (any case, optional trailing punctuation; `DROPPED_SYMBOL_NOTICE`) | `DOAJ drops trailing symbols such as ++ and #, so C++, C#, F#, and g++ search for the bare letter alone. Add another topic word (such as programming or compiler) or a version (such as C++17) to narrow the results.` |
 
 **Repairs.** `caller-text.ts` repairs `query`, `title`, `topic`, `author`, `affiliation`, `publisher`, and `institution` before anything is parsed, sent, or echoed:
 
-- NFC, not NFKC: the index tells `CO₂` (146 titles) from `CO2` (1,227).
+- NFC, not NFKC: NFKC would collapse other compatibility forms (`µ`, `10⁶`, full-width letters); DOAJ drops script digits (`CO₂` is indexed as `CO`), which `query-text.ts` expands explicitly instead.
 - U+00AD, U+2060, and U+FEFF are removed, and U+200B too except beside Thai, Lao, Khmer, or Myanmar text, which parts words with it. A title holding `fin`, one of the four, and `ance` finds nothing, where `finance` finds 5,383.
 - The ligatures U+FB00 to U+FB06 become letters. Only `affiliation` doesn't fold them itself.
+- `∆` (U+2206) is rewritten one-way to Greek `Δ` (U+0394) because DOAJ strips `∆` completely (`"∆A"` matches bare `"A"`).
 - In `query`, `title`, `topic`, and `author`, `´`, `` ` ``, `′`, `‛`, and `ʼ` between two letters become `'`: ``O`Brien`` found 122 articles and `O'Brien` 5,886. The index folds `＇` there itself. The okina `ʻ` stays, because titles are stored with it.
 
 DOIs are never repaired: they match only as deposited.
@@ -186,9 +189,9 @@ DOIs are never repaired: they match only as deposited.
 
 ### Names
 
-The index doesn't fold `'` and `’` in `bibjson.author.affiliations`, `bibjson.institution.name`, or `bibjson.keywords`, and it tells "and" from `&` and from `&amp;`. So every `affiliation`, `publisher`, and `institution` value is sent as given plus its other spellings (`name-spellings.ts`): an apostrophe between letters as `'`, `’`, and a space; `&`, `&amp;`, or "and" as each of the three. One spelling of a mark is used throughout a phrase, so a value makes at most ten phrases. `filters_applied` shows the values given, `index_query` all that was sent, and the CSV predicates for `publisher` (`containsPhrases`) and `institution` (`containsExactAccentPhrases`, preserving accents and interior apostrophes, since the index does not fold accents in `bibjson.institution.name`: `Universidade de São Paulo` differs from `Universidade de Sao Paulo`) and `matched_authors` accept the same spellings.
+The index doesn't fold `'` and `’` in `bibjson.author.affiliations`, `bibjson.institution.name`, or `bibjson.keywords`, and it tells "and" from `&` and from `&amp;`. So every `affiliation`, `publisher`, and `institution` value is sent as given plus its other spellings (`name-spellings.ts`): an apostrophe between letters as `'`, `’`, and a space; `&`, `&amp;`, or "and" as each of the three. One spelling of a mark is used throughout a phrase, so `withSpellings` makes at most ten phrases per value. For `institution`, `expandInstitutionSpellings` also adds distinct matching accent/script phrase spellings found in the journal CSV's `Other organisation` list (in original CSV casing, folding case, accents, and non-NFD Latin `æ œ ø ł đ ð þ ß ı` while preserving interior apostrophes), deduplicated by stream-safe NFC lowercase form. `filters_applied` shows the values given, `index_query` all that was sent, and the CSV predicates for `publisher` (`containsPhrases`) and `institution` (`containsInstitutionPhrases`, folding accents and non-NFD Latin while preserving interior apostrophes) and `matched_authors` accept the same spellings.
 
-When alternate spellings on text or name inputs don't fit in 4,097 characters, `planToFit` tries, in this order: every spelling in the sort asked for; every spelling in `added_newest` (only from `best_match`); the inputs as given in the sort asked for; the inputs as given in `added_newest`. `find_venues` (`fitNames`) first drops journal-clause spellings (`publisher`, `institution`) if the journal lookup has no room for 20 ISSNs (coupling any dropped `publisher` back to the article query, while `institution` is journal-only); if the article query still doesn't fit, it drops `topic` spellings independently before touching `publisher` spellings, and drops both only if needed, so `publisher` always agrees between the article sample and the journal lookup. When spellings are left out, the notice (`asGivenNotice`) is `{subject} was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.` for one input (the bare name for `query`, `title`, or `topic`, and `Each {input}` for `affiliation`, `publisher`, or `institution`), or `{inputs} were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.` for several, after the `best_match` length notice.
+When alternate spellings on text or name inputs don't fit in 4,097 characters, `planToFit` tries, in this order: every spelling in the sort asked for; every spelling in `added_newest` (only from `best_match`); the inputs as given in the sort asked for; the inputs as given in `added_newest`. `find_venues` (`fitNames`) first drops journal-clause spellings (`publisher`, `institution`) if the journal lookup has no room for 20 ISSNs (coupling any dropped `publisher` back to the article query, while `institution` is journal-only); if the article query still doesn't fit, it drops `topic` spellings independently before touching `publisher` spellings, and drops both only if needed, so `publisher` always agrees between the article sample and the journal lookup. When spellings are left out, the notice (`asGivenNotice`) is `{subject} was searched only as written: its other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.` for one input (the bare name for `query`, `title`, or `topic`, and `Each {input}` for `affiliation`, `publisher`, or `institution`), or `{inputs} were searched only as written: their other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.` for several, after the `best_match` length notice.
 
 A wildcard in `author`, `affiliation`, `publisher`, or `institution` is dropped too, with the notice `Wildcards (* and ?) in {inputs} were ignored. Only whole words match there.` (`inputs` joined with ` and `), among the filter notices.
 
@@ -199,7 +202,7 @@ Inside quotes only `\`, `"`, `*`, `?`, `~`, and `:` are escaped. The upstream es
 | Journals | `index.title`, `bibjson.keywords`, `index.classification` | `index.title` (title and alternative title) |
 | Articles | `bibjson.title`, `bibjson.abstract`, `bibjson.keywords` | `bibjson.title` |
 
-Matching ignores case and does no stemming: "disease" and "diseases" are different words. Accents are folded in titles, abstracts, classifications, and publisher or author names, but not in `bibjson.keywords` (nor in `bibjson.author.affiliations` or `bibjson.institution.name`), so non-English terms that may appear only in keywords need both spellings joined with `OR` (`saude OR saúde`).
+Matching ignores case and does no stemming: "disease" and "diseases" are different words. Accents are folded in titles, abstracts, classifications, and publisher or author names, but not in `bibjson.keywords` (nor in `bibjson.author.affiliations`, or in `bibjson.institution.name` upstream—for `institution`, the server bridges this by expanding accented spellings from the journal CSV), so non-English terms that may appear only in keywords need both spellings joined with `OR` (`saude OR saúde`).
 
 ### Article text
 
@@ -210,6 +213,7 @@ Publishers deposit HTML, JATS, and MathML, plain or encoded. Article titles, abs
 - A block tag becomes one line break in an abstract and one space elsewhere.
 - After a digit, a superscript that starts with a number, with a minus sign and a letter, or with `n`, `k`, or `N` gets a `^`: `10<sup>5</sup>` reads `10^5`, `2<sup>−ΔΔCt</sup>` `2^−ΔΔCt`, and `2<sup>n</sup>` `2^n`. Horizontal space before `<sup>` still takes `^` (trimming the space) when immediately preceded by a multiplication sign (`×`, `·`, `⋅`, `*`, or a digit with `x`/`X`) and `10` (`× 10 <sup>5</sup>` → `× 10^5`). Extended Unicode minus/hyphen signs (`- − – ‒ ‐ ‑ ﹣ －`) and plus signs (`+ ＋ ﹢`) are recognized in both `markup.ts` and `mathml.ts`. Any other script is written in line: `cm2`, `19th`, `H2O`. A digit after a script is kept apart: `log<sub>10</sub>5` reads `log10 5`. A minus sign in a tag of its own belongs to the number in the next one.
 - MathML is written on one line: `x^2`, `x_1`, `F_(2^n)`, `1/4`, `√(a+b)`, `√[3]12`, `_79^197Au`, `^2S_(1/2)`, `_2F_1`, and a matrix as `1 0; 0 1`. `annotation` and `mphantom` are dropped. TeX such as `$…$` stays as deposited.
+- Formula images become `[image]`: `<graphic>` and `<inline-graphic>` tags emit `[image]` anywhere; closed `<alternatives>`, `<inline-formula>`, and `<disp-formula>` containers are scanned in one flat pass and emit `[image]` when they hold an image and no non-whitespace formula text or MathML outside `<label>` (preserving `<label>` text such as `(1)` cleanly spaced beside `[image]` or formula text; otherwise fallback images are dropped); HTML `<img>` emits `[image]` only mid-text (when non-whitespace output stands both before and after it), dropping leading and trailing `<img>` tags; adjacent images collapse to one `[image]` even across intervening whitespace (preserving block breaks between paragraphs). Bare `<graphic>`, `<inline-graphic>`, or `<img>` without attributes, prefix, self-closing slash, or closing partner stay literal text.
 - Comments, processing instructions, and closed `script`, `style`, and `xml` elements are dropped. Unclosed ones drop nothing.
 
 The index reads tags as words. A search for `CO2` misses `CO<sub>2</sub>`, which `"CO sub 2"` finds, and a phrase misses a text with a tag inside it. `matched_authors` compares the deposited text, as the index does.
@@ -260,14 +264,14 @@ Any other 400 is a defect in this server's query building. It surfaces as `Inter
 
 ### `oajournals_check_journals`
 
-**Description:** `Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded. A match on DOAJ's list of false claims is flagged beside it. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its full title too: DOAJ's records often hold only one of its ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.`
+**Description:** `Check whether journals are listed in the Directory of Open Access Journals (DOAJ), by ISSN or title, many at once. Each result is listed, continued under a successor, withdrawn with the date and stated reason, removed without a recorded reason, not listed, or needs a closer look, with the date DOAJ added the journal when one is recorded. A match on DOAJ's list of false claims is flagged beside it. Subscription and hybrid journals are never listed, so not_listed says nothing about quality. Give every ISSN known for a journal and its full title too (valid ISSNs written inside a title are also read when issns is omitted and no exact title matches): DOAJ's records often hold only one of its ISSNs, and abbreviated titles are only suggested as candidates, not treated as exact matches. Set detail to full for author instructions, fee pages, self-archiving, preservation, and other policies.`
 
 | Param | Type | Notes |
 |:--|:--|:--|
 | `journals` | array of `{ issns?: string[] (max 4), title?: string (max 500) }`, 1 to 1,000 | the first 1,000 (`summary`) or 375 (`full`) are processed; the rest return in `deferred` |
 | `detail` | `summary \| full`, default `summary` | `full` adds the policy block |
 
-ISSNs accept any dash or none, surrounding spaces, an `ISSN` or `eISSN` prefix, a medium such as `(online)` or `Print ISSN`, an address on portal.issn.org, and a lowercase `x`. The check digit is verified. One text may hold several, separated by a comma, semicolon, bar, slash, or space, as in `0028-0836 (print) / 1476-4687 (online)`, and `issns` in `search_articles` reads it the same way. An entry sent as a bare string is read as ISSNs when it holds nothing else and as a title otherwise. The entry object is strict, so a misspelled key is rejected by name instead of dropped, and `issn` is accepted for `issns`.
+ISSNs accept any dash or none, surrounding spaces, an `ISSN` or `eISSN` prefix, a medium such as `(online)`, `Print ISSN`, single-letter parenthetical/bracketed qualifiers (`(E)`, `[P]`, `(O)`, `(L)`), or hyphenated suffixes (`ISSN-E`, `ISSN-P`, `ISSN-O`, `ISSN-L`), an address on portal.issn.org, and a lowercase `x` (bare single letters without `ISSN` or matched brackets are rejected). The check digit is verified. One text may hold several, separated by a comma, semicolon, bar, slash, or space, as in `0028-0836 (print) / 1476-4687 (online)`, and `issns` in `search_articles` reads it the same way. An entry sent as a bare string is read as ISSNs when it holds nothing else and as a title otherwise. The entry object is strict, so a misspelled key is rejected by name instead of dropped, and `issn` is accepted for `issns`. When `issns` is omitted, the journal file is loaded, and no exact title matches any source, `extractIssnsFromTitle` scans `title` in linear time for up to 4 distinct valid-checksum ISSNs (including `portal.issn.org` URLs and labeled compact/spaced forms, including single-letter parenthetical/bracketed qualifiers with `ISSN` or trailing matched brackets and hyphenated `ISSN-E`/`-P`/`-O`/`-L` suffixes, while leading qualifiers without `ISSN` stay full words; skipping foreign URLs/DOIs, hyphen-chained numbers such as ORCIDs/ISBNs, year pairs in 1000–2099 including same-year pairs such as `2012-2012`, unlabeled non-ISSN bibliographic/contact prefixes such as `ISBN`, `PMID`, `arXiv`, `Tel`, `Fax`, `P.O. Box`, `pp.`, `vol.`, `no.`, and punctuated or area-coded `Phone`/`Issue`, and invalid check digits), strips the matched ISSNs, adjacent labels, empty brackets, and edge separators from the lookup title, echoes `input` verbatim, and prepends `Read ISSN(s) {issns} from the title.` to `guidance`.
 
 **Output**
 
@@ -291,8 +295,8 @@ ISSNs accept any dash or none, surrounding spaces, an `ISSN` or `eISSN` prefix, 
 **Resolution order**
 
 1. Validate ISSNs and wait for the files, in parallel.
-2. In memory, collect each entry's log and snapshot rows by ISSN, then its titles: the one given, and every title those rows record for its ISSNs. Look each title up in the CSV (title and alternative title) and in all the logs. The title key drops case, accents, punctuation (the letters `ʻ` and `ʼ` included), hidden characters, and a leading "the", and reads `&` as "and". An empty key counts as no title.
-3. Look up every distinct ISSN live, title-derived ones included.
+2. In memory, collect each entry's log and snapshot rows by ISSN, then its titles: the one given, and every title those rows record for its ISSNs. Look each title up in the CSV (title and alternative title) and in all the logs. The title key drops case, accents, punctuation (the letters `ʻ` and `ʼ` included), hidden characters, and a leading "the", and reads `&` as "and". An empty key counts as no title. If any entry has a valid input ISSN absent from the live journal snapshot, lazily load the bundled historical journal archive (`files.historicalJournals()`) and collect archived sibling ISSNs (`historicalSiblingIssns`) for those unlisted input ISSNs; journals already in the snapshot add zero extra Stage 3 ISSNs.
+3. Look up every distinct ISSN live: input ISSNs, title-derived ISSNs, `readdedWithdrawalIssns`, and `historicalSiblingIssns`.
 4. Look up as predecessors the ISSNs of entries that no live journal answers: `bibjson.replaces.exact:(…)`.
 5. Choose the status, and find similar or abbreviated titles for `title_unmatched` and for `not_listed` entries that gave a title.
 6. Optional Stage 5 live lookup (`sideRead: true`, capped at 500 new candidate ISSNs per call) for candidate ISSNs not already resolved in step 3: upgrades listed candidates to live records (`listed_now: true`, `homepage`, `added_on`, no `withdrawn_on`) and marks confirmed-unlisted ones `listed_now: false`. Any candidate with a valid ISSN left unchecked keeps `listed_now` absent and triggers the unchecked-candidate guidance line; hitting the cap or leaving any candidate ISSN unread sets `live_index` `checked: false` (and `as_of` is omitted when no ISSN was read from a live source).
@@ -305,12 +309,13 @@ The live index is always asked first: 1,991 of the 11,375 ISSNs in the withdrawa
 - **S**: live journals naming one of its ISSNs as a predecessor. A title-only entry uses the ISSNs the logs and snapshot record under its title, plus any additional ISSN on an unsuperseded cross-title withdrawal in WT
 - **T**: live journals outside L that the CSV, the logs, or their own record hold under one of the entry's titles
 - **W**: withdrawal entries holding one of its ISSNs
-- **WT**: withdrawal entries under one of its titles — and, for a title-only entry, unsuperseded withdrawals logged under another title for an ISSN recorded under its title — that share no ISSN with the entry, L, or T. Entries that share an ISSN are one journal
-- **A**: added-log or snapshot rows holding one of its ISSNs. For a title-only entry with a single matched journal (rows 14–17), rows under its title plus any cross-title added-log or snapshot rows reachable by normalized ISSN from that journal's ISSNs
+- **WT**: withdrawal entries under one of its titles — and, for a title-only entry that has no unsuperseded withdrawal of its own under the queried title (`hasUnsupersededOwnWithdrawal`, checked against both `forTitle` and its own ISSN-expanded history, so a mistyped ISSN cannot precede an own withdrawal or split it into `ambiguous`), unsuperseded withdrawals logged under another title for an ISSN recorded under its title — that share no ISSN with the entry, L, or T. Entries that share an ISSN are one journal
+- **A**: added-log or snapshot rows holding one of its ISSNs. For a title-only entry with a single matched journal (rows 16–19), rows under its title plus any cross-title added-log or snapshot rows reachable by normalized ISSN from that journal's ISSNs; when `title_withdrawn` rests on a withdrawal under the queried title itself, `forTitle`'s own `added_on` takes precedence over cross-title additions
+- **P** (`paired`): historical-archive sibling-ISSN evidence for unlisted input ISSNs (from `assets/historical-journals.json.gz`), holding live listed records on a paired sibling ISSN outside L (`paired.live`) and sibling-ISSN additions, snapshot rows, and withdrawals whose title matches the archived record (`recordMatchesTitle`)
 
 A withdrawal is **superseded** when later evidence shows the journal listed again: an added-log row for any of the entry's ISSNs (or for a title-only entry, under its title or reachable by normalized ISSN from the matched journal's ISSNs — and for cross-title withdrawals considered for WT, under any of that entry's valid ISSNs) dated after it, or a snapshot dated after it that holds one of them. The same day is not later, and an addition whose date can't be read supersedes nothing. For ordering, a withdrawal whose date can't be read takes the date of the nearest dated row above it, because the sheets run newest first.
 
-**Status decision table.** The first matching row wins. Rows 1 to 11 are for an entry with a valid ISSN or with nothing usable; rows 12 to 18 are for a title without a valid ISSN.
+**Status decision table.** The first matching row wins. Rows 1 to 13 are for an entry with a valid ISSN or with nothing usable; rows 14 to 20 are for a title without a valid ISSN.
 
 | # | Condition | Status | Also returned |
 |:--|:--|:--|:--|
@@ -318,31 +323,33 @@ A withdrawal is **superseded** when later evidence shows the journal listed agai
 | 2 | L has two or more journals | `ambiguous` | `candidates` = L |
 | 3 | L has one | `listed` by `issn` | `unmatched_issns`, `title_matches`; W, plus withdrawals by the journal's other ISSN; `candidates` = T when `title_matches` is false |
 | 4 | S has one or more | `continued` by `predecessor_issn` | `journal` if one, `candidates` if several; W |
-| 5 | W's newest entry isn't superseded | `withdrawn` by `issn` | W; `candidates` = T |
-| 6 | T not empty | `ambiguous` | `candidates` = T; W |
-| 7 | A exists, and WT has an entry under a title recorded for the ISSN, dated on or after the newest addition | `withdrawn` by `title` | W and that WT entry |
-| 8 | a source is unread | `undetermined` | `unchecked`; W |
-| 9 | A exists | `removed_no_reason` by `issn` | W |
-| 10 | the given title is in a log or the snapshot | `ambiguous` | `candidates` from those rows (expanded by ISSN across history), with `listed_now` resolved live |
-| 11 | nothing else | `not_listed` | when a title was given, narrow similar-title or abbreviated-title `candidates` (with `candidates_total` when non-empty) |
-| 12 | T and WT together hold two or more journals | `ambiguous` | `candidates` = T and WT |
-| 13 | T has one | `listed` by `title` | `title_matches`; withdrawals by the journal's ISSNs |
-| 14 | S has one or more | `continued` by `predecessor_issn` | as row 4 |
-| 15 | WT has one journal, and its newest entry isn't superseded; or the single matched journal was later re-added under another title that has a single journal's unsuperseded, non-live withdrawal on or after that re-addition | `withdrawn` by `title` | WT (and that post-readdition withdrawal) |
-| 16 | a source is unread | `undetermined` | `unchecked` |
-| 17 | A exists, or WT is superseded | `removed_no_reason` by `title` | WT |
-| 18 | nothing else | `title_unmatched` | `candidates` of similar or abbreviated titles, with `candidates_total` |
+| 5 | W's newest entry isn't superseded | `withdrawn` by `issn` | W; `candidates` = T merged with `paired.live` |
+| 6 | T not empty | `ambiguous` | `candidates` = T merged with `paired.live`; W |
+| 7 | `paired.live` not empty (`paired_issn_listed`) | `ambiguous` | `candidates` = `paired.live`; W |
+| 8 | A exists, and WT has an entry under a title recorded for the ISSN, dated on or after the newest addition | `withdrawn` by `title` | W and that WT entry |
+| 9 | `paired.withdrawn` has an entry not superseded by `forIssns` + `paired` additions/snapshot (`withdrawn_under_paired_issn`) | `withdrawn` by `issn` | W and those paired withdrawals; `added_on` from `forIssns` or else `paired` history |
+| 10 | a source is unread | `undetermined` | `unchecked`; W |
+| 11 | A exists | `removed_no_reason` by `issn` | W |
+| 12 | the given title is in a log or the snapshot | `ambiguous` | `candidates` from those rows (expanded by ISSN across history), with `listed_now` resolved live |
+| 13 | nothing else | `not_listed` | when a title was given, narrow similar-title or abbreviated-title `candidates` (with `candidates_total` when non-empty) |
+| 14 | T and WT together hold two or more journals | `ambiguous` | `candidates` = T and WT |
+| 15 | T has one | `listed` by `title` | `title_matches`; withdrawals by the journal's ISSNs |
+| 16 | S has one or more | `continued` by `predecessor_issn` | as row 4 |
+| 17 | WT has one journal, and its newest entry isn't superseded; or the single matched journal was later re-added under another title that has a single journal's unsuperseded, non-live withdrawal on or after that re-addition | `withdrawn` by `title` | WT (and that post-readdition withdrawal) |
+| 18 | a source is unread | `undetermined` | `unchecked` |
+| 19 | A exists, or WT is superseded | `removed_no_reason` by `title` | WT |
+| 20 | nothing else | `title_unmatched` | `candidates` of similar or abbreviated titles, with `candidates_total` |
 
-**Similar titles** (rows 11 and 18). The first step that finds a recorded title ends the search (up to five titles). In `full` mode (row 18, `title_unmatched`) all four steps run; in `narrow` mode (row 11, `not_listed` with a title given) step 1 is skipped so broad subscription titles stay free of noise:
+**Similar titles** (rows 13 and 20). The first step that finds a recorded title ends the search (up to five titles). In `full` mode (row 20, `title_unmatched`) all four steps run; in `narrow` mode (row 13, `not_listed` with a title given) step 1 is skipped so broad subscription titles stay free of noise:
 
-1. Titles holding every word given, the five shortest (`containing`; row 18 only).
+1. Titles holding every word given, the five shortest (`containing`; row 20 only).
 2. Titles that differ only in small words: the same words in the same order once `a an and at by for from in of on the to with de del la las el los y e et en do da dos das du des le les und der die das dan` are left out. The last word always counts (`shorter`).
 3. The longest recorded title left after taking parts off the end, one after another: a closing bracketed part (round or square, one level of nesting, a full stop behind it), or what follows `:`, `/`, `=`, `,`, ` - `, ` – `, or `—`. Full-width marks count as the plain ones. A comma isn't cut when a conjunction (`& and et y e und i dan ve`) stands between it and the end left so far (`shorter`).
 4. Abbreviated titles (`abbreviation`): after stripping trailing bracketed parts (`unbracketedTitleKey`), recorded titles whose non-small words have the same count as the given words and start with each given word at the same position (requires at least two words and at least one longer than one character; tries verbatim words first so an abbreviation like `An` for *Anais* is not dropped as a small word, falling back to `withoutSmallWords` only when verbatim finds nothing; bucketed lazily in `TitleIndex` by first code point of each non-small word).
 
-`candidates` holds every journal recorded under each title found. History rows for candidate ISSNs are expanded transitively across the journal file and logs (`expandHistoryByIssns`), so `publisher`, `homepage`, `added_on`, and `withdrawn_on` follow ISSNs across title spellings (journal-file rows lead for canonical title, publisher, and homepage; matched-title rows lead cross-title and blank-title withdrawals on row 12; conflicting publishers or homepages across merged rows leave that field absent). Stage 5 then checks unresolved candidate ISSNs live (up to 500 new ISSNs per call); where `listed_now` is absent, a candidate with `withdrawn_on` can still be listed again. No false claim attaches through a shorter or abbreviated title.
+`candidates` holds every journal recorded under each title found. History rows for candidate ISSNs are expanded transitively across the journal file and logs (`expandHistoryByIssns`), so `publisher`, `homepage`, `added_on`, and `withdrawn_on` follow ISSNs across title spellings (journal-file rows lead for canonical title, publisher, and homepage; matched-title rows lead cross-title and blank-title withdrawals on row 14; conflicting publishers or homepages across merged rows leave that field absent). Stage 5 then checks unresolved candidate ISSNs live (up to 500 new ISSNs per call); where `listed_now` is absent, a candidate with `withdrawn_on` can still be listed again. No false claim attaches through a shorter or abbreviated title.
 
-`added_on` comes with every row but 2, 3, 12, and 13 when A holds a date. When A has none and W has an entry, it comes from an added-log row under a title recorded for the ISSN, dated no later than the newest withdrawal and holding no ISSN of a listed journal with that title, unless such rows belong to several journals. Guidance then says that only the title connects the two. Of 9,384 withdrawn ISSNs that aren't listed, 6,974 have no dated addition of their own, and 647 of those get one this way. "A source is unread" means the predecessor lookup, the withdrawal log, the added log, or the snapshot could not be read. So `not_listed`, `title_unmatched`, and `removed_no_reason` are only ever returned after every source was read.
+`added_on` comes with every row but 2, 3, 14, and 15 when A holds a date (and on row 9 from `paired` additions/snapshot when `forIssns` has none; on row 17, a same-title withdrawal prefers `forTitle`'s own date). When A has none and W has an entry, it comes from an added-log row under a title recorded for the ISSN, dated no later than the newest withdrawal and holding no ISSN of a listed journal with that title, unless such rows belong to several journals. Guidance then says that only the title connects the two. Of 9,384 withdrawn ISSNs that aren't listed, 6,974 have no dated addition of their own, and 647 of those get one this way. "A source is unread" means the predecessor lookup, the withdrawal log, the added log, or the snapshot could not be read. So `not_listed`, `title_unmatched`, and `removed_no_reason` are only ever returned after every source was read.
 
 How the cases that need care resolve:
 
@@ -351,9 +358,10 @@ How the cases that need care resolve:
 - **ISSN and title disagree, ISSN listed:** row 3 with `title_matches: false`. This can be a typo or a site using another journal's ISSN, so it is surfaced, not resolved.
 - **ISSN and title disagree, only the title is listed:** row 6, never `listed`. Shared titles are often different journals: of 1,675 withdrawn titles that match a listed one, 204 share no ISSN with it.
 - **Withdrawn under one ISSN, title listed under others:** row 5 with `candidates` (282 ISSNs). Some are the same journal listed again under its electronic ISSN, others a different journal with a common name such as "Medicina".
-- **Added under one ISSN, withdrawn under the other:** row 7. Of 1,503 ISSNs that were added, are gone, and have no withdrawal of their own, 623 have one under the same title. Without row 7 all of them would read as "no reason recorded".
-- **Withdrawn, added later, then gone:** never row 5, because the old reason doesn't explain the later removal (69 ISSNs). It falls to row 6, 7, or 9.
-- **In the CSV but not live, with no log entry:** row 9. The CSV shows it was listed.
+- **Unlisted ISSN paired with another ISSN in DOAJ's historical journal file:** row 7 (`ambiguous`, live sibling in `candidates`) when the paired sibling is listed now, or row 9 (`withdrawn` by `issn`, naming the logged sibling in `guidance`) when it has an unsuperseded withdrawal under a matching archived title.
+- **Added under one ISSN, withdrawn under the other:** row 8. Of 1,503 ISSNs that were added, are gone, and have no withdrawal of their own, 623 have one under the same title. Without row 8 all of them would read as "no reason recorded".
+- **Withdrawn, added later, then gone:** never row 5, because the old reason doesn't explain the later removal (69 ISSNs). It falls to row 6, 7, 8, 9, or 11.
+- **In the CSV but not live, with no log entry:** row 11. The CSV shows it was listed.
 - **Duplicate inputs:** each gets its own result, and lookups are shared.
 - **Invalid ISSNs beside valid ones or a title:** resolved on the rest, with `invalid_issns` set.
 
@@ -363,7 +371,7 @@ A false claim attaches to any status. It matches by the journal's known ISSNs: t
 
 | Missing | Effect |
 |:--|:--|
-| withdrawal log, added log, or predecessor lookup | rows 9, 11, 17, and 18 become `undetermined`; `unchecked` names the source on every row it could have added to; the notice says so |
+| withdrawal log, added log, or predecessor lookup | rows 11–13, 19, and 20 become `undetermined`; `unchecked` names the source on every row it could have added to; the notice says so |
 | journal CSV | the same for ISSN entries; title-only entries go to `deferred` as `title_index_unavailable`; `article_records` is absent |
 | false-claims list | `false_claim` is never set; `sources` and the notice say it wasn't checked |
 | some live ISSN pages | entries not fully looked up, title-derived ISSNs included, go to `deferred` as `deadline`; if none completed, the call fails |
@@ -380,15 +388,20 @@ A false claim attaches to any status. It matches by the journal's known ISSNs: t
 
 | When | Text |
 |:--|:--|
+| `issns` omitted and valid ISSNs read from `title` (prepended in `check.ts`) | `Read ISSN {issn} from the title.` (or `Read ISSNs {issns} from the title.`) |
 | `listed`, by title | `Matched by title only. Pass an ISSN to confirm this is the journal you mean.` |
 | `listed`, a withdrawal under an ISSN this journal holds | `Listed now. DOAJ's log also records a past withdrawal, kept in withdrawals with its date and reason.` |
 | `listed`, a withdrawal only under an ISSN in `unmatched_issns` | `The withdrawal is for an ISSN that is not on this journal's record. Compare its title before treating the two as one journal.` |
 | `title_matches: false` | `DOAJ lists this journal under a different title from the one given. Check that it is the journal you mean.` |
 | `continued` | `The journal given is not listed itself. A listed journal records it as a predecessor: journal holds that successor, or candidates when there are several.` |
 | `withdrawn` | `Read the reason before drawing a conclusion: some concern publishing practice, others a closed journal, a dead website, or a missed reapplication deadline.` |
-| `withdrawn`, row 7 | `The withdrawal is logged under the same title and another ISSN, shown in withdrawals.` |
+| `withdrawn`, row 8 (`withdrawn_under_title`) | `The withdrawal is logged under the same title and another ISSN, shown in withdrawals.` |
+| `withdrawn`, row 9 (`withdrawn_under_paired_issn`) | `DOAJ's withdrawal log records this journal under ISSN {pairedSiblingIssns}, paired with {pairedInputIssns} in DOAJ's historical journal file.` (`ISSNs` when plural) |
+| `withdrawn`, row 17 (`title_withdrawn`), logged under another title | `The withdrawal is logged under another title for a shared ISSN, shown in withdrawals. Compare the two titles before treating them as one journal.` |
 | `added_on` found by title | `The date in added_on is logged under the same title and another ISSN.` |
-| `withdrawn`, with `candidates` | `A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.` |
+| `withdrawn`, with `candidates` from `sameTitle` alone | `A journal with the same title is listed now under other ISSNs. Compare publisher and ISSNs in candidates before reporting this one as withdrawn.` |
+| `withdrawn`, with `candidates` from `paired.live` alone | `DOAJ's historical journal file pairs {pairedInputIssns} with {pairedSiblingIssns}, which is/are listed now in candidates. Compare title, publisher, and ISSNs before reporting this one as withdrawn.` |
+| `withdrawn`, with `candidates` from both `sameTitle` and `paired.live` | `A journal with the same title is listed now under other ISSNs, and DOAJ's historical journal file also pairs {pairedInputIssns} with {pairedSiblingIssns}, which is/are listed now in candidates. Compare title, publisher, and ISSNs before reporting this one as withdrawn.` |
 | `removed_no_reason` | `DOAJ listed this journal once and does not now, and no logged withdrawal explains the removal. Report it as no longer listed, with no reason recorded.` |
 | `undetermined` | `Not found as listed, but {unchecked} could not be read, so an earlier listing or a withdrawal is not ruled out. Call oajournals_check_journals again in a minute.` |
 | `not_listed` | `DOAJ's index, and its logs since March 2014, hold no record of any ISSN given. DOAJ lists only fully open-access journals that applied and were accepted, so this is not evidence of a predatory or low-quality journal.` |
@@ -400,9 +413,11 @@ A false claim attaches to any status. It matches by the journal's known ISSNs: t
 | `title_unmatched`, `candidates` found by step 4 (`abbreviation`) | `No title on record matches the full wording, so candidates come from reading the title as an abbreviation. Compare publisher, ISSNs, and homepage before taking one for the journal you mean.` When the title given is on the false-claims list, it begins `No title in DOAJ's journal file or logs matches the full wording` instead |
 | any candidate with a valid ISSN has `listed_now` absent | `Live listing could not be checked for every candidate with an ISSN; call oajournals_check_journals with a candidate's ISSNs to check whether it is listed now.` |
 | `ambiguous`, row 2 | `The ISSNs given belong to different listed journals, shown in candidates. Call oajournals_check_journals with one journal per entry.` |
-| `ambiguous`, row 6 | `No ISSN given is listed, but candidates holds listed journals with the same title. Compare publisher and ISSNs: it may be the same journal under a new ISSN, or another journal with that name.` |
-| `ambiguous`, row 10 | `DOAJ has no record of any ISSN given, but holds the title under the ISSNs in candidates. If it is the same journal, call oajournals_check_journals with one of those.` |
-| `ambiguous`, row 12 | `More than one journal has this title. Compare publisher and ISSNs in candidates, then call oajournals_check_journals with one ISSN.` |
+| `ambiguous`, row 6 (`sameTitle` alone) | `No ISSN given is listed, but candidates holds listed journals with the same title. Compare publisher and ISSNs: it may be the same journal under a new ISSN, or another journal with that name.` |
+| `ambiguous`, row 6 (`sameTitle` and extra `paired.live`) | `No ISSN given is listed, but candidates holds listed journals with the same title, and DOAJ's historical journal file also pairs {pairedInputIssns} with {pairedSiblingIssns}, which is/are listed now in candidates. Compare title, publisher, and ISSNs: it may be the same journal under a new ISSN or title, or another journal.` |
+| `ambiguous`, row 7 (`paired_issn_listed`) | `No ISSN given is listed, but DOAJ's historical journal file pairs {pairedInputIssns} with {pairedSiblingIssns}, which is/are listed now in candidates. Compare title, publisher, and ISSNs before treating them as one journal.` |
+| `ambiguous`, row 12 | `DOAJ has no record of any ISSN given, but holds the title under the ISSNs in candidates. If it is the same journal, call oajournals_check_journals with one of those.` |
+| `ambiguous`, row 14 | `More than one journal has this title. Compare publisher and ISSNs in candidates, then call oajournals_check_journals with one ISSN.` |
 | `invalid_input` | `Give a title, or an ISSN of eight characters whose last is a valid check digit.` |
 | `listed`, on the false-claims list | `DOAJ's false-claims list includes past claims. This journal is listed now.` |
 | any other status, on the false-claims list | `DOAJ's false-claims list names this journal as claiming, now or in the past, to be listed when it was not. The list gives no date for the claim.` |
@@ -421,7 +436,7 @@ Inputs: `query?` (max 500 characters), the policy filters, `sort?`, `detail` (`s
 
 **Output:** `journals[]`, `next_cursor?`. With `detail: full` each journal carries the same `policy` block, and the same text, as a check result. Discontinued journals stay in, marked by `discontinued_on` (31 on 22 December 2026).
 
-**Journal file.** A `full` search reads it beside the live request, and a `summary` search reads it only for a `subject`. With a `subject` it is read once, before the search, and that read also serves the detail. A file never loaded or still loading is awaited for up to 20 s, one due for a re-check for up to 5 s before the copy held is used, and a failed one not at all. A failed file read never fails the search or changes its rows, and a failed live search ends the call without waiting for the file.
+**Journal file.** A `full` search reads it beside the live request, and a `summary` search reads it only for a `subject` or `institution`. With a `subject` or `institution` it is read once, before the search, and that read also serves the detail. A file never loaded or still loading is awaited for up to 20 s, one due for a re-check for up to 5 s before the copy held is used, and a failed one not at all. A failed file read never fails the search or changes its rows, and a failed live search ends the call without waiting for the file.
 
 **Required enrichment:** `total`, `total_is_upper_bound`, `order_applied`, `filters_applied` (each filter as resolved, `{}` when none), `index_query`, `searched_at`. **Optional:** `query_read_as`, `upstream_rows_read`, `notice`.
 
@@ -485,7 +500,7 @@ The grouped sample is cached for 15 minutes (50 entries, least recently used evi
 
 | Condition | Fragment |
 |:--|:--|
-| `institution` pre-lookup found zero still-publishing journals | `No still-publishing journal in DOAJ meets institution. Accents count in institution, so check the spelling or relax it.` (when `institution` is the sole filter), or `No still-publishing journal in DOAJ meets every filter. Relax one of: {filters}.` (when other filters are set). Replaces the no-matching-article and refreshed-sample notices |
+| `institution` pre-lookup found zero still-publishing journals | `No still-publishing journal in DOAJ meets institution. Check the spelling or relax it.` (when `institution` is the sole filter), or `No still-publishing journal in DOAJ meets every filter. Relax one of: {filters}.` (when other filters are set). Replaces the no-matching-article and refreshed-sample notices |
 | `institution` pre-lookup matched more than 150 journals | `{n} still-publishing journals match the filters (above the 150-journal limit for pre-filtering), so institution was applied after sampling. Use a more specific institution name or add another filter to narrow the sample.` |
 | `institution` pre-lookup matched 1–150 journals whose ISSNs exceed the URL limit beside `topic` | `{n} still-publishing journal matches / journals match the filters, whose ISSNs do not fit beside topic in one search, so institution was applied after sampling. Use a shorter topic, a more specific institution name, or another filter to narrow the sample.` |
 | `institution` pre-lookup did not finish before sampling | `Could not finish listing the matching journals before sampling, so institution was applied after sampling.` |
@@ -537,7 +552,7 @@ Ties sort by `journals`, then by value. A zero-match filter returns empty `group
 
 ### `oajournals_list_changes`
 
-**Description:** `List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date and title, and withdrawals by reason. Each row with an ISSN says whether that ISSN is listed now, because many withdrawn journals return. The logs record no country, subject, or publisher: for additions by country or subject that are still listed, call oajournals_search_journals with those filters and added_since. Withdrawals cannot be split that way.`
+**Description:** `List journals that the Directory of Open Access Journals (DOAJ) withdrew, with its stated reasons, or added, or that DOAJ says falsely claim to be listed. Withdrawals and additions run from March 2014 and can be filtered by date, title, country, publisher, and subject, and withdrawals by reason. Country, publisher, subject, and paired ISSNs are joined by ISSN and title from DOAJ's bundled historical journal files (credited to DOAJ) and the live journal file when loaded; unmatched rows are counted in notice when those filters are used. Each row with an ISSN says whether that ISSN is listed now, because many withdrawn journals return.`
 
 | Param | Type | Notes |
 |:--|:--|:--|
@@ -545,11 +560,14 @@ Ties sort by `journals`, then by value. A zero-match filter returns empty `group
 | `since`, `until` | `YYYY-MM-DD` | inclusive, swapped when reversed; not for `false_claim` |
 | `title_contains` | string | every word, ignoring case and accents |
 | `reason_contains` | string | every word, ignoring case; `withdrawn` only |
+| `country` | string[] | publisher's country (same vocabulary as policy filters); `withdrawn` and `added` only |
+| `publisher` | string[] | phrase in the publisher's name (`&`/`and` and apostrophe spellings); `withdrawn` and `added` only |
+| `subject` | string[] | term, path, or LCC code, narrower subjects included (resolved against the offline merged `SubjectIndex` of the bundled historical archive and, when loaded, the live journal file); `withdrawn` and `added` only |
 | `limit`, `cursor` | | |
 
-**Output:** `changes[] {title?, issns[], date?, date_text?, reason?, continuation?, listed_now?}`, `next_cursor?`. `date_text` holds the log's text when it doesn't parse. `reason` is verbatim. `continuation` is the added log's own column of that name. `listed_now` comes from a live lookup by the row's ISSNs and is absent when the row has no ISSN or wasn't checked. `false` means those ISSNs aren't listed, and the journal can still be listed under another one.
+**Output:** `changes[] {title?, issns[], date?, date_text?, reason?, continuation?, listed_now?, journal_file?}`, `next_cursor?`. `date_text` holds the log's text when it doesn't parse. `reason` is verbatim. `continuation` is the added log's own column of that name. `listed_now` comes from a live lookup by the row's ISSNs and is absent when the row has no ISSN or wasn't checked. `false` means those ISSNs aren't listed, and the journal can still be listed under another one. `journal_file` (`{title, issns[], publisher?, country?, subjects[], as_of}`) is joined strictly on a shared normalized ISSN and matching `titleKey` against DOAJ's bundled historical journal archive (`assets/historical-journals.json.gz`, through `2026-10-27`) overlaid with the live journal snapshot whenever the live snapshot holds a matching journal with a strictly newer `asOf` (also matching live rows by any archived title after a rename); it is absent when unmatched and never present on `false_claim`.
 
-**Required enrichment:** `total`, `log_through` (the newest entry's date, or the false-claims list's own update date), `order_applied` (`Newest first.`, or `In the list's own order.` for `false_claim`), `source_name`, `source_urls[]`, `listed_now_checked` (boolean). **Optional:** `notice`.
+**Required enrichment:** `total`, `log_through` (the newest entry's date, or the false-claims list's own update date), `order_applied` (`Newest first.`, or `In the list's own order.` for `false_claim`), `filters_applied`, `source_name`, `source_urls[]`, `listed_now_checked` (boolean). **Optional:** `notice`.
 
 The 2,859 journals removed on 9 May 2016 are withdrawals with that date and the reason text from their sheet's own heading: `the publisher failed to submit a valid reapplication within the given time frame`.
 
@@ -559,6 +577,7 @@ The 2,859 journals removed on 9 May 2016 are withdrawals with that date and the 
 |:--|:--|
 | `since` after `until` | `since {a} is after until {b}, so the two were swapped.` |
 | date filter set, entries without a date that could fall in the window | `Entries that could fall in this window, left out because their date could not be read: {n}.` |
+| `country`, `publisher`, or `subject` set, entries in the window that could not be matched to a DOAJ journal file | `Entries left out because they could not be matched to a DOAJ journal file for country, publisher, or subject: {n}.` |
 | live re-check incomplete | `Rows checked for listed_now: {n} of {m}. Pass the other ISSNs to oajournals_check_journals.` |
 | zero hits | `No entry matches.` |
 | zero hits, `since` after the newest dated entry | `The newest dated entry is from {date}, before this window starts.` |
@@ -569,7 +588,7 @@ The 2,859 journals removed on 9 May 2016 are withdrawals with that date and the 
 
 A date filter leaves out every entry without a date. The notice counts one only when a day it could have is in the window (see Log parsing).
 
-**Errors:** `files_unavailable`, `invalid_cursor`, `conflicting_filters` (dates with `false_claim`, or `reason_contains` without `withdrawn`): `Use since and until only with withdrawn or added, and reason_contains only with withdrawn.`, and `invalid_query` (`title_contains` or `reason_contains` holds no letter or digit): `Give at least one letter or digit in title_contains or reason_contains, or leave the filter out.`
+**Errors:** `files_unavailable`, `invalid_cursor`, `conflicting_filters` (`since`, `until`, `country`, `publisher`, or `subject` with `false_claim`, or `reason_contains` without `withdrawn`): `Use since, until, country, publisher, and subject only with withdrawn or added, and reason_contains only with withdrawn.`, `invalid_query` (`title_contains`, `reason_contains`, or `publisher` holds no letter or digit): `Give at least one letter or digit in title_contains, reason_contains, or publisher, or leave the filter out.`, and `unknown_filter_value` (`country` or `subject` isn't recognized): `Call oajournals_list_reference with topic subjects or countries and part of the name in contains, then pass a returned value.`
 
 ### `oajournals_search_articles`
 
@@ -650,7 +669,7 @@ Inputs: `topic` (`subjects | countries | languages | licenses | review_types | s
 - `contains` keeps the entries that hold every word in their value, code, parent, or description, and the one that the topic's own filter reads the text as, so `Turkey` and `USA` find theirs. Part of a word counts, and case, accents, and punctuation don't. Text without a letter or digit fails with `invalid_query`.
 - `subjects`: 542 entries in path order, `parent` as the full path, `journals` including narrower subjects.
 - `withdrawal_reasons`: reasons over all three sheets of the withdrawal log (109 on 22 December 2026), grouped ignoring case, surrounding space, and a trailing semicolon, the most frequent first. `value` is the most frequent spelling, and `journals` counts entries.
-- `coverage`: one entry each for `live_index`, `journal_snapshot`, `added_log`, `withdrawal_log`, and `false_claims_list`. `description` holds the state, date, row count, and limits (`live_index` also states that article records do not mark retractions and callers should check a DOI with Crossref before relying on an article). `notes` states that abbreviated journal titles are suggested as candidates rather than treated as exact matches. The files are loaded for it, and one that can't load is reported as such. The live index is not probed.
+- `coverage`: one entry each for `live_index`, `journal_snapshot`, `added_log`, `withdrawal_log`, and `false_claims_list`. `description` holds the state, date, row count, and limits (`live_index` also states that article records do not mark retractions and callers should check a DOI with Crossref before relying on an article; `withdrawal_log` states that `oajournals_list_changes` and `oajournals_check_journals` match entries on ISSN and title against DOAJ's bundled historical journal file, through `2026-10-27`, and the live journal file when loaded). `notes` states that abbreviated journal titles are suggested as candidates rather than treated as exact matches. The files (and bundled historical archive) are loaded for it, and one that can't load is reported as such. The live index is not probed.
 - `statuses` is static, one entry for each of the nine statuses `check_journals` returns (`title_unmatched` states that abbreviated titles are suggested as candidates, not treated as exact matches). `JOURNAL_STATUSES` in `check-decision.ts` is the one list of them.
 - `review_types` lists only the six values the filter accepts. The CSV holds 14 more wordings, used by 19 journals, and a note gives that number.
 - `countries`, `languages`, `licenses`, and `review_types` fall back to static lists while the CSV has never loaded, with the notice `Journal counts are missing, because the journal file has not loaded. Call again in a minute.`
@@ -663,7 +682,7 @@ Inputs: `topic` (`subjects | countries | languages | licenses | review_types | s
 | Service | Wraps | Used by |
 |:--|:--|:--|
 | Index service | `doaj.org/api/v4/search/{journals,articles}`: pacer, retry, record parsing, batch lookups | all but `summarize_journals` and `list_reference` |
-| File store | the CSV and the sheets: load, validate, refresh, stale service | all |
+| File store | the CSV, the sheets, and the bundled historical journal archive: load, validate, refresh, stale service | all |
 
 ### File layout
 
@@ -672,8 +691,9 @@ src/
   index.ts                         createApp(), setup and teardown
   config/server-config.ts          OAJOURNALS_CLAMP_LIMITS
   services/
-    init-services.ts               initServices({ fetch?, leastJournals?, now? }), disposeServices(), and the
-                                   accessors: index service, file store, clock, venue-sample cache
+    init-services.ts               initServices({ fetch?, historicalJournals?, leastJournals?, now? }),
+                                   disposeServices(), and the accessors: index service, file store, clock,
+                                   venue-sample cache
     http/user-agent.ts
     http/body.ts                   reads a body up to a size limit
     http/deadline.ts               call deadline, remaining time, waitFor(promise, signal, ms)
@@ -694,7 +714,8 @@ src/
     files/snapshot-types.ts        row and subject shapes
     files/subject-path.ts          levels of a subject path, and whether one holds another
     files/title-index.ts           rows by key, titles by the words they contain
-    files/file-store.ts            SourceFile<T>
+    files/file-store.ts            SourceFile<T> and lazy bundled historical archive loader
+    files/historical-journals.ts   bundled historical archive parser, ISSN pairing, log joins, merged SubjectIndex
     files/journal-snapshot.ts      CSV rows, ISSN, title, and subject indexes
     files/change-log.ts            log entries, date and ISSN parsing
     files/false-claims.ts
@@ -727,6 +748,8 @@ src/
     find-venues.tool.ts            summarize-journals.tool.ts
     list-changes.tool.ts           search-articles.tool.ts
     list-reference.tool.ts
+assets/historical-journals.json.gz bundled 15-snapshot DOAJ historical archive (2014-11-12–2026-10-27, 33,055 journals, 1.19 MB)
+scripts/build-historical-journals.ts offline/online builder for assets/historical-journals.json.gz
 skills/open-access-journals-guide/SKILL.md
 ```
 
@@ -784,6 +807,7 @@ The API rejects a URL over 4,097 characters (its server caps the request line at
 | Change log, `Added` (gid 0) and `Withdrawn` (gid 2104690845) | `docs.google.com/spreadsheets/d/1Kv3MbgFSgtSDnEGkA2JacrSjunRu0umHeZCtcMeqO5E/export?format=csv&gid=…` | a row whose first cell is `Journal Title`, with `ISSN` and a date column | 6 h |
 | Archived log, `Added` (gid 0), `Withdrawn` (gid 1650882189), and the 2016 removals (gid 1678073646) | sheet `183mRBRqs2jOyP0qZWXN8dUd02D4vL0Mov_kgYF8HORM` | same; the third starts with `Journal Name` | never; it is frozen |
 | False claims (gid 0) | sheet `1Y_Sza4rPDkf-NNX9kwiErGrKeNTM75md9B63A_gVpaQ` | `Journal Title`; the update date is in a cell above it | 6 h |
+| Historical journal archive | bundled in `assets/historical-journals.json.gz` (15 dated DOAJ Journal CSV snapshots on Zenodo, `2014-11-12`–`2026-10-27`; 33,055 journals, 1.19 MB gzipped; built via `scripts/build-historical-journals.ts`) | `v: 1` JSON schema | never; loaded lazily from disk on first use with zero runtime network calls |
 
 **`SourceFile<T>` behavior**
 
@@ -826,27 +850,27 @@ One paragraph, under the 2,048 characters at which some clients cut it.
 `skills/open-access-journals-guide/SKILL.md`. It earns its place through gates: each prevents a wrong conclusion that a single tool description can't head off.
 
 - **Scope.** DOAJ covers fully open-access journals only. It has no impact metrics, citation counts, article licenses, or retraction flags, and it says nothing about subscription or hybrid journals.
-- **Identifiers.** Where ISSNs come from: the caller, a journal row, an article row, or a DOI registry record. Why to pass every ISSN and the title. Alpha-3 country codes, dotted initialisms, and BCP 47 regional/script language tags (where a region tag matches language, not publisher country). No tool needs a record ID.
+- **Identifiers.** Where ISSNs come from: the caller, a journal row, an article row, or a DOI registry record. Why to pass every ISSN and the full title (even though `oajournals_check_journals` reads up to 4 valid-checksum ISSNs written inside `title` when `issns` is omitted and no exact title matches). Alpha-3 country codes, dotted initialisms, and BCP 47 regional/script language tags (where a region tag matches language, not publisher country). No tool needs a record ID.
 - **Gates**
   - Before calling a journal unlisted: read `deferred` and `invalid_issns`, repeat anything `undetermined`, pass the title if only an ISSN was given, and the full title or ISSN if it was abbreviated (abbreviated titles are suggested as candidates, not exact matches; `not_listed` with a title can also carry narrow similar-title or abbreviated-title `candidates` with `homepage`, live `listed_now` up to 500 new ISSNs per call, and cross-title `added_on`/`withdrawn_on`). `continued` is reported as listed under the successor.
-  - Before reporting a withdrawal: quote the reason, separate conduct from closure, check `candidates` (with live `listed_now` and cross-title dates) and `listed_now` for the same journal under another ISSN, check `guidance` for a withdrawal under an ISSN the listed journal doesn't hold, and credit the sheet.
+  - Before reporting a withdrawal: quote the reason, separate conduct from closure, check `candidates` (with live `listed_now` and cross-title dates) and `listed_now` for the same journal under another ISSN, check `guidance` for a withdrawal under an ISSN the listed journal doesn't hold, on a title-only lookup compare both titles when `guidance` notes a withdrawal under another title for a shared ISSN, note historical-archive sibling-ISSN pairing (`through 2026-10-27`, live listing still first), and credit the sheet.
   - `title_matches: false`, or `ambiguous` / `not_listed` with `candidates`: compare publisher, ISSNs, and `homepage` before treating the two as one journal.
   - A false-claims entry with status `listed` is a past claim, not a current one.
   - A missing `added_on` on a withdrawn or removed journal usually means the addition predates the logs (March 2014). It says nothing about a journal that isn't listed.
-  - Before reporting withdrawals for a country or subject: the logs record neither, so the country has to come from another source, by ISSN.
-  - Before saying a venue is free: use `fees: none`, not `no_apc`, and check conference series on their own site.
+  - Before dating or splitting the history: `oajournals_list_changes` joins `withdrawn` and `added` entries (by shared ISSN and title) against DOAJ's bundled historical journal files (dated Zenodo copies through `2026-10-27`; credit DOAJ) and the live journal file, supporting `country`, `publisher`, and `subject` filters and `journal_file`; `notice` counts unmatched rows omitted by those filters.
+  - Before saying a venue is free: use `fees: none`, not `no_apc`, and check conference series on their own site; `"not recorded"` is unknown while `"none"` on `detail: full` policy lists means DOAJ recorded `"no"`.
   - Before comparing venue counts: they cover the sample, not the journal's output, and some journals deposit no articles.
   - Before saying a DOI is not open access: check the journal's ISSN.
   - Before relying on an article: DOAJ article records do not mark retractions, so check its DOI with Crossref.
   - Before a complete list: use an order that reaches the end.
 - **Core chain.** Reference list → ISSNs → one check call → title retries → report grouped by status.
 - **Workflows**
-  - Choosing a venue: topic first, then filters (using `institution` rather than `publisher` for university or society journals published through a commercial publisher; accents count), then full policies.
-  - Auditing withdrawals over a period.
+  - Choosing a venue: topic first, then filters (using `institution` rather than `publisher` for university or society journals published through a commercial publisher; `institution` folds accents and non-NFD Latin via DOAJ's journal file, falling back to exact accents with a notice if unread), then full policies.
+  - Auditing withdrawals over a period: filter by date, `country`, `publisher`, `subject`, `title_contains`, or `reason_contains`, credit DOAJ for both sheets and bundled historical journal files, and check `notice` for undated or unmatched rows.
   - Profiling a country: `summarize_journals` once per grouping, `currency` included, then `search_journals` with `country` and `added_since` for additions.
   - A reproducible literature search: one call with the place names in `query`, one with them in `affiliation`, both sorted by `id` and paged to the end, merged by `record_url`, reported with `index_query` and `searched_at`, and updated later with `added_since`.
   - An author's deposits: `search_articles` by ORCID iD, then by family name with `affiliation` (multi-letter initials in `author` match across dotted, spaced, and joined forms; `total` includes cross-author matches, so filter by `matched_authors`), because about one article in eight records any ORCID iD, then `check_journals` with `detail: full` on the journals' ISSNs. Articles carry no license of their own, so a journal that offers several leaves the article's to be checked at the source.
-- **Query text.** Quotes, `OR`, `and/or` (as `OR` in `query` and `topic`), `NOT`, no stemming, no wildcards, no nesting, accents counting in keywords (`saude OR saúde`), apostrophes expanding in keywords, `&`/`and`/`&amp;` expanding across text fields, and tags indexed as words in article text; read `query_read_as`.
+- **Query text.** Quotes, `OR`, `and/or` (as `OR` in `query` and `topic`), `NOT`, no stemming, no wildcards, no nesting, accents counting in keywords (`saude OR saúde`), apostrophes expanding in keywords, `&`/`and`/`&amp;` and look-alike characters (`µ`/`μ`, `ϕ`/`φ`, `ϵ`/`ε`, non-German `ß` → `β`) expanding across text fields (`∆` rewritten one-way to Greek `Δ`), Unicode subscript/superscript digits and signs expanding to plain and tag forms (multi-word quoted phrases keep the typed form too; plain `CO2` still needs `CO2 OR "CO sub 2"`), standalone `C++`/`C#`/`F#`/`g++` emitting a dropped-symbol notice, and tags indexed as words in article text; read `query_read_as`.
 
 ## Test Seams
 
@@ -855,11 +879,11 @@ Only `fetch` and the clock are faked.
 | Boundary | Seam | Fake |
 |:--|:--|:--|
 | `doaj.org/api` | `createIndexService({ fetch, now })` | `createFetchMock` routes matched on parsed origin and path |
-| Files | `createFileStore({ fetch, leastJournals, now })`; tests set `leastJournals` to 1 for their small CSV | routes answering the 307, small CSV samples, an HTML 200, a truncated sheet |
+| Files | `createFileStore({ fetch, historicalJournals, leastJournals, now })`; tests set `leastJournals` to 1 for their small CSV and may pass an in-memory archive via `createHistoricalJournalsArchive` | routes answering the 307, small CSV samples, an HTML 200, a truncated sheet |
 | Clock | `now()` plus Vitest fake timers | drives the pacer, retries, TTLs, and deadlines; no test sleeps |
-| Wiring | `initServices({ fetch?, leastJournals?, now? })` in `setup()`; tool tests call it in `beforeEach` and `disposeServices()` in `afterEach` | |
+| Wiring | `initServices({ fetch?, historicalJournals?, leastJournals?, now? })` in `setup()`; tool tests call it in `beforeEach` and `disposeServices()` in `afterEach` | |
 
-`author-initials.ts`, `check-decision.ts`, `query-text.ts`, `caller-text.ts`, `name-spellings.ts`, `markup.ts`, `mathml.ts`, `filters.ts`, `paging.ts`, `batches.ts`, `csv-bytes.ts`, and the log parsers in `change-log.ts` are pure, so each is tested without a fake. Tests mirror `src/` under `tests/`, and every tool is tested through `runToolContract` on both `structuredContent` and `content[]`.
+`author-initials.ts`, `check-decision.ts`, `query-text.ts`, `caller-text.ts`, `name-spellings.ts`, `markup.ts`, `mathml.ts`, `filters.ts`, `paging.ts`, `batches.ts`, `csv-bytes.ts`, `historical-journals.ts` (`parseHistoricalJournals` / `createHistoricalJournalsArchive`), and the log parsers in `change-log.ts` are pure, so each is tested without a fake. Tests mirror `src/` under `tests/`, and every tool is tested through `runToolContract` on both `structuredContent` and `content[]`.
 
 ## API Reference
 
@@ -981,9 +1005,9 @@ A venue search over 200 sampled articles took 4 article requests and 3 journal r
 24. **No get tools and no SQL workspace.** Search rows already hold whole records, and the questions asked of the journal table are counts and medians over one or two groupings.
 25. **No file loads at startup.** A stdio session that only searches articles never downloads 26 MB.
 26. **Only identity is required of an upstream record.** Every current record fills the other fields, but one that didn't would otherwise fail every page holding it, or the whole CSV. A value left out is absent, passes no filter on that field, and forms its own `not recorded` group in counts.
-27. **Caller text is composed to NFC, and only that form is sent.** 106 of 23,767 journal titles are stored decomposed, and sending both forms would double every accented term for at most 0.5% more article hits. NFKC would merge `CO₂` and `CO2`, which the index tells apart.
+27. **Caller text is composed to NFC, and only that form is sent.** 106 of 23,767 journal titles are stored decomposed, and sending both forms would double every accented term for at most 0.5% more article hits. NFKC is still avoided because it would collapse other compatibility forms (such as `µ`, `10⁶`, and full-width letters); DOAJ drops Unicode subscript and superscript digits (`CO₂` is indexed as `CO`) and strips `∆` (U+2206) completely, so `caller-text.ts` rewrites `∆ → Δ` one-way, `query-text.ts` expands script-digit runs explicitly to plain and tag (`sub`/`sup`) forms, and `name-spellings.ts` expands specific look-alike pairs (`µ`/`μ`, `ϕ`/`φ`, `ϵ`/`ε`, and non-German `ß` → `β`).
 28. **`best_match` gives way before spellings are dropped.** Dropping spellings loses articles, and changing the sort doesn't.
-29. **Spellings cover apostrophes and "and" only.** `&` also matches a comma or nothing, because the index drops it, as a caller's own `&` does. `Kings College` gains no apostrophe, and `et`, `und`, `y`, and `e` are not read as `&`.
+29. **Name punctuation spellings cover apostrophes and "and" only.** `&` also matches a comma or nothing, because the index drops it, as a caller's own `&` does. `Kings College` gains no apostrophe, and `et`, `und`, `y`, and `e` are not read as `&`. (`institution` additionally expands accented spellings from the journal CSV, and query text expands look-alike Greek/math characters and script digits.)
 30. **A curly quote without a partner is punctuation,** unlike a straight one, so `5” pipe` stays two words.
 31. **A hyphen is not read as `NOT`.** That would change `β -catenin`.
 32. **Tags are told by form, not by a list of names.** Publishers use dozens of names, and 218 titles are about HTML or XML.
@@ -1003,8 +1027,8 @@ A venue search over 200 sampled articles took 4 article requests and 3 journal r
 ## Known Limitations
 
 - The CSV can be a month old (31 days on 22 December 2026), so titles, counts, and medians lag the live index.
-- **Withdrawals can't be split by country, subject, or publisher.** The logs record a title, an ISSN, a date, and a reason, and DOAJ removes the journal and article records that held the rest. Additions can: `search_journals` with `country` and `added_since` covers those still listed.
-- Nine in ten withdrawal entries hold one ISSN. A journal checked by its other ISSN alone, never logged as an addition, reads as `not_listed` until its title is given.
+- **About 4% of withdrawal and addition log entries cannot be joined to a DOAJ journal file.** The logs record only title, ISSN, date, and reason; `oajournals_list_changes` joins them (strictly on a shared ISSN and matching title) against DOAJ's bundled historical journal archive (`assets/historical-journals.json.gz`, 15 dated Zenodo snapshots from `2014-11-12` to `2026-10-27`, 33,055 journals; CC0 on Zenodo / CC BY per DOAJ's announcement—credit DOAJ) overlaid with the live journal CSV. Entries that never appeared in an archived or live snapshot (or whose title and ISSN cannot be verified together) lack `journal_file` and are omitted—and counted in `notice`—when `country`, `publisher`, or `subject` is set.
+- Nine in ten withdrawal entries hold one ISSN. DOAJ's bundled historical journal archive (through `2026-10-27`) pairs many unlisted ISSNs with a withdrawn or currently listed sibling ISSN automatically, though a journal absent from the bundled snapshots and never logged as an addition under the queried ISSN still reads as `not_listed` until its title is given.
 - The logs start on 19 March 2014. An earlier addition has no date once the journal is gone, and an earlier withdrawal leaves no record.
 - The upstream gives the same 400 for a refused query and a search failure, so `upstream_rejected` can't say which.
 - DOAJ has [asked its users](https://blog.doaj.org/2025/07/14/let-us-know-is-it-time-to-retire-the-added-withdrawn-change-log/) whether to retire the change log. If it stops, later withdrawals become `removed_no_reason`, and the `as_of` date in `sources` shows how far the log reaches.
