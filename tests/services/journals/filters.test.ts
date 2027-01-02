@@ -10,6 +10,7 @@ import { parseJournalCsv } from '@/services/files/journal-snapshot.js';
 import type { SnapshotRow } from '@/services/files/snapshot-types.js';
 import {
   type ArticleFilterInput,
+  assertSearchableNames,
   type PolicyFilterInput,
   resolveArticleFilters,
   resolvePolicyFilters,
@@ -22,10 +23,13 @@ const { subjects } = snapshot;
 const row = (values: Partial<SnapshotRow> = {}) =>
   snapshotRow({ issns: ['1932-6203'], recordId: 'r1', title: 'A Journal', ...values });
 
-const policy = (input: Partial<PolicyFilterInput>, index = subjects) =>
-  resolvePolicyFilters({ apc_currency: 'USD', ...input }, index);
+const policy = (
+  input: Partial<PolicyFilterInput>,
+  index = subjects,
+  institutions: readonly string[] | undefined = snapshot.institutions,
+) => resolvePolicyFilters({ apc_currency: 'USD', ...input }, index, institutions);
 const withoutSubjects = (input: Partial<PolicyFilterInput>) =>
-  resolvePolicyFilters({ apc_currency: 'USD', ...input }, undefined);
+  resolvePolicyFilters({ apc_currency: 'USD', ...input }, undefined, undefined);
 const article = (input: ArticleFilterInput) => resolveArticleFilters(input, subjects);
 
 const usd = (amount: number) => ({ amount, currency: 'USD' });
@@ -313,19 +317,20 @@ describe('each policy filter, live and over the CSV', () => {
       },
     ],
     [
-      'institution, accent-sensitive and apostrophe-aware',
+      'institution, accent-insensitive and apostrophe-aware',
       {
         input: {
           institution: [
-            'Universidade de São Paulo',
+            'Universidade de Sao Paulo',
             "Allameh Tabataba'i University",
-            'Università Ca’ Foscari',
+            "Universita Ca' Foscari",
           ],
         },
         clause:
-          'bibjson.institution.name:("Universidade de São Paulo" OR "Allameh Tabataba\'i University" OR "Allameh Tabataba’i University" OR "Allameh Tabataba i University" OR "Università Ca’ Foscari")',
+          'bibjson.institution.name:("Universidade de Sao Paulo" OR "Allameh Tabataba\'i University" OR "Allameh Tabataba’i University" OR "Allameh Tabataba i University" OR "Universita Ca\' Foscari")',
         passes: [
           { institution: 'Universidade de São Paulo' },
+          { institution: 'Universidade de Sao Paulo' },
           { institution: 'universidade de são paulo (USP)' },
           { institution: "Allameh Tabataba'i University" },
           { institution: 'Allameh Tabataba’i University' },
@@ -333,13 +338,9 @@ describe('each policy filter, live and over the CSV', () => {
           { institution: 'Università Ca’ Foscari Venezia' },
           { institution: "Università Ca' Foscari Venezia" },
           { institution: 'Università Ca Foscari Venezia' },
-        ],
-        fails: [
-          { institution: 'Universidade de Sao Paulo' },
           { institution: 'Universita Ca’ Foscari Venezia' },
-          { institution: 'Allameh Tabatabai University' },
-          {},
         ],
+        fails: [{ institution: 'Allameh Tabatabai University' }, {}],
       },
     ],
     [
@@ -347,12 +348,11 @@ describe('each policy filter, live and over the CSV', () => {
       {
         input: { institution: ['Educação, Cultura'] },
         clause: 'bibjson.institution.name:("Educação, Cultura")',
-        passes: [{ institution: 'Instituto de Educação, Cultura e Arte' }],
-        fails: [
+        passes: [
+          { institution: 'Instituto de Educação, Cultura e Arte' },
           { institution: 'Instituto de Educacao, Cultura e Arte' },
-          { institution: 'Educação' },
-          { institution: 'Cultura' },
         ],
+        fails: [{ institution: 'Educação' }, { institution: 'Cultura' }],
       },
     ],
     [
@@ -952,6 +952,134 @@ describe('each article filter', () => {
   ])('fail on %s', (_, input) => {
     expect(thrownBy(() => article(input))).toMatchObject({
       data: { reason: 'invalid_identifier' },
+    });
+  });
+});
+
+describe('institution accent expansion from the journal file (#51)', () => {
+  const CATALOG = [
+    'Faculdade de Medicina da Universidade de São Paulo',
+    'Escola Politécnica da Universidade de São Paulo',
+    'Universidade de Sao Paulo',
+    'Instituto de Física, Universidad Nacional Autónoma de México',
+    'Universidade Federal do Paraná',
+    'Universitat Autònoma de Barcelona',
+    'Universitat Autonoma de Barcelona',
+    'Universidad de Buenos Aires',
+    'Borsa İstanbul Anonim Sirketi',
+    'TÜBİTAK ULAKBİM',
+    'Uniwersytet Mikołaja Kopernika w Toruniu',
+    'Høgskolen i Innlandet',
+    'Stiftung Preußischer Kulturbesitz',
+    'Trường Đại học Vinh',
+    "Faculté de Droit de l'Université Laval",
+    'Presses de l’Université de Kinshasa',
+    'Université Paris Cité',
+    "Allameh Tabataba'i University",
+  ];
+
+  it('expands plain and accented USP identically to 2 phrases, keeping applied as given and setting asGiven', () => {
+    const plain = policy({ institution: ['Universidade de Sao Paulo'] }, subjects, CATALOG);
+    const accented = policy({ institution: ['Universidade de São Paulo'] }, subjects, CATALOG);
+    expect(plain.applied).toEqual({ institution: ['Universidade de Sao Paulo'] });
+    expect(accented.applied).toEqual({ institution: ['Universidade de São Paulo'] });
+    expect(plain.clauses).toEqual([
+      {
+        asGiven: 'bibjson.institution.name:("Universidade de Sao Paulo")',
+        clause:
+          'bibjson.institution.name:("Universidade de Sao Paulo" OR "Universidade de São Paulo")',
+        input: 'institution',
+      },
+    ]);
+    expect(accented.clauses).toEqual([
+      {
+        asGiven: 'bibjson.institution.name:("Universidade de São Paulo")',
+        clause:
+          'bibjson.institution.name:("Universidade de São Paulo" OR "Universidade de Sao Paulo")',
+        input: 'institution',
+      },
+    ]);
+    expect(plain.notices).toEqual([]);
+    expect(plain.matches(row({ institution: 'Universidade de São Paulo' }))).toBe(true);
+    expect(plain.matches(row({ institution: 'Universidade de Sao Paulo' }))).toBe(true);
+  });
+
+  it('preserves original CSV casing for non-NFD Latin and Turkish İ and adds nothing for broad terms', () => {
+    for (const [given, added] of [
+      ['Borsa Istanbul', 'Borsa İstanbul'],
+      ['TUBITAK', 'TÜBİTAK'],
+      ['Mikolaja Kopernika', 'Mikołaja Kopernika'],
+      ['Hogskolen i Innlandet', 'Høgskolen i Innlandet'],
+      ['Preussischer Kulturbesitz', 'Preußischer Kulturbesitz'],
+      ['Dai hoc Vinh', 'Đại học Vinh'],
+    ] as const) {
+      const resolved = policy({ institution: [given] }, subjects, CATALOG);
+      expect(resolved.clauses[0]).toEqual({
+        asGiven: `bibjson.institution.name:("${given}")`,
+        clause: `bibjson.institution.name:("${given}" OR "${added}")`,
+        input: 'institution',
+      });
+      expect(resolved.clauses[0]?.clause).not.toContain('i\u0307');
+    }
+
+    const broad = policy({ institution: ['Universidad'] }, subjects, CATALOG);
+    expect(broad.clauses).toEqual([
+      { clause: 'bibjson.institution.name:("Universidad")', input: 'institution' },
+    ]);
+    expect(broad.notices).toEqual([]);
+  });
+
+  it('keeps interior apostrophes intact across both clause expansion and CSV matching', () => {
+    const univ = policy({ institution: ['Universite'] }, subjects, CATALOG);
+    expect(univ.clauses[0]?.clause).toBe('bibjson.institution.name:("Universite" OR "Université")');
+    expect(univ.matches(row({ institution: 'Université Paris Cité' }))).toBe(true);
+    expect(univ.matches(row({ institution: "Faculté de Droit de l'Université Laval" }))).toBe(
+      false,
+    );
+
+    const lUniv = policy({ institution: ["l'Universite"] }, subjects, CATALOG);
+    expect(lUniv.clauses[0]?.clause).toBe(
+      'bibjson.institution.name:("l\'Universite" OR "l’Universite" OR "l Universite" OR "l\'Université" OR "l’Université" OR "l Université")',
+    );
+    expect(lUniv.matches(row({ institution: "Faculté de Droit de l'Université Laval" }))).toBe(
+      true,
+    );
+    expect(lUniv.matches(row({ institution: 'Presses de l’Université de Kinshasa' }))).toBe(true);
+
+    const tabataba = policy({ institution: ['Tabataba'] }, subjects, CATALOG);
+    expect(tabataba.clauses[0]?.clause).toBe('bibjson.institution.name:("Tabataba")');
+    expect(tabataba.matches(row({ institution: "Allameh Tabataba'i University" }))).toBe(false);
+  });
+
+  it('falls back to withSpellings with an accents-count notice when institutions is unavailable', () => {
+    const unavailable = withoutSubjects({ institution: ["Allameh Tabataba'i University"] });
+    expect(unavailable.clauses).toEqual([
+      {
+        asGiven: 'bibjson.institution.name:("Allameh Tabataba\'i University")',
+        clause:
+          'bibjson.institution.name:("Allameh Tabataba\'i University" OR "Allameh Tabataba’i University" OR "Allameh Tabataba i University")',
+        input: 'institution',
+      },
+    ]);
+    expect(unavailable.notices).toEqual([
+      'The journal file could not be read in time, so accents count in institution.',
+    ]);
+
+    const combined = withoutSubjects({
+      institution: ['Universidade de Sao Paulo'],
+      subject: ['R'],
+    });
+    expect(combined.notices).toEqual([
+      'Subject R was sent unchecked, because the subject list has not loaded. A mistyped code finds nothing.',
+      'The journal file could not be read in time, so accents count in institution.',
+    ]);
+  });
+
+  it('validates searchable institution names ahead of file loading via assertSearchableNames', () => {
+    expect(() => assertSearchableNames('institution', ['Universidade de Sao Paulo'])).not.toThrow();
+    expect(thrownBy(() => assertSearchableNames('institution', ['---']))).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_query' },
     });
   });
 });

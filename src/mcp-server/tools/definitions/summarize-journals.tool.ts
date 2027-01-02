@@ -240,7 +240,7 @@ export const summarizeJournalsTool = tool(NAME, {
           : `The journal file has not loaded. ${file.failure?.message ?? ''}`.trimEnd(),
       );
     }
-    const { date, rows, subjects } = file.data;
+    const { date, institutions, rows, subjects } = file.data;
     if (from && from.d !== date) {
       throw ctx.fail(
         'invalid_cursor',
@@ -248,7 +248,7 @@ export const summarizeJournalsTool = tool(NAME, {
       );
     }
 
-    const filters = resolvePolicyFilters(input, subjects);
+    const filters = resolvePolicyFilters(input, subjects, institutions);
     const { subjectPaths } = filters;
     const { groups, overall } = summarizeJournals(rows.filter(filters.matches), {
       currency,

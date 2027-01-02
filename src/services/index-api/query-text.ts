@@ -5,7 +5,11 @@
  */
 
 import { dropWildcards, repairWords } from './caller-text.js';
-import { withApostropheSpellings, withConjunctionSpellings } from './name-spellings.js';
+import {
+  withApostropheSpellings,
+  withConjunctionSpellings,
+  withLookalikeSpellings,
+} from './name-spellings.js';
 
 /** One condition of a search, with the tool input it came from. */
 export interface QueryClause {
@@ -35,6 +39,13 @@ export type SearchTarget = keyof typeof TEXT_FIELDS;
 const APOSTROPHE_FIELDS: ReadonlySet<string> = new Set(['bibjson.keywords']);
 
 interface Term {
+  /**
+   * Original typed text before script expansion, on the first variant of an
+   * expanded token; `null` on its remaining variants; omitted on unexpanded terms.
+   */
+  asGiven?: string | null;
+  /** Whether the original typed term was quoted, set alongside string `asGiven`. */
+  asGivenQuoted?: boolean;
   quoted: boolean;
   text: string;
 }
@@ -77,6 +88,10 @@ const OTHER_WILDCARD_NOTICE =
   '$ and # are not supported as wildcards. Join the variants with OR, as in nurse OR nursing.';
 const CAPITAL_A_NOTICE =
   'An unquoted A is ignored as a common word. Put it in a quoted phrase to search for it, as in "hepatitis A".';
+const SCRIPT_NOTICE =
+  'DOAJ drops subscript and superscript digits (so CO₂ searches for CO), so script terms were expanded to plain and tag forms. Put a term in a multi-word quoted phrase (such as "CO₂ capture") to also find Unicode records.';
+const DROPPED_SYMBOL_NOTICE =
+  'DOAJ drops trailing symbols such as ++ and #, so C++, C#, F#, and g++ search for the bare letter alone. Add another topic word (such as programming or compiler) or a version (such as C++17) to narrow the results.';
 
 /** Words the index would require of every record, although callers write them as grammar. */
 const FUNCTION_WORDS: ReadonlySet<string> = new Set(
@@ -194,6 +209,7 @@ const PUBMED_BRACKET_TAGS: ReadonlySet<string> = new Set([
 const MAX_PUBMED_TAG_CHARS = 32;
 
 const PROXIMITY_TOKEN = /^(?:NEAR|W|PRE|ADJ)\/\d+$|^ADJ\d+$/;
+const AND_OR = /^and\/or$/i;
 const QUOTE_PROXIMITY = /^~\d+$/;
 const WORD_FUZZY = /^[\p{L}\p{M}]{3,}~\d*$/u;
 const DOLLAR_WILDCARD =
@@ -201,7 +217,50 @@ const DOLLAR_WILDCARD =
 /** A bare 3-letter all-uppercase currency code with trailing `$`, such as `USD$` or `EUR$`. */
 const CURRENCY_CODE_DOLLAR = /^[A-Z]{3}\$[,.;:!?]?$/;
 const HASH_WILDCARD = /(?<=[\p{L}\p{M}])#(?=[\p{L}\p{M}])/u;
-const WORD_CHAR = /[\p{L}\p{N}]/u;
+/** Standalone programming/compiler names whose trailing symbols DOAJ strips to a single letter. */
+const DROPPED_SYMBOL_TOKEN = /^(?:[cCgG]\+\+|[cCfF]#)[,.;:!?]?$/;
+const WORD_CHAR = /[\p{L}\p{N}\u2206]/u;
+/** A letter or non-script number (excludes `No` subscript/superscript digits that DOAJ drops). */
+const ANCHOR_WORD = /[\p{L}\p{Nd}\p{Nl}]/u;
+const PLAIN_DIGIT = /^\p{Nd}$/u;
+const SPACE_CHAR = /^\s$/;
+
+interface ScriptRun {
+  ascii: string;
+  end: number;
+  kind: 'sub' | 'sup';
+  start: number;
+}
+
+const SUB_CHARS = new Map<number, { ascii: string; isDigit: boolean }>([
+  [0x2080, { ascii: '0', isDigit: true }],
+  [0x2081, { ascii: '1', isDigit: true }],
+  [0x2082, { ascii: '2', isDigit: true }],
+  [0x2083, { ascii: '3', isDigit: true }],
+  [0x2084, { ascii: '4', isDigit: true }],
+  [0x2085, { ascii: '5', isDigit: true }],
+  [0x2086, { ascii: '6', isDigit: true }],
+  [0x2087, { ascii: '7', isDigit: true }],
+  [0x2088, { ascii: '8', isDigit: true }],
+  [0x2089, { ascii: '9', isDigit: true }],
+  [0x208a, { ascii: '+', isDigit: false }],
+  [0x208b, { ascii: '-', isDigit: false }],
+]);
+
+const SUP_CHARS = new Map<number, { ascii: string; isDigit: boolean }>([
+  [0x2070, { ascii: '0', isDigit: true }],
+  [0x00b9, { ascii: '1', isDigit: true }],
+  [0x00b2, { ascii: '2', isDigit: true }],
+  [0x00b3, { ascii: '3', isDigit: true }],
+  [0x2074, { ascii: '4', isDigit: true }],
+  [0x2075, { ascii: '5', isDigit: true }],
+  [0x2076, { ascii: '6', isDigit: true }],
+  [0x2077, { ascii: '7', isDigit: true }],
+  [0x2078, { ascii: '8', isDigit: true }],
+  [0x2079, { ascii: '9', isDigit: true }],
+  [0x207a, { ascii: '+', isDigit: false }],
+  [0x207b, { ascii: '-', isDigit: false }],
+]);
 
 /** Trailing characters that open a subtitle or clause where a bare capital `A` is an article. */
 const CLAUSE_OPENING_END: ReadonlySet<string> = new Set([
@@ -225,8 +284,7 @@ const CLAUSE_OPENING_END: ReadonlySet<string> = new Set([
  */
 export function parseQueryText(text: string, options?: ParseQueryOptions): ParsedQuery | undefined {
   const literalAndOr = options?.literalAndOr ?? false;
-  const isOrToken = (token: string) =>
-    token === 'OR' || (!literalAndOr && /^and\/or$/i.test(token));
+  const isOrToken = (token: string) => token === 'OR' || (!literalAndOr && AND_OR.test(token));
 
   const required: Term[][] = [];
   const excluded: Term[][] = [];
@@ -243,6 +301,8 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
   let hasPipeOr = false;
   let hasOtherWildcard = false;
   let hasDroppedCapitalA = false;
+  let hasOmittedRawScript = false;
+  let hasDroppedSymbol = false;
   /** Where a phrase starts that has a hyphen of its own right before it. */
   let hyphenatedAt: number | undefined;
   /** End index of a closed quoted phrase in `straightened`, for immediately attached `~N` or `[tag]`. */
@@ -273,12 +333,12 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
     return bare;
   };
 
-  const add = (term: Term) => {
+  const add = (terms: readonly Term[]) => {
     // `a OR NOT b` starts an exclusion of its own, since b can't be both.
     if (joinNext && group && !excludeNext) {
-      group.push(term);
+      group.push(...terms);
     } else {
-      group = [term];
+      group = [...terms];
       (excludeNext ? excluded : required).push(group);
     }
     joinNext = false;
@@ -317,7 +377,14 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
         noteTermAfterPending();
         hasWordOrPhrase = true;
         hasLeadingHyphen ||= couldExclude && index === hyphenatedAt;
-        add({ quoted: true, text: withoutWildcards(phraseText).trim().replace(/\s+/g, ' ') });
+        const cleaned = withoutWildcards(phraseText).trim().replace(/\s+/g, ' ');
+        const expanded = expandScriptTerms(cleaned, true);
+        if (expanded) {
+          hasOmittedRawScript ||= expanded.omittedRaw;
+          add(expanded.terms);
+        } else {
+          add([{ quoted: true, text: cleaned }]);
+        }
       } else {
         flushPendingClauseCapitalA();
       }
@@ -362,6 +429,9 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
       }
       if (token === 'ANDNOT') hasAndNot = true;
       if (hasOtherWildcardSyntax(token)) hasOtherWildcard = true;
+      if (token.length >= 2 && token.length <= 4 && DROPPED_SYMBOL_TOKEN.test(token)) {
+        hasDroppedSymbol = true;
+      }
 
       const word = withoutWildcards(token);
       if (isSearchable(word)) {
@@ -385,11 +455,17 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
             isStandaloneNear ||
             isTokenProximity ||
             isTokenFieldTag ||
-            /^and\/or$/i.test(token);
+            AND_OR.test(token);
           if (isOperatorLike) flushPendingClauseCapitalA();
           else pendingClauseCapitalA = false;
-          // The index reads a word that is split by a wildcard as a phrase.
-          add({ quoted: word.includes(' '), text: word });
+          const expanded = expandScriptTerms(word, false);
+          if (expanded) {
+            hasOmittedRawScript ||= expanded.omittedRaw;
+            add(expanded.terms);
+          } else {
+            // The index reads a word that is split by a wildcard as a phrase.
+            add([{ quoted: word.includes(' '), text: word }]);
+          }
         }
         hasWordOrPhrase = true;
       } else {
@@ -415,11 +491,10 @@ export function parseQueryText(text: string, options?: ParseQueryOptions): Parse
       ...(hasPipeOr ? [PIPE_OR_NOTICE] : []),
       ...(hasOtherWildcard ? [OTHER_WILDCARD_NOTICE] : []),
       ...(hasDroppedCapitalA ? [CAPITAL_A_NOTICE] : []),
+      ...(hasOmittedRawScript ? [SCRIPT_NOTICE] : []),
+      ...(hasDroppedSymbol ? [DROPPED_SYMBOL_NOTICE] : []),
     ],
-    readAs: [
-      ...required.map(readGroup),
-      ...excluded.map((terms) => `NOT ${readGroup(terms)}`),
-    ].join(' AND '),
+    readAs: formatReadAs(required, excluded),
     required,
   };
 }
@@ -542,9 +617,180 @@ function straightenPairs(text: string): string {
   return read + text.slice(readTo);
 }
 
-/** Whether the index has anything to match in the text: a letter or a digit. */
+/**
+ * Whether the index has anything to match in the text: a letter, a digit, or
+ * `∆` (which `repairText()` rewrites to Greek `Δ` after pre-repair checks).
+ */
 export function isSearchable(text: string): boolean {
   return WORD_CHAR.test(text);
+}
+
+function isPrecededByPlainDigit(text: string, index: number): boolean {
+  if (index === 0) return false;
+  const prevCode = text.charCodeAt(index - 1);
+  const start = index >= 2 && prevCode >= 0xdc00 && prevCode <= 0xdfff ? index - 2 : index - 1;
+  return PLAIN_DIGIT.test(text.slice(start, index));
+}
+
+function findScriptRuns(text: string): ScriptRun[] {
+  const runs: ScriptRun[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    const kind = SUB_CHARS.has(code) ? 'sub' : SUP_CHARS.has(code) ? 'sup' : undefined;
+    if (kind === undefined) {
+      i++;
+      continue;
+    }
+    const table = kind === 'sub' ? SUB_CHARS : SUP_CHARS;
+    const start = i;
+    let ascii = '';
+    let hasDigit = false;
+    let prevWasDigit = false;
+    while (i < text.length) {
+      const ch = text.charCodeAt(i);
+      const mapped = table.get(ch);
+      if (mapped !== undefined) {
+        ascii += mapped.ascii;
+        hasDigit ||= mapped.isDigit;
+        prevWasDigit = mapped.isDigit;
+        i++;
+      } else if (
+        prevWasDigit &&
+        (ch === 0x2e || ch === 0x2f) &&
+        i + 1 < text.length &&
+        table.get(text.charCodeAt(i + 1))?.isDigit === true
+      ) {
+        ascii += text.charAt(i);
+        prevWasDigit = false;
+        i++;
+      } else {
+        break;
+      }
+    }
+    if (hasDigit) runs.push({ ascii, end: i, kind, start });
+  }
+  return runs;
+}
+
+function isSpaceChar(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) return true;
+  if (code < 0x80) return false;
+  return SPACE_CHAR.test(text.charAt(index));
+}
+
+function isNoSpaceAfterClose(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (
+    code === 0x2c || // ,
+    code === 0x2e || // .
+    code === 0x3b || // ;
+    code === 0x3a || // :
+    code === 0x21 || // !
+    code === 0x3f // ?
+  ) {
+    return true;
+  }
+  return isSpaceChar(text, index);
+}
+
+/**
+ * Whether a quoted phrase contains at least two whitespace-separated tokens
+ * holding non-script letters or digits to anchor the raw Unicode form in DOAJ.
+ */
+function isAnchoredScriptPhrase(text: string): boolean {
+  if (!text.includes(' ')) return false;
+  let words = 0;
+  for (const part of text.split(' ')) {
+    if (ANCHOR_WORD.test(part) && ++words >= 2) return true;
+  }
+  return false;
+}
+
+/**
+ * Expands runs of Unicode subscript/superscript digits and signs into plain
+ * ASCII and DOAJ tag (`sub`/`sup`) forms. Preserves the typed Unicode form only
+ * inside multi-word quoted phrases anchored by another word, and records
+ * `asGiven` on the first variant so overflow can fall back to typed text
+ * without duplication.
+ */
+function expandScriptTerms(
+  text: string,
+  fromQuotedPhrase: boolean,
+): { omittedRaw: boolean; terms: Term[] } | undefined {
+  const runs = findScriptRuns(text);
+  const lastRun = runs.at(-1);
+  if (!lastRun) return;
+
+  const omitPlain = runs.some(
+    (run, index) =>
+      isPrecededByPlainDigit(text, run.start) || (index > 0 && runs[index - 1]?.end === run.start),
+  );
+
+  let plainText: string | undefined;
+  if (!omitPlain) {
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const run of runs) {
+      if (run.start > cursor) parts.push(text.slice(cursor, run.start));
+      parts.push(run.ascii);
+      cursor = run.end;
+    }
+    if (cursor < text.length) parts.push(text.slice(cursor));
+    plainText = parts.join('');
+  }
+
+  const hasTrailingSearchable = isSearchable(text.slice(lastRun.end));
+  const tagParts: string[] = [];
+  let cursor = 0;
+  for (const [index, run] of runs.entries()) {
+    if (run.start > cursor) {
+      tagParts.push(text.slice(cursor, run.start));
+    }
+    const prevChunk = tagParts.at(-1);
+    if (
+      prevChunk !== undefined &&
+      prevChunk.length > 0 &&
+      !isSpaceChar(prevChunk, prevChunk.length - 1)
+    ) {
+      tagParts.push(' ');
+    }
+    const nextRun = runs[index + 1];
+    const hasFollowing = nextRun !== undefined || hasTrailingSearchable;
+    tagParts.push(
+      hasFollowing ? `${run.kind} ${run.ascii} ${run.kind}` : `${run.kind} ${run.ascii}`,
+    );
+    cursor = run.end;
+    if (
+      hasFollowing &&
+      nextRun?.start !== cursor &&
+      cursor < text.length &&
+      !isNoSpaceAfterClose(text, cursor)
+    ) {
+      tagParts.push(' ');
+    }
+  }
+  if (cursor < text.length) tagParts.push(text.slice(cursor));
+  const tagText = tagParts.join('');
+
+  const keepRaw = fromQuotedPhrase && isAnchoredScriptPhrase(text);
+  const variants: { quoted: boolean; text: string }[] = [];
+  if (keepRaw) variants.push({ quoted: true, text });
+  if (plainText !== undefined) {
+    variants.push({ quoted: fromQuotedPhrase || plainText.includes(' '), text: plainText });
+  }
+  variants.push({ quoted: fromQuotedPhrase || tagText.includes(' '), text: tagText });
+
+  const asGivenQuoted = fromQuotedPhrase || text.includes(' ');
+  return {
+    omittedRaw: !keepRaw,
+    terms: variants.map((variant, index) => ({
+      ...variant,
+      asGiven: index === 0 ? text : null,
+      ...(index === 0 && { asGivenQuoted }),
+    })),
+  };
 }
 
 /** The index ignores punctuation at the edge of a term, so `the,` is `the` to it. Linear in word length. */
@@ -561,9 +807,31 @@ function stripEdgePunctuation(word: string): string {
   return word.slice(first, end);
 }
 
+function formatReadAs(required: readonly TermGroup[], excluded: readonly TermGroup[]): string {
+  return [...required.map(readGroup), ...excluded.map((terms) => `NOT ${readGroup(terms)}`)].join(
+    ' AND ',
+  );
+}
+
 function readGroup(terms: TermGroup): string {
   const read = terms.map((term) => (term.quoted ? `"${term.text}"` : term.text)).join(' OR ');
   return terms.length > 1 ? `(${read})` : read;
+}
+
+/**
+ * Returns `readAs` and `notices` aligned with what was actually sent to DOAJ:
+ * when query-length overflow fell back to `asGiven`, script-expanded terms
+ * render in their typed forms and `SCRIPT_NOTICE` is omitted.
+ */
+export function parsedForSentQuery(
+  parsed: ParsedQuery,
+  asGiven: boolean,
+): { notices: readonly string[]; readAs: string } {
+  if (!asGiven) return { notices: parsed.notices, readAs: parsed.readAs };
+  return {
+    notices: parsed.notices.filter((notice) => notice !== SCRIPT_NOTICE),
+    readAs: formatReadAs(parsed.required.map(givenTerms), parsed.excluded.map(givenTerms)),
+  };
 }
 
 /**
@@ -637,11 +905,20 @@ function buildExcluded(
   return { clauses, expanded };
 }
 
-function expandFieldTerms(texts: readonly string[], field: string): string[] {
-  const withConjunctions = withConjunctionSpellings(texts);
-  return APOSTROPHE_FIELDS.has(field)
-    ? withApostropheSpellings(withConjunctions)
-    : withConjunctions;
+function givenTerms(terms: TermGroup): Term[] {
+  const out: Term[] = [];
+  for (const term of terms) {
+    if (term.asGiven === undefined) {
+      out.push(term);
+    } else if (term.asGiven !== null) {
+      out.push({ quoted: term.asGivenQuoted ?? term.quoted, text: term.asGiven });
+    }
+  }
+  return out;
+}
+
+function givenTexts(terms: TermGroup): string[] {
+  return givenTerms(terms).map((term) => term.text);
 }
 
 function anyOf(
@@ -649,19 +926,21 @@ function anyOf(
   fields: readonly string[],
   expand: boolean,
 ): { clause: string; expanded: boolean } {
-  const plain = () => {
-    const conditions = terms.flatMap((term) =>
-      fields.map((field) => `${field}:${phrase(term.text)}`),
-    );
-    return { clause: `(${conditions.join(' OR ')})`, expanded: false };
+  const plain = (texts: readonly string[], expanded: boolean) => {
+    const conditions = texts.flatMap((text) => fields.map((field) => `${field}:${phrase(text)}`));
+    return { clause: `(${conditions.join(' OR ')})`, expanded };
   };
-  if (!expand) return plain();
+  if (!expand) return plain(givenTexts(terms), false);
+  const hasScriptExpansion = terms.some((term) => term.asGiven !== undefined);
   const base = terms.map((term) => term.text);
+  const shared = withConjunctionSpellings(withLookalikeSpellings(base));
   const perField = fields.map((field) => ({
     field,
-    spellings: expandFieldTerms(base, field),
+    spellings: APOSTROPHE_FIELDS.has(field) ? withApostropheSpellings(shared) : shared,
   }));
-  if (!perField.some(({ spellings }) => spellings.length > base.length)) return plain();
+  if (!perField.some(({ spellings }) => spellings.length > base.length)) {
+    return plain(base, hasScriptExpansion);
+  }
   const conditions = perField.flatMap(({ field, spellings }) =>
     spellings.map((spelling) => `${field}:${phrase(spelling)}`),
   );

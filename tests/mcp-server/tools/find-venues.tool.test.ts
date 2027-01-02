@@ -37,6 +37,7 @@ import type { RawRecord } from '../../helpers/fixtures.js';
 import { oversizedResponse } from '../../helpers/oversized.js';
 import { recordId, type SimulatedDirectory, sparseRecord } from '../../helpers/simulated-index.js';
 import { hang } from '../../helpers/upstream.js';
+import { csvFileAnswer, journalCsv } from '../../services/files/support.js';
 
 const tools = useSearchTools();
 const { serve } = tools;
@@ -379,6 +380,11 @@ describe('journals that are left out', () => {
   });
 
   it('pre-filters institution via journals before sampling and rejects punctuation-only institution', async () => {
+    const failed = await tools.askFailing(findVenuesTool, { institution: '---', topic: 'reef' });
+    expectSharedFailure(failed, 'invalid_query');
+    expect(tools.upstream.calls).toHaveLength(0);
+
+    tools.serveFiles();
     const index = serve({
       articles,
       journals: [
@@ -401,11 +407,6 @@ describe('journals that are left out', () => {
     expect(journalQuery).toContain('bibjson.institution.name:("Chinese Academy of Sciences")');
     expect(articleQuery).toContain(`index.issn.exact:(${ONE})`);
     expect(articleQuery).not.toContain('institution');
-
-    const sent = tools.upstream.calls.length;
-    const failed = await tools.askFailing(findVenuesTool, { institution: '---', topic: 'reef' });
-    expectSharedFailure(failed, 'invalid_query');
-    expect(tools.upstream.calls).toHaveLength(sent);
   });
 });
 
@@ -531,7 +532,7 @@ describe('the sample', () => {
 
 describe('the spellings of a publisher', () => {
   const NOTICE =
-    "Each publisher was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.";
+    'Each publisher was searched only as written: its other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.';
   const published = (issn: string, name: string) => ({
     article: paperIn({ issns: [issn], publisher: name }, `in ${name}`, '2026-01'),
     journal: journal(`of ${name}`, issn, { publisher: { name } }),
@@ -593,6 +594,7 @@ describe('the spellings of a publisher', () => {
   });
 
   it('name topic or publisher and institution in the asGiven notice when those drop spellings', async () => {
+    tools.serveFiles();
     serve({
       articles: [
         paperIn({ issns: [ONE], publisher: 'Science and Technology' }, 'topic0 & reef', '2026-01'),
@@ -607,7 +609,7 @@ describe('the spellings of a publisher', () => {
     const longTopic = Array.from({ length: 14 }, (_, i) => `"topic${i} & reef"`).join(' OR ');
     const topicOnly = await find({ topic: longTopic });
     expect(topicOnly.data.notice).toBe(
-      "topic was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+      'topic was searched only as written: its other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.',
     );
 
     const longNames = Array.from(
@@ -619,7 +621,7 @@ describe('the spellings of a publisher', () => {
       publisher: [...longNames, 'Science and Technology'],
     });
     expect(bothNames.data.notice).toBe(
-      "publisher and institution were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+      'publisher and institution were searched only as written: their other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.',
     );
   });
 });
@@ -802,6 +804,7 @@ describe('notices', () => {
   });
 
   it('suggest institution when publisher finds no matching articles, and omit when institution is set or venues exist', async () => {
+    tools.serveFiles();
     serve({
       articles: [paperIn({ issns: [ONE], publisher: 'Commercial Press' }, 'one', '2026-02')],
       journals: [
@@ -847,6 +850,7 @@ describe('notices', () => {
   });
 
   it('combine wildcard notices for publisher and institution', async () => {
+    tools.serveFiles();
     serve({
       articles: [paperIn({ issns: [ONE], publisher: 'Univ Press' }, 'one', '2026-02')],
       journals: [
@@ -865,6 +869,7 @@ describe('notices', () => {
 
 describe('institution pre-filtering (#40)', () => {
   it('finds institution venues pushed out of the worldwide sample, with zero post-sample lookups', async () => {
+    tools.serveFiles();
     const index = serve({
       articles: [
         ...papers(20, '2026-12', TWO),
@@ -914,6 +919,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('short-circuits with 1 journal request and a zero-matching-journals notice when no journal matches', async () => {
+    tools.serveFiles();
     const index = serve({
       articles: [paper('one', '2026-05', ONE)],
       journals: [
@@ -930,12 +936,13 @@ describe('institution pre-filtering (#40)', () => {
     });
     expect(index.seen.map(({ target }) => target)).toEqual(['journals']);
     expect(data.notice).toBe(
-      'No still-publishing journal in DOAJ meets institution. Accents count in institution, so check the spelling or relax it.',
+      'No still-publishing journal in DOAJ meets institution. Check the spelling or relax it.',
     );
     expect(text).toContain(data.notice ?? '');
   });
 
   it('names all active filters on zero-matching-journals, including after max_apc local filtering', async () => {
+    tools.serveFiles();
     const index = serve({
       articles: [paper('one', '2026-05', ONE)],
       journals: [
@@ -973,6 +980,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('lists all narrowing journal filters when pre-fetched journals have zero matching articles', async () => {
+    tools.serveFiles();
     const index = serve({
       articles: [paper('reef article', '2026-05', ONE)],
       journals: [
@@ -1013,6 +1021,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('emits an overflow notice naming the matched count and falls back when >150 journals match', async () => {
+    tools.serveFiles();
     const journals = Array.from({ length: 152 }, (_, i) =>
       journal(`University Journal ${i}`, issnOf(5_000 + i), {
         institution: { name: 'University' },
@@ -1042,6 +1051,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('emits a url_limit overflow notice and skips post-sample lookup when <=150 journals exceed URL length', async () => {
+    tools.serveFiles();
     // 140 dual-ISSN journals = 280 ISSNs > 4,097 chars.
     const journals = Array.from({ length: 140 }, (_, i) =>
       journal(`Consortium Journal ${i}`, issnOf(6_000 + i * 2), {
@@ -1135,6 +1145,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('reuses the 15-minute VenueSample cache on cursor page 2 with zero article requests', async () => {
+    tools.serveFiles();
     const issns = Array.from({ length: 6 }, (_, i) => issnOf(7_000 + i));
     const index = serve({
       articles: issns.flatMap((issn, i) => papers(6 - i, '2026-01', issn)),
@@ -1193,6 +1204,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('emits an incomplete notice and falls back when pre-lookup does not finish within 3 pages', async () => {
+    tools.serveFiles();
     const journals = Array.from({ length: 150 }, (_, i) =>
       journal(`Growing Journal ${i}`, issnOf(8_000 + i), {
         institution: { name: 'Growing Society' },
@@ -1242,6 +1254,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('propagates pre-lookup rate_limited errors through the tool contract', async () => {
+    tools.serveFiles();
     serve({}, () => new Response('', { headers: { 'retry-after': '45' }, status: 429 }));
     const limited = await tools.askFailing(findVenuesTool, {
       institution: 'Universidade de São Paulo',
@@ -1252,6 +1265,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('propagates pre-lookup upstream_unavailable errors through the tool contract', async () => {
+    tools.serveFiles();
     serve({}, () => new Response('', { status: 503 }));
     const unavailable = await tools.askFailing(findVenuesTool, {
       institution: 'Universidade de São Paulo',
@@ -1261,6 +1275,7 @@ describe('institution pre-filtering (#40)', () => {
   });
 
   it('says the filters were applied after sampling and omits article-filter count claims when overflow drops long articleClauses', async () => {
+    tools.serveFiles();
     const longPublishers = Array.from(
       { length: 35 },
       (_, i) => `International Academic Press of Region ${String(i).padStart(2, '0')}`,
@@ -1284,5 +1299,172 @@ describe('institution pre-filtering (#40)', () => {
     expect(answer.data.notice).toContain('so the filters were applied after sampling.');
     expect(answer.data.notice).not.toContain('Only articles whose journal meets');
     expect(answer.text).toContain('so the filters were applied after sampling.');
+  });
+
+  it('uses accent-expanded institution clauses in pre-lookup (#51)', async () => {
+    const files = tools.serveFiles();
+    files.answers['csv-file'] = csvFileAnswer(
+      journalCsv([
+        { 'Other organisation': 'Faculdade de Medicina da Universidade de São Paulo' },
+        { 'Other organisation': 'Universidade de Sao Paulo' },
+      ]),
+    );
+    const index = serve({
+      articles: [paper('USP reef study', '2026-05', ONE)],
+      journals: [
+        journal('USP Journal', ONE, { institution: { name: 'Universidade de São Paulo' } }),
+      ],
+    });
+
+    const pre = await find({ institution: 'Universidade de Sao Paulo', sample: 10 });
+    expect(titlesOf(pre)).toEqual(['USP Journal']);
+    expect(pre.data.filters_applied).toEqual({ institution: ['Universidade de Sao Paulo'] });
+    expect(pre.data).not.toHaveProperty('notice');
+    expect(index.seen[0]?.query).toContain(
+      'bibjson.institution.name:("Universidade de Sao Paulo" OR "Universidade de São Paulo")',
+    );
+  });
+
+  it('uses accent-expanded institution clauses in post-sample overflow fallback (#51)', async () => {
+    const files = tools.serveFiles();
+    files.answers['csv-file'] = csvFileAnswer(
+      journalCsv([{ 'Other organisation': 'Université Paris Cité' }]),
+    );
+    const manyJournals = Array.from({ length: 152 }, (_, i) =>
+      journal(`Université Journal ${i}`, issnOf(9_000 + i), {
+        institution: { name: 'Université Paris Cité' },
+      }),
+    );
+    const overflowIndex = serve({
+      articles: [paper('uni reef paper', '2026-05', issnOf(9_000))],
+      journals: manyJournals,
+    });
+    const overflow = await find({ institution: 'Universite', sample: 50 });
+    expect(titlesOf(overflow)).toEqual(['Université Journal 0']);
+    expect(overflowIndex.seen[0]?.query).toContain(
+      'bibjson.institution.name:("Universite" OR "Université")',
+    );
+    expect(overflowIndex.seen[2]?.query).toContain(
+      'bibjson.institution.name:("Universite" OR "Université")',
+    );
+  });
+
+  it('sends institution as given with an accents-count notice when the journal file fails to load (#51)', async () => {
+    tools.serveFiles(() => new Response('', { status: 403 }));
+    const index = serve({
+      articles: [paper('reef paper', '2026-05', ONE)],
+      journals: [
+        journal('USP Journal', ONE, { institution: { name: 'Universidade de Sao Paulo' } }),
+      ],
+    });
+    const { data, text } = await find({ institution: 'Universidade de Sao Paulo' });
+    expect(index.seen[0]?.query).toContain(
+      'bibjson.institution.name:("Universidade de Sao Paulo")',
+    );
+    expect(data.notice).toBe(
+      'The journal file could not be read in time, so accents count in institution.',
+    );
+    expect(text).toContain(data.notice ?? '');
+  });
+});
+
+describe('deposited image formulas and query text expansions (#45, #46, #47)', () => {
+  it('renders [image] in example_articles titles and suppresses images inside text-bearing containers (#47)', async () => {
+    serve({
+      articles: [
+        paper(
+          'Eigenvalues of the <inline-formula><graphic file="i1.gif"/></inline-formula>-Laplacian',
+          '2026-06',
+          ONE,
+        ),
+        paper(
+          'Wave equation with <alternatives><tex-math>$\\phi$</tex-math><graphic file="i2.gif"/></alternatives>',
+          '2026-05',
+          ONE,
+        ),
+      ],
+      journals: [journal('Analysis Letters', ONE)],
+    });
+    const { data, text } = await find({ topic: 'Eigenvalues OR Wave' });
+    expect(data.venues[0]?.example_articles.map(({ title }) => title)).toEqual([
+      'Eigenvalues of the [image]-Laplacian',
+      'Wave equation with $\\phi$',
+    ]);
+    expect(text).toContain('Eigenvalues of the [image]-Laplacian');
+    expect(text).toContain('Wave equation with $\\phi$');
+  });
+
+  it('expands subscript/superscript digits, look-alikes, and emits dropped-symbol notices in topic (#45, #46)', async () => {
+    const index = serve({
+      articles: [paper('Atmospheric CO2 and μg/m2', '2026-05', ONE)],
+      journals: [journal('Climate Letters', ONE)],
+    });
+    const script = await find({ topic: 'CO₂' });
+    expect(script.data.query_read_as).toBe('(CO2 OR "CO sub 2")');
+    expect(script.data.notice).toContain('CO₂ searches for CO');
+    expect(index.seen[0]?.query).toContain('bibjson.title:"CO2"');
+    expect(index.seen[0]?.query).toContain('bibjson.title:"CO sub 2"');
+
+    index.seen.length = 0;
+    const combined = await find({ topic: 'µCT AND ∆F508 AND μg/m²' });
+    expect(combined.data.query_read_as).toBe('µCT AND ΔF508 AND (μg/m2 OR "μg/m sup 2")');
+    expect(index.seen[0]?.query).toContain('bibjson.title:"µCT"');
+    expect(index.seen[0]?.query).toContain('bibjson.title:"μCT"');
+    expect(index.seen[0]?.query).not.toContain('∆F508');
+    expect(index.seen[0]?.query).toContain('bibjson.title:"ΔF508"');
+    expect(index.seen[0]?.query).toContain('bibjson.title:"µg/m2"');
+    expect(index.seen[0]?.query).toContain('bibjson.title:"μg/m sup 2"');
+    expect(combined.data.notice).toContain('CO₂ searches for CO');
+
+    const cpp = await find({ topic: 'C++' });
+    expect(cpp.data.notice).toContain('DOAJ drops trailing symbols such as ++ and #');
+  });
+
+  it('reports typed query_read_as and drops SCRIPT_NOTICE when topic falls back to asGiven (#45)', async () => {
+    const topicTerms = Array.from({ length: 20 }, (_, i) => `compound${i}CO₂`);
+    const topicText = `${topicTerms.join(' ')} "PM₂.₅"`;
+    const index = serve({
+      articles: [paper(topicText, '2026-05', ONE)],
+      journals: [journal('Climate Letters', ONE)],
+    });
+
+    const overflow = await find({ topic: topicText });
+    expect(index.seen[0]?.query).toContain('"compound0CO₂"');
+    expect(index.seen[0]?.query).not.toContain('sub 2');
+    const expectedReadAs = `${topicTerms.join(' AND ')} AND "PM₂.₅"`;
+    expect(overflow.data.query_read_as).toBe(expectedReadAs);
+    expect(overflow.data.notice).toContain('topic was searched only as written');
+    expect(overflow.data.notice).not.toContain('CO₂ searches for CO');
+    expect(overflow.text).toContain(`**Topic read as:** ${expectedReadAs}`);
+    expect(overflow.text).not.toContain('CO₂ searches for CO');
+  });
+
+  it('reports typed query_read_as and drops SCRIPT_NOTICE when institution pre-filter drops topic spellings (#45)', async () => {
+    tools.serveFiles();
+    const preJournals = Array.from({ length: 120 }, (_, i) =>
+      journal(`Society Journal ${i}`, issnOf(4_000 + i), {
+        institution: { name: 'Narrow Society' },
+      }),
+    );
+    const shortTopicTerms = Array.from({ length: 10 }, (_, i) => `compound${i}CO₂`);
+    const shortTopic = shortTopicTerms.join(' ');
+    const preIndex = serve({
+      articles: [paper(shortTopic, '2026-05', issnOf(4_000))],
+      journals: preJournals,
+    });
+    const preOverflow = await find({ institution: 'Narrow Society', topic: shortTopic });
+    expect(preIndex.seen.map(({ target }) => target)).toEqual([
+      'journals',
+      'journals',
+      'journals',
+      'articles',
+    ]);
+    expect(preIndex.seen[3]?.query).toContain('"compound0CO₂"');
+    expect(preIndex.seen[3]?.query).not.toContain('sub 2');
+    expect(preOverflow.data.query_read_as).toBe(shortTopicTerms.join(' AND '));
+    expect(preOverflow.data.notice).toContain('topic was searched only as written');
+    expect(preOverflow.data.notice).not.toContain('CO₂ searches for CO');
+    expect(preOverflow.text).toContain(`**Topic read as:** ${shortTopicTerms.join(' AND ')}`);
+    expect(preOverflow.text).not.toContain('CO₂ searches for CO');
   });
 });

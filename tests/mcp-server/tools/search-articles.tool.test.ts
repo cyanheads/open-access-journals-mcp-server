@@ -434,7 +434,7 @@ describe('text as it is sent', () => {
 
 describe('a list of affiliations too long for every spelling', () => {
   const NOTICE =
-    "Each affiliation was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.";
+    'Each affiliation was searched only as written: its other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.';
   const AS_GIVEN = `bibjson.author.affiliations:(${FIFTY_INSTITUTIONS.map((name) => `"${name}"`).join(' OR ')})`;
   const at = (seed: number, affiliation: string) =>
     sparseRecord(seed, { author: [{ affiliations: [affiliation], name: `Author ${seed}` }] });
@@ -1230,5 +1230,145 @@ describe('query, title, and author tool wiring (#29, #30, #31, #23, #36, #37)', 
     expect(shape.country.description).toMatch(/three-letter/i);
     expect(shape.country.description).toMatch(/dotted/i);
     expect(shape.include.description).toContain('affiliation_numbers');
+  });
+
+  it('renders [image] for deposited image formulas in titles, abstracts, and keywords and drops img-only abstracts (#47)', async () => {
+    serve([
+      sparseRecord('image-formula', {
+        abstract:
+          '<p>Study of <img src="https://example.org/eq.gif"/> dynamics with <alternatives><tex-math>$\\phi$</tex-math><graphic file="alt.gif"/></alternatives>.</p>',
+        keywords: ['<inline-graphic file="kw.gif"/>-Laplacian'],
+        title:
+          'Eigenvalues of the <inline-formula><graphic file="lap.gif"/></inline-formula>-Laplacian',
+      }),
+      sparseRecord('img-only-abstract', {
+        abstract: '<p><img src="https://example.org/graphical-abstract.png"/></p>',
+        title: 'Badge Only Abstract Study',
+      }),
+    ]);
+    const { data, rows } = await search({
+      include: ['abstract', 'keywords'],
+      query: 'Eigenvalues OR Badge',
+      sort: 'id',
+    });
+    const formula = data.articles.find((a) => a.title?.includes('Laplacian'));
+    const badge = data.articles.find((a) => a.title === 'Badge Only Abstract Study');
+    expect(formula).toMatchObject({
+      abstract: 'Study of [image] dynamics with $\\phi$.',
+      keywords: ['[image]-Laplacian'],
+      title: 'Eigenvalues of the [image]-Laplacian',
+    });
+    expect(badge).toBeDefined();
+    expect(badge).not.toHaveProperty('abstract');
+
+    const formulaRow = rows.find((r) => r.includes('Laplacian'));
+    const badgeRow = rows.find((r) => r.includes('Badge Only Abstract Study'));
+    expect(formulaRow).toContain('Eigenvalues of the [image]-Laplacian');
+    expect(formulaRow).toContain('> Study of [image] dynamics with $\\phi$.');
+    expect(fieldsOf(formulaRow)).toMatchObject({
+      Keywords: '[image]-Laplacian',
+    });
+    expect(fieldsOf(badgeRow)).not.toHaveProperty('Abstract');
+    expect(badgeRow).not.toContain('[image]');
+  });
+
+  it('expands subscript/superscript digits, look-alike characters, and emits dropped-symbol notices in query and title (#45, #46)', async () => {
+    serve([
+      sparseRecord('co2', {
+        abstract: 'Measurements of CO2 and μg/m2 emissions.',
+        title: 'Atmospheric CO2 and μCT imaging',
+      }),
+      sparseRecord('cpp', {
+        title: 'Compiler benchmarks in C++',
+      }),
+    ]);
+
+    const script = await search({ query: 'CO₂' });
+    expect(script.data.query_read_as).toBe('(CO2 OR "CO sub 2")');
+    expect(script.data.index_query).toBe(
+      '(bibjson.title:"CO2" OR bibjson.abstract:"CO2" OR bibjson.keywords:"CO2" OR bibjson.title:"CO sub 2" OR bibjson.abstract:"CO sub 2" OR bibjson.keywords:"CO sub 2")',
+    );
+    expect(script.data.notice).toContain('CO₂ searches for CO');
+
+    const quoted = await search({ title: '"CO₂ capture"' });
+    expect(quoted.data.query_read_as).toBe(
+      'title: ("CO₂ capture" OR "CO2 capture" OR "CO sub 2 sub capture")',
+    );
+    expect(quoted.data.index_query).toBe(
+      '(bibjson.title:"CO₂ capture" OR bibjson.title:"CO2 capture" OR bibjson.title:"CO sub 2 sub capture")',
+    );
+    expect(quoted.data.notice ?? '').not.toContain('CO₂ searches for CO');
+
+    const quotedSingle = await search({ title: '"CO₂"' });
+    expect(quotedSingle.data.query_read_as).toBe('title: ("CO2" OR "CO sub 2")');
+    expect(quotedSingle.data.index_query).toBe('(bibjson.title:"CO2" OR bibjson.title:"CO sub 2")');
+    expect(quotedSingle.data.notice).toContain('multi-word quoted phrase');
+
+    const lookalike = await search({ query: 'µCT AND ß-catenin AND ∆F508', title: 'μg/m²' });
+    expect(lookalike.data.query_read_as).toBe(
+      'µCT AND ß-catenin AND ΔF508; title: (μg/m2 OR "μg/m sup 2")',
+    );
+    expect(lookalike.data.index_query).toContain('bibjson.title:"µCT"');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"μCT"');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"ß-catenin"');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"β-catenin"');
+    expect(lookalike.data.index_query).not.toContain('∆F508');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"ΔF508"');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"μg/m2"');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"µg/m2"');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"μg/m sup 2"');
+    expect(lookalike.data.index_query).toContain('bibjson.title:"µg/m sup 2"');
+
+    const cpp = await search({ query: 'C++' });
+    expect(cpp.data.notice).toContain('DOAJ drops trailing symbols such as ++ and #');
+  });
+
+  it('reports typed query_read_as and drops SCRIPT_NOTICE when query or title falls back to asGiven (#45)', async () => {
+    const queryTerms = Array.from({ length: 16 }, (_, i) => `compound${i}CO₂`);
+    const queryText = queryTerms.join(' ');
+    serve([sparseRecord('overflow', { title: queryText })]);
+
+    const queryOverflow = await search({ query: queryText });
+    expect(queryOverflow.data.index_query).toContain('"compound0CO₂"');
+    expect(queryOverflow.data.index_query).not.toContain('sub 2');
+    expect(queryOverflow.data.query_read_as).toBe(queryTerms.join(' AND '));
+    expect(queryOverflow.data.notice).toContain('query was searched only as written');
+    expect(queryOverflow.data.notice).not.toContain('CO₂ searches for CO');
+    expect(queryOverflow.text).toContain(`**Query read as:** ${queryTerms.join(' AND ')}`);
+    expect(queryOverflow.text).not.toContain('CO₂ searches for CO');
+
+    // Both query and title fall back to asGiven alongside a long affiliation list.
+    const bothOverflow = await search({
+      affiliation: FIFTY_INSTITUTIONS,
+      query: 'CO₂ "PM₂.₅"',
+      title: '"CO₂ capture" H₂O',
+    });
+    expect(bothOverflow.data.query_read_as).toBe('CO₂ AND "PM₂.₅"; title: "CO₂ capture" AND H₂O');
+    expect(bothOverflow.data.index_query).not.toContain('sub 2');
+    expect(bothOverflow.data.notice).toContain(
+      'query, title, and affiliation were searched only as written',
+    );
+    expect(bothOverflow.data.notice).not.toContain('CO₂ searches for CO');
+    expect(bothOverflow.text).toContain(
+      '**Query read as:** CO₂ AND "PM₂.₅"; title: "CO₂ capture" AND H₂O',
+    );
+    expect(bothOverflow.text).not.toContain('CO₂ searches for CO');
+
+    // Title-only overflow with a plain non-expanding query.
+    const plainQuery = Array.from({ length: 20 }, (_, i) => `lagoon${i}`).join(' ');
+    const titleTerms = Array.from({ length: 22 }, (_, i) => `species${i}CO₂`);
+    const titleOverflow = await search({
+      query: plainQuery,
+      sort: 'id',
+      title: titleTerms.join(' '),
+    });
+    expect(titleOverflow.data.index_query).toContain('"species0CO₂"');
+    expect(titleOverflow.data.index_query).not.toContain('sub 2');
+    expect(titleOverflow.data.query_read_as).toBe(
+      `${plainQuery.replaceAll(' ', ' AND ')}; title: ${titleTerms.join(' AND ')}`,
+    );
+    expect(titleOverflow.data.notice).toContain('title was searched only as written');
+    expect(titleOverflow.data.notice).not.toContain('CO₂ searches for CO');
+    expect(titleOverflow.text).not.toContain('CO₂ searches for CO');
   });
 });

@@ -12,6 +12,7 @@ import { type ArticleInclude, toArticleRow } from '@/services/index-api/mappers.
 import { PAGE_SIZE } from '@/services/index-api/paging.js';
 import {
   composeQueryClause,
+  parsedForSentQuery,
   parseQueryText,
   TEXT_FIELDS,
   textCondition,
@@ -341,6 +342,7 @@ export const searchArticlesTool = tool(NAME, {
       ...filters.clauses,
     ];
     const {
+      asGivenInputs,
       notices: lengthNotices,
       plan,
       sort,
@@ -360,7 +362,13 @@ export const searchArticlesTool = tool(NAME, {
     const unmatchedAuthors = matching
       ? articles.filter((article) => article.matched_authors?.length === 0).length
       : 0;
-    const readAs = [query?.readAs, title && `title: ${title.readAs}`].filter(Boolean).join('; ');
+    const queryShown =
+      query && parsedForSentQuery(query, asGivenInputs?.includes('query') ?? false);
+    const titleShown =
+      title && parsedForSentQuery(title, asGivenInputs?.includes('title') ?? false);
+    const readAs = [queryShown?.readAs, titleShown && `title: ${titleShown.readAs}`]
+      .filter(Boolean)
+      .join('; ');
     ctx.enrich({
       total: found.total,
       order_applied: ORDER_TEXT[sort],
@@ -379,7 +387,7 @@ export const searchArticlesTool = tool(NAME, {
     const onlyWords = conditions.every((name) => name === 'query' || name === 'title');
     writeNotice(ctx, [
       page.notice,
-      ...new Set([...(query?.notices ?? []), ...(title?.notices ?? [])]),
+      ...new Set([...(queryShown?.notices ?? []), ...(titleShown?.notices ?? [])]),
       ...filters.notices,
       chosen.notice,
       ...lengthNotices,

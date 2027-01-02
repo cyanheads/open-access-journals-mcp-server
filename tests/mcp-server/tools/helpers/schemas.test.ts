@@ -209,7 +209,10 @@ describe('the policy filters', () => {
     }
     expect(properties?.apc_currency).toMatchObject({ default: 'USD' });
     expect(properties?.institution).toMatchObject({
-      description: expect.stringMatching(/accents count.*São Paulo.*Sao Paulo/i),
+      description: expect.stringMatching(/accents folded.*Sao Paulo.*São Paulo/i),
+    });
+    expect(properties?.institution).not.toMatchObject({
+      description: expect.stringMatching(/accents count/i),
     });
     expect(properties?.country).toMatchObject({
       description: expect.stringMatching(/three-letter.*U\.S\.A\..*aliases/i),

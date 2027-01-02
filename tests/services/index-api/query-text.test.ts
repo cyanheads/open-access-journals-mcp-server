@@ -4,10 +4,13 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { planToFit } from '@/services/index-api/paging.js';
 import {
   composeQuery,
   composeQueryClause,
+  isSearchable,
   type ParsedQuery,
+  parsedForSentQuery,
   parseQueryText,
   phrase,
   TEXT_FIELDS,
@@ -35,6 +38,10 @@ const OTHER_WILDCARD_NOTICE =
   '$ and # are not supported as wildcards. Join the variants with OR, as in nurse OR nursing.';
 const CAPITAL_A_NOTICE =
   'An unquoted A is ignored as a common word. Put it in a quoted phrase to search for it, as in "hepatitis A".';
+const SCRIPT_NOTICE =
+  'DOAJ drops subscript and superscript digits (so CO₂ searches for CO), so script terms were expanded to plain and tag forms. Put a term in a multi-word quoted phrase (such as "CO₂ capture") to also find Unicode records.';
+const DROPPED_SYMBOL_NOTICE =
+  'DOAJ drops trailing symbols such as ++ and #, so C++, C#, F#, and g++ search for the bare letter alone. Add another topic word (such as programming or compiler) or a version (such as C++17) to narrow the results.';
 
 function parse(text: string): ParsedQuery {
   const parsed = parseQueryText(text);
@@ -257,7 +264,7 @@ describe('text that looks the same but is written another way', () => {
   });
 
   it.each([
-    ['a subscript', 'CO\u2082'],
+    ['a subscript modifier letter', 'x\u1d62'],
     ['a micro sign', '\u00b5g'],
     ['full-width letters', '\uff26\uff29\uff2e'],
     ['both apostrophes the index folds', "O'Brien d’Afrique"],
@@ -500,7 +507,6 @@ describe('notices on how text was read', () => {
     });
 
     it.each([
-      ['Vitamin (A, D₃ and E)', 'Vitamin AND D₃ AND E'],
       ['Vitamin (A)', 'Vitamin'],
       [
         'An-Najah University Journal for Research - A (Natural Sciences)',
@@ -517,6 +523,13 @@ describe('notices on how text was read', () => {
         });
       },
     );
+
+    it('emits parentheses, capital-A, and script notices for Vitamin (A, D₃ and E)', () => {
+      expect(parse('Vitamin (A, D₃ and E)')).toMatchObject({
+        notices: [PARENTHESES_NOTICE, CAPITAL_A_NOTICE, SCRIPT_NOTICE],
+        readAs: 'Vitamin AND (D3 OR "D sub 3") AND E',
+      });
+    });
 
     it('emits only pipe-OR notice for leading capital A followed by a word then pipe', () => {
       expect(parse('A study | B')).toMatchObject({
@@ -766,7 +779,6 @@ describe('notices on how text was read', () => {
     it.each([
       'Malaria: a review',
       'title: a review',
-      'C#',
       '#MeToo',
       '$5 a day',
       'US$50',
@@ -807,7 +819,7 @@ describe('notices on how text was read', () => {
 
     it('emits all notices once each in fixed order', () => {
       const parsed = parse(
-        '(ti:malaria) or -vivax wom?n ti:dengue nurse NEAR/3 burnout malaria~2 ANDNOT pipe || dengue nurs$ wom#n vitamin A hepatitis A',
+        '(ti:malaria) or -vivax wom?n ti:dengue nurse NEAR/3 burnout malaria~2 ANDNOT pipe || dengue nurs$ wom#n vitamin A hepatitis A CO₂ H₂O C++ C#',
       );
       expect(parsed.notices).toEqual([
         PARENTHESES_NOTICE,
@@ -820,6 +832,8 @@ describe('notices on how text was read', () => {
         PIPE_OR_NOTICE,
         OTHER_WILDCARD_NOTICE,
         CAPITAL_A_NOTICE,
+        SCRIPT_NOTICE,
+        DROPPED_SYMBOL_NOTICE,
       ]);
     });
   });
@@ -1044,6 +1058,486 @@ describe('composing a query', () => {
     });
   });
 
+  describe('preserved unchanged forms (characterization)', () => {
+    it.each([
+      ['plain CO2', 'CO2', 'CO2'],
+      ['plain PM2.5', 'PM2.5', 'PM2.5'],
+      ['subscript modifier letter xᵢ', 'x\u1d62', 'x\u1d62'],
+      ['subscript modifier letter NOₓ', 'NO\u2093', 'NO\u2093'],
+      ['versioned C++17', 'C++17', 'C++17'],
+      ['HIV+', 'HIV+', 'HIV+'],
+      ['CD4+', 'CD4+', 'CD4+'],
+      ['Na+', 'Na+', 'Na+'],
+      ['hashtag #MeToo', '#MeToo', '#MeToo'],
+      ['Greek ΔG', '\u0394G', '\u0394G'],
+      ['Greek ΔT', '\u0394T', '\u0394T'],
+      ['Greek ΔA', '\u0394A', '\u0394A'],
+      ['lowercase delta δ13C', '\u03b413C', '\u03b413C'],
+      ['German Straße', 'Stra\u00dfe', 'Stra\u00dfe'],
+      ['German Groß', 'Gro\u00df', 'Gro\u00df'],
+      ['German Maß', 'Ma\u00df', 'Ma\u00df'],
+      ['German Fuß', 'Fu\u00df', 'Fu\u00df'],
+      ['German Weiß', 'Wei\u00df', 'Wei\u00df'],
+      ['German heißen', 'hei\u00dfen', 'hei\u00dfen'],
+      ['Greek β-catenin', '\u03b2-catenin', '\u03b2-catenin'],
+      ['Greek Aβ', 'A\u03b2', 'A\u03b2'],
+      ['Greek TGF-β', 'TGF-\u03b2', 'TGF-\u03b2'],
+      ['Greek β-sheet', '\u03b2-sheet', '\u03b2-sheet'],
+      ['ohm sign NFC to Ω', '\u2126', '\u03a9'],
+      ['Greek Ω', '\u03a9', '\u03a9'],
+      ['angstrom sign NFC to Å', '\u212b', '\u00c5'],
+      ['Latin Å', '\u00c5', '\u00c5'],
+      ['Unicode minus −20', '\u221220', '\u221220'],
+      ['ASCII minus -20', '-20', '-20'],
+      ['spelled-out mu', 'mu', 'mu'],
+      ['spelled-out beta', 'beta', 'beta'],
+      ['final sigma ς', '\u03c2', '\u03c2'],
+      ['sigma σ', '\u03c3', '\u03c3'],
+      ['theta symbol ϑ', '\u03d1', '\u03d1'],
+      ['kappa symbol ϰ', '\u03f0', '\u03f0'],
+      ['rho symbol ϱ', '\u03f1', '\u03f1'],
+      ['pi symbol ϖ', '\u03d6', '\u03d6'],
+    ])('keeps %s single-form with no notice and no asGiven', (_, text, expected) => {
+      const parsed = parse(text);
+      expect(parsed.readAs).toBe(expected);
+      expect(parsed.notices).toEqual([]);
+      const cond = textCondition(parsed, 'articles', 'query');
+      expect(cond.titleTerms).toBe(`(bibjson.title:"${expected}")`);
+      expect('asGiven' in cond).toBe(false);
+    });
+  });
+
+  describe('subscript and superscript expansion and dropped-symbol notices (#45)', () => {
+    it.each<[typed: string, readAs: string, clauses: string[]]>([
+      ['CO₂', '(CO2 OR "CO sub 2")', ['f:"CO2"', 'f:"CO sub 2"']],
+      ['PM₂.₅', '(PM2.5 OR "PM sub 2.5")', ['f:"PM2.5"', 'f:"PM sub 2.5"']],
+      ['NO₂', '(NO2 OR "NO sub 2")', ['f:"NO2"', 'f:"NO sub 2"']],
+      ['m²', '(m2 OR "m sup 2")', ['f:"m2"', 'f:"m sup 2"']],
+      ['H₂O', '(H2O OR "H sub 2 sub O")', ['f:"H2O"', 'f:"H sub 2 sub O"']],
+      ['C₂H₆', '(C2H6 OR "C sub 2 sub H sub 6")', ['f:"C2H6"', 'f:"C sub 2 sub H sub 6"']],
+      ['¹³C', '(13C OR "sup 13 sup C")', ['f:"13C"', 'f:"sup 13 sup C"']],
+      ['10⁶', '"10 sup 6"', ['f:"10 sup 6"']],
+      ['10⁻⁶', '"10 sup -6"', ['f:"10 sup -6"']],
+      ['m⁻²', '(m-2 OR "m sup -2")', ['f:"m-2"', 'f:"m sup -2"']],
+      ['Ca²⁺', '(Ca2+ OR "Ca sup 2+")', ['f:"Ca2+"', 'f:"Ca sup 2+"']],
+      ['SO₄²⁻', '"SO sub 4 sub sup 2-"', ['f:"SO sub 4 sub sup 2-"']],
+      ['m¹/²', '(m1/2 OR "m sup 1/2")', ['f:"m1/2"', 'f:"m sup 1/2"']],
+      ['x₁/₂', '(x1/2 OR "x sub 1/2")', ['f:"x1/2"', 'f:"x sub 1/2"']],
+      ['¹/₂', '(1/2 OR "sup 1 sup / sub 2")', ['f:"1/2"', 'f:"sup 1 sup / sub 2"']],
+      ['CO₂,', '(CO2, OR "CO sub 2,")', ['f:"CO2,"', 'f:"CO sub 2,"']],
+    ])(
+      'expands unquoted %s, emits script notice once, and keeps typed asGiven',
+      (typed, readAs, clauses) => {
+        const parsed = parse(typed);
+        expect(parsed.readAs).toBe(readAs);
+        expect(parsed.notices).toEqual([SCRIPT_NOTICE]);
+        const single = composeQueryClause(parsed, ['f'], 'title');
+        expect(single).toEqual({
+          asGiven: `(f:"${typed}")`,
+          clause: `(${clauses.join(' OR ')})`,
+          input: 'title',
+        });
+      },
+    );
+
+    it('emits script notice once across multiple unquoted script terms', () => {
+      const parsed = parse('CO₂ H₂O ¹³C');
+      expect(parsed.readAs).toBe(
+        '(CO2 OR "CO sub 2") AND (H2O OR "H sub 2 sub O") AND (13C OR "sup 13 sup C")',
+      );
+      expect(parsed.notices).toEqual([SCRIPT_NOTICE]);
+    });
+
+    it.each<[typed: string, readAs: string, asGivenText: string]>([
+      [
+        '"CO₂ capture"',
+        '("CO₂ capture" OR "CO2 capture" OR "CO sub 2 sub capture")',
+        'CO₂ capture',
+      ],
+      [
+        '"CH₄ emissions"',
+        '("CH₄ emissions" OR "CH4 emissions" OR "CH sub 4 sub emissions")',
+        'CH₄ emissions',
+      ],
+      ['"H₂O vapor"', '("H₂O vapor" OR "H2O vapor" OR "H sub 2 sub O vapor")', 'H₂O vapor'],
+      ['"10⁶ cells"', '("10⁶ cells" OR "10 sup 6 sup cells")', '10⁶ cells'],
+      [
+        '"SO₄²⁻ concentration"',
+        '("SO₄²⁻ concentration" OR "SO sub 4 sub sup 2- sup concentration")',
+        'SO₄²⁻ concentration',
+      ],
+      [
+        '"CO₂, methane"',
+        '("CO₂, methane" OR "CO2, methane" OR "CO sub 2 sub, methane")',
+        'CO₂, methane',
+      ],
+    ])(
+      'keeps typed form inside multi-word quoted phrase %s without SCRIPT_NOTICE',
+      (typed, readAs, asGivenText) => {
+        const parsed = parse(typed);
+        expect(parsed.readAs).toBe(readAs);
+        expect(parsed.notices).toEqual([]);
+        const clause = composeQueryClause(parsed, ['f'], 'title');
+        expect(clause.asGiven).toBe(`(f:"${asGivenText}")`);
+      },
+    );
+
+    it.each<[typed: string, readAs: string, clauses: string[], asGivenText: string]>([
+      ['"CO₂"', '("CO2" OR "CO sub 2")', ['f:"CO2"', 'f:"CO sub 2"'], 'CO₂'],
+      ['"SO₄²⁻"', '"SO sub 4 sub sup 2-"', ['f:"SO sub 4 sub sup 2-"'], 'SO₄²⁻'],
+      ['"H₂O"', '("H2O" OR "H sub 2 sub O")', ['f:"H2O"', 'f:"H sub 2 sub O"'], 'H₂O'],
+      ['"PM₂.₅"', '("PM2.5" OR "PM sub 2.5")', ['f:"PM2.5"', 'f:"PM sub 2.5"'], 'PM₂.₅'],
+      ['"10⁶"', '"10 sup 6"', ['f:"10 sup 6"'], '10⁶'],
+      [
+        '"CO₂-based"',
+        '("CO2-based" OR "CO sub 2 sub -based")',
+        ['f:"CO2-based"', 'f:"CO sub 2 sub -based"'],
+        'CO₂-based',
+      ],
+      [
+        '"CO₂/CH₄"',
+        '("CO2/CH4" OR "CO sub 2 sub /CH sub 4")',
+        ['f:"CO2/CH4"', 'f:"CO sub 2 sub /CH sub 4"'],
+        'CO₂/CH₄',
+      ],
+      [
+        '"CO₂ ---"',
+        '("CO2 ---" OR "CO sub 2 ---")',
+        ['f:"CO2 ---"', 'f:"CO sub 2 ---"'],
+        'CO₂ ---',
+      ],
+      [
+        '"CO₂ ²"',
+        '("CO2 2" OR "CO sub 2 sub sup 2")',
+        ['f:"CO2 2"', 'f:"CO sub 2 sub sup 2"'],
+        'CO₂ ²',
+      ],
+    ])(
+      'omits raw Unicode form and emits SCRIPT_NOTICE for single-token or unanchored quoted %s',
+      (typed, readAs, clauses, asGivenText) => {
+        const parsed = parse(typed);
+        expect(parsed.readAs).toBe(readAs);
+        expect(parsed.notices).toEqual([SCRIPT_NOTICE]);
+        const clause = composeQueryClause(parsed, ['f'], 'title');
+        expect(clause).toEqual({
+          asGiven: `(f:"${asGivenText}")`,
+          clause: `(${clauses.join(' OR ')})`,
+          input: 'title',
+        });
+      },
+    );
+
+    it('emits script notice once when quoted and unquoted script terms appear together', () => {
+      const parsed = parse('"CO₂ capture" H₂O');
+      expect(parsed.notices).toEqual([SCRIPT_NOTICE]);
+    });
+
+    it('leaves lone script signs without digits untouched', () => {
+      for (const text of ['Na⁺', 'Cl⁻', 'H₊', 'O₋']) {
+        const parsed = parse(text);
+        expect(parsed.readAs).toBe(text);
+        expect(parsed.notices).toEqual([]);
+        expect('asGiven' in textCondition(parsed, 'articles', 'query')).toBe(false);
+      }
+    });
+
+    it('wraps expanded script terms under NOT across articles and journals and preserves asGiven', () => {
+      const parsed = parse('methane NOT CO₂');
+      expect(parsed.readAs).toBe('methane AND NOT (CO2 OR "CO sub 2")');
+      expect(parsed.notices).toEqual([SCRIPT_NOTICE]);
+
+      const articles = textCondition(parsed, 'articles', 'query');
+      expect(articles.anywhere).toBe(
+        '(bibjson.title:"methane" OR bibjson.abstract:"methane" OR bibjson.keywords:"methane") AND NOT (bibjson.title:"CO2" OR bibjson.abstract:"CO2" OR bibjson.keywords:"CO2" OR bibjson.title:"CO sub 2" OR bibjson.abstract:"CO sub 2" OR bibjson.keywords:"CO sub 2")',
+      );
+      expect(articles.inTitle).toBe(
+        '(bibjson.title:"methane") AND NOT (bibjson.title:"CO2" OR bibjson.abstract:"CO2" OR bibjson.keywords:"CO2" OR bibjson.title:"CO sub 2" OR bibjson.abstract:"CO sub 2" OR bibjson.keywords:"CO sub 2")',
+      );
+      expect(articles.asGiven?.anywhere).toBe(
+        '(bibjson.title:"methane" OR bibjson.abstract:"methane" OR bibjson.keywords:"methane") AND NOT (bibjson.title:"CO₂" OR bibjson.abstract:"CO₂" OR bibjson.keywords:"CO₂")',
+      );
+
+      const journals = textCondition(parsed, 'journals', 'query');
+      expect(journals.anywhere).toBe(
+        '(index.title:"methane" OR bibjson.keywords:"methane" OR index.classification:"methane") AND NOT (index.title:"CO2" OR bibjson.keywords:"CO2" OR index.classification:"CO2" OR index.title:"CO sub 2" OR bibjson.keywords:"CO sub 2" OR index.classification:"CO sub 2")',
+      );
+      expect(journals.asGiven?.anywhere).toBe(
+        '(index.title:"methane" OR bibjson.keywords:"methane" OR index.classification:"methane") AND NOT (index.title:"CO₂" OR bibjson.keywords:"CO₂" OR index.classification:"CO₂")',
+      );
+    });
+
+    it('preserves each typed term once in asGiven when OR joins multiple script terms', () => {
+      const parsed = parse('CO₂ OR H₂O');
+      expect(parsed.readAs).toBe('(CO2 OR "CO sub 2" OR H2O OR "H sub 2 sub O")');
+      const cond = composeQueryClause(parsed, ['f'], 'title');
+      expect(cond.clause).toBe('(f:"CO2" OR f:"CO sub 2" OR f:"H2O" OR f:"H sub 2 sub O")');
+      expect(cond.asGiven).toBe('(f:"CO₂" OR f:"H₂O")');
+    });
+
+    it('parsedForSentQuery returns typed readAs and drops SCRIPT_NOTICE only when asGiven is true', () => {
+      const mixed = parse('(CO₂) "PM₂.₅" "CO₂ capture" NOT H₂O C++');
+      expect(parsedForSentQuery(mixed, false)).toEqual({
+        notices: [PARENTHESES_NOTICE, SCRIPT_NOTICE, DROPPED_SYMBOL_NOTICE],
+        readAs:
+          '(CO2 OR "CO sub 2") AND ("PM2.5" OR "PM sub 2.5") AND ("CO₂ capture" OR "CO2 capture" OR "CO sub 2 sub capture") AND C++ AND NOT (H2O OR "H sub 2 sub O")',
+      });
+      expect(parsedForSentQuery(mixed, true)).toEqual({
+        notices: [PARENTHESES_NOTICE, DROPPED_SYMBOL_NOTICE],
+        readAs: 'CO₂ AND "PM₂.₅" AND "CO₂ capture" AND C++ AND NOT H₂O',
+      });
+
+      const orJoined = parse('CO₂ OR "H₂O"');
+      expect(parsedForSentQuery(orJoined, true)).toEqual({
+        notices: [],
+        readAs: '(CO₂ OR "H₂O")',
+      });
+    });
+
+    it('yields best_match to added_newest before asGiven drops script expansions past 4,097 chars', () => {
+      const midTerms = Array.from({ length: 12 }, (_, i) => `compound${i}CO₂`).join(' ');
+      const midPlan = planToFit(
+        'articles',
+        { clauses: [], text: textCondition(parse(midTerms), 'articles', 'query') },
+        'best_match',
+      );
+      expect(midPlan.sort).toBe('added_newest');
+      expect(midPlan.asGivenInputs).toBeUndefined();
+      expect(midPlan.plan.indexQuery).toContain('"compound0CO sub 2"');
+
+      const asGivenBestMatch = Array.from({ length: 16 }, (_, i) => `compound${i}CO₂`).join(' ');
+      const asGivenBestPlan = planToFit(
+        'articles',
+        { clauses: [], text: textCondition(parse(asGivenBestMatch), 'articles', 'query') },
+        'best_match',
+      );
+      expect(asGivenBestPlan.sort).toBe('best_match');
+      expect(asGivenBestPlan.asGivenInputs).toEqual(['query']);
+      expect(asGivenBestPlan.plan.indexQuery).toContain('"compound0CO₂"');
+      expect(asGivenBestPlan.plan.indexQuery).not.toContain('sub 2');
+
+      const longTerms = Array.from({ length: 22 }, (_, i) => `compound${i}CO₂`).join(' ');
+      const longPlan = planToFit(
+        'articles',
+        { clauses: [], text: textCondition(parse(longTerms), 'articles', 'query') },
+        'best_match',
+      );
+      expect(longPlan.sort).toBe('added_newest');
+      expect(longPlan.asGivenInputs).toEqual(['query']);
+      expect(longPlan.plan.indexQuery).toContain('"compound0CO₂"');
+      expect(longPlan.plan.indexQuery).not.toContain('sub 2');
+    });
+
+    it.each(['C++', 'c++', 'C#', 'c#', 'F#', 'f#', 'g++', 'G++', 'C++,', 'C#.'])(
+      'emits dropped-symbol notice without OTHER_WILDCARD_NOTICE for %s',
+      (text) => {
+        const parsed = parse(text);
+        expect(parsed.readAs).toBe(text);
+        expect(parsed.notices).toEqual([DROPPED_SYMBOL_NOTICE]);
+        expect('asGiven' in textCondition(parsed, 'articles', 'query')).toBe(false);
+      },
+    );
+
+    it('emits parentheses and dropped-symbol notices for (C++)', () => {
+      expect(parse('(C++)')).toMatchObject({
+        notices: [PARENTHESES_NOTICE, DROPPED_SYMBOL_NOTICE],
+        readAs: 'C++',
+      });
+    });
+
+    it('keeps wom#n on OTHER_WILDCARD_NOTICE only and emits no notice for quoted C++ programming', () => {
+      expect(parse('wom#n').notices).toEqual([OTHER_WILDCARD_NOTICE]);
+      expect(parse('"C++ programming"').notices).toEqual([]);
+    });
+  });
+
+  describe('look-alike characters and ∆ normalization (#46)', () => {
+    it('keeps isSearchable(∆) true for pre-repair checks and rewrites ∆ → Δ one-way without emitting ∆', () => {
+      expect(isSearchable('\u2206')).toBe(true);
+      expect(parse('\u2206')).toMatchObject({ notices: [], readAs: '\u0394' });
+      expect(parse('\u2206A')).toMatchObject({ notices: [], readAs: '\u0394A' });
+      expect(parse('\u2206G')).toMatchObject({ notices: [], readAs: '\u0394G' });
+      expect(parse('\u2206F508')).toMatchObject({ notices: [], readAs: '\u0394F508' });
+      expect(parse('"\u2206G"')).toMatchObject({ notices: [], readAs: '"\u0394G"' });
+      expect(compose('\u2206')).toBe('(f:"\u0394")');
+      expect(compose('\u2206A')).toBe('(f:"\u0394A")');
+      expect(compose('\u2206F508')).toBe('(f:"\u0394F508")');
+      expect('asGiven' in textCondition(parse('\u2206A'), 'articles', 'query')).toBe(false);
+      expect('asGiven' in textCondition(parse('\u0394G'), 'articles', 'query')).toBe(false);
+
+      const neg = textCondition(parse('thermodynamics NOT \u0394G'), 'articles', 'query');
+      expect(neg.anywhere).not.toContain('\u2206');
+      expect(neg.anywhere).toContain('NOT (bibjson.title:"\u0394G"');
+      expect('asGiven' in neg).toBe(false);
+
+      // Even under 4,097-char asGiven overflow, ∆A is already normalized to ΔA and never emits ∆A.
+      const overflowText = `\u2206A ${Array.from({ length: 16 }, (_, i) => `compound${i}CO₂`).join(' ')}`;
+      const overflowPlan = planToFit(
+        'articles',
+        { clauses: [], text: textCondition(parse(overflowText), 'articles', 'query') },
+        'best_match',
+      );
+      expect(overflowPlan.asGivenInputs).toEqual(['query']);
+      expect(overflowPlan.plan.indexQuery).toContain('"\u0394A"');
+      expect(overflowPlan.plan.indexQuery).not.toContain('\u2206');
+    });
+
+    it.each<[typed: string, other: string]>([
+      ['\u00b5CT', '\u03bcCT'],
+      ['\u03bcCT', '\u00b5CT'],
+      ['\u03d5', '\u03c6'],
+      ['\u03c6', '\u03d5'],
+      ['\u03f5', '\u03b5'],
+      ['\u03b5', '\u03f5'],
+    ])(
+      'expands bidirectional pair %s ↔ %s across all fields, titleTerms, NOT, and title',
+      (typed, other) => {
+        const parsed = parse(typed);
+        expect(parsed.readAs).toBe(typed);
+        expect(parsed.notices).toEqual([]);
+
+        const articles = textCondition(parsed, 'articles', 'query');
+        expect(articles.anywhere).toBe(
+          `(bibjson.title:"${typed}" OR bibjson.title:"${other}" OR bibjson.abstract:"${typed}" OR bibjson.abstract:"${other}" OR bibjson.keywords:"${typed}" OR bibjson.keywords:"${other}")`,
+        );
+        expect(articles.titleTerms).toBe(`(bibjson.title:"${typed}" OR bibjson.title:"${other}")`);
+        expect(articles.asGiven?.anywhere).toBe(
+          `(bibjson.title:"${typed}" OR bibjson.abstract:"${typed}" OR bibjson.keywords:"${typed}")`,
+        );
+
+        const journals = textCondition(parsed, 'journals', 'query');
+        expect(journals.anywhere).toBe(
+          `(index.title:"${typed}" OR index.title:"${other}" OR bibjson.keywords:"${typed}" OR bibjson.keywords:"${other}" OR index.classification:"${typed}" OR index.classification:"${other}")`,
+        );
+        expect(journals.titleTerms).toBe(`(index.title:"${typed}" OR index.title:"${other}")`);
+
+        const titleClause = composeQueryClause(parsed, [TEXT_FIELDS.articles.title], 'title');
+        expect(titleClause).toEqual({
+          asGiven: `(bibjson.title:"${typed}")`,
+          clause: `(bibjson.title:"${typed}" OR bibjson.title:"${other}")`,
+          input: 'title',
+        });
+
+        const excluded = textCondition(parse(`bone NOT ${typed}`), 'articles', 'query');
+        expect(excluded.inTitle).toBe(
+          `(bibjson.title:"bone") AND NOT (bibjson.title:"${typed}" OR bibjson.title:"${other}" OR bibjson.abstract:"${typed}" OR bibjson.abstract:"${other}" OR bibjson.keywords:"${typed}" OR bibjson.keywords:"${other}")`,
+        );
+        expect(excluded.asGiven?.inTitle).toBe(
+          `(bibjson.title:"bone") AND NOT (bibjson.title:"${typed}" OR bibjson.abstract:"${typed}" OR bibjson.keywords:"${typed}")`,
+        );
+      },
+    );
+
+    it.each<[typed: string, expanded: string]>([
+      ['\u00df-catenin', '\u03b2-catenin'],
+      ['TGF-\u00df', 'TGF-\u03b2'],
+      ['IL-1\u00df', 'IL-1\u03b2'],
+      ['A\u00df', 'A\u03b2'],
+      ['amyloid-\u00df', 'amyloid-\u03b2'],
+      ['\u03b1,\u00df-unsaturated', '\u03b1,\u03b2-unsaturated'],
+    ])('expands one-way ß → β for %s while keeping readAs as parsed', (typed, expanded) => {
+      const parsed = parse(typed);
+      expect(parsed.readAs).toBe(typed);
+      expect(parsed.notices).toEqual([]);
+      const cond = textCondition(parsed, 'articles', 'query');
+      expect(cond.titleTerms).toBe(`(bibjson.title:"${typed}" OR bibjson.title:"${expanded}")`);
+      expect(cond.asGiven?.titleTerms).toBe(`(bibjson.title:"${typed}")`);
+    });
+
+    it('expands only non-German ß inside a mixed phrase', () => {
+      expect(compose('"Stra\u00dfe \u00df-catenin"')).toBe(
+        '(f:"Stra\u00dfe \u00df-catenin" OR f:"Stra\u00dfe \u03b2-catenin")',
+      );
+    });
+
+    it('sets no asGiven when both look-alike spellings are already written', () => {
+      expect('asGiven' in textCondition(parse('\u00b5CT OR \u03bcCT'), 'articles', 'query')).toBe(
+        false,
+      );
+      expect(
+        'asGiven' in textCondition(parse('\u00df-catenin OR \u03b2-catenin'), 'articles', 'query'),
+      ).toBe(false);
+    });
+
+    it('produces 2 variants for repeated look-alike chars and stays ≤8 when mixing all 4 pairs', () => {
+      const repeated = compose('"5 \u00b5g/mL to 10 \u00b5g/mL"');
+      expect(repeated).toBe(
+        '(f:"5 \u00b5g/mL to 10 \u00b5g/mL" OR f:"5 \u03bcg/mL to 10 \u03bcg/mL")',
+      );
+      const mixed = compose('"\u00b5 \u03d5 \u03b5 \u00df"');
+      const matches = mixed.match(/f:"[^"]+"/g) ?? [];
+      expect(matches.length).toBeLessThanOrEqual(8);
+      expect(matches).toEqual([
+        'f:"\u00b5 \u03d5 \u03b5 \u00df"',
+        'f:"\u03bc \u03c6 \u03b5 \u03b2"',
+        'f:"\u00b5 \u03d5 \u03f5 \u00df"',
+      ]);
+    });
+
+    it('composes look-alike expansion with #45 scripts, conjunctions, and keyword apostrophes', () => {
+      const unit = parse('\u03bcg/m\u00b2');
+      expect(unit.readAs).toBe('(\u03bcg/m2 OR "\u03bcg/m sup 2")');
+      expect(unit.notices).toEqual([SCRIPT_NOTICE]);
+      const unitClause = composeQueryClause(unit, ['f'], 'title');
+      expect(unitClause).toEqual({
+        asGiven: '(f:"\u03bcg/m\u00b2")',
+        clause: '(f:"\u03bcg/m2" OR f:"\u00b5g/m2" OR f:"\u03bcg/m sup 2" OR f:"\u00b5g/m sup 2")',
+        input: 'title',
+      });
+
+      const abeta = composeQueryClause(parse('A\u00df\u2084\u2082'), ['f'], 'title');
+      expect(abeta).toEqual({
+        asGiven: '(f:"A\u00df\u2084\u2082")',
+        clause: '(f:"A\u00df42" OR f:"A\u03b242" OR f:"A\u00df sub 42" OR f:"A\u03b2 sub 42")',
+        input: 'title',
+      });
+
+      const conj = compose('"\u00df-catenin & \u00b5CT"');
+      expect(conj).toContain('f:"\u03b2-catenin and \u03bcCT"');
+      expect(conj).toContain('f:"\u03b2-catenin &amp; \u03bcCT"');
+
+      const kw = textCondition(parse('"Crohn\'s \u00b5CT"'), 'articles', 'query');
+      expect(kw.anywhere).toContain('bibjson.keywords:"Crohn’s \u03bcCT"');
+      expect(kw.anywhere).not.toContain('bibjson.title:"Crohn’s');
+      expect(kw.asGiven?.anywhere).toBe(
+        '(bibjson.title:"Crohn\'s \u00b5CT" OR bibjson.abstract:"Crohn\'s \u00b5CT" OR bibjson.keywords:"Crohn\'s \u00b5CT")',
+      );
+    });
+
+    it('yields best_match to added_newest before asGiven drops look-alike spellings past 4,097 chars', () => {
+      const midTerms = Array.from({ length: 12 }, (_, i) => `\u00b5sample${i}CT`).join(' ');
+      const midPlan = planToFit(
+        'articles',
+        { clauses: [], text: textCondition(parse(midTerms), 'articles', 'query') },
+        'best_match',
+      );
+      expect(midPlan.sort).toBe('added_newest');
+      expect(midPlan.asGivenInputs).toBeUndefined();
+      expect(midPlan.plan.indexQuery).toContain('"\u03bcsample0CT"');
+
+      const asGivenBestMatch = Array.from({ length: 16 }, (_, i) => `\u00b5sample${i}CT`).join(' ');
+      const asGivenBestPlan = planToFit(
+        'articles',
+        { clauses: [], text: textCondition(parse(asGivenBestMatch), 'articles', 'query') },
+        'best_match',
+      );
+      expect(asGivenBestPlan.sort).toBe('best_match');
+      expect(asGivenBestPlan.asGivenInputs).toEqual(['query']);
+      expect(asGivenBestPlan.plan.indexQuery).toContain('"\u00b5sample0CT"');
+      expect(asGivenBestPlan.plan.indexQuery).not.toContain('"\u03bcsample0CT"');
+
+      const longTerms = Array.from({ length: 22 }, (_, i) => `\u00b5sample${i}CT`).join(' ');
+      const longPlan = planToFit(
+        'articles',
+        { clauses: [], text: textCondition(parse(longTerms), 'articles', 'query') },
+        'best_match',
+      );
+      expect(longPlan.sort).toBe('added_newest');
+      expect(longPlan.asGivenInputs).toEqual(['query']);
+      expect(longPlan.plan.indexQuery).toContain('"\u00b5sample0CT"');
+      expect(longPlan.plan.indexQuery).not.toContain('"\u03bcsample0CT"');
+    });
+  });
+
   describe('the time it takes', () => {
     it.each<[name: string, build: (chars: number) => string]>([
       ['unclosed brackets', (chars) => 'a['.repeat(Math.ceil(chars / 2))],
@@ -1065,8 +1559,32 @@ describe('composing a query', () => {
       ['repeated pipes', (chars) => 'a | '.repeat(Math.ceil(chars / 4))],
       ['repeated apostrophe words', (chars) => "women's ".repeat(Math.ceil(chars / 8))],
       ['repeated conjunction phrases', (chars) => '"a & b" '.repeat(Math.ceil(chars / 8))],
+      ['repeated subscript terms', (chars) => 'CO₂ '.repeat(Math.ceil(chars / 4))],
+      [
+        'alternating script runs with trailing punctuation',
+        (chars) => `${'₂!'.repeat(Math.ceil(chars / 2))}x`,
+      ],
+      ['long script run with flanked dots', (chars) => `PM${'₂.'.repeat(Math.ceil(chars / 2))}₅`],
+      [
+        'repeated lone script signs without digits',
+        (chars) => `x${'⁺₋'.repeat(Math.ceil(chars / 2))}y`,
+      ],
+      [
+        'long quoted phrase mixing all four look-alike pairs',
+        (chars) => `"${'µϕεß '.repeat(Math.ceil(chars / 5))}"`,
+      ],
+      ['repeated lowercase-preceded ß', (chars) => 'aß'.repeat(Math.ceil(chars / 2))],
+      ['repeated C++ and C# tokens', (chars) => 'C++ C# '.repeat(Math.ceil(chars / 7))],
       ['long line ending in a break', (chars) => `${'§1 x'.repeat(Math.ceil(chars / 4))}\ny`],
+      [
+        'long script and look-alike line ending in a break',
+        (chars) => `${'CO₂ µCT C++ '.repeat(Math.ceil(chars / 12))}\ny`,
+      ],
       ['line breaks throughout', (chars) => `a${'  \r\n'.repeat(Math.ceil(chars / 4))}b`],
+      [
+        'script and look-alike line breaks throughout',
+        (chars) => `CO₂${' µ\r\n'.repeat(Math.ceil(chars / 4))}ß`,
+      ],
     ])(
       'grows linearly for %s',
       (_, build) => {

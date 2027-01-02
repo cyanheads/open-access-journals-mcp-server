@@ -25,6 +25,11 @@ describe('repairText', () => {
     ['removes what shows nothing', 'Insti\u00adtu\u2060to\ufeff', 'Instituto'],
     ['removes a zero-width space between letters', 'Insti\u200btuto', 'Instituto'],
     ['composes an accent that stood behind a hidden character', 'e\u00ad\u0301', '\u00e9'],
+    [
+      'rewrites mathematical increment ∆ to Greek Δ',
+      '\u2206 \u2206A \u2206G \u2206F508',
+      '\u0394 \u0394A \u0394G \u0394F508',
+    ],
   ])('%s', (_, text, repaired) => {
     expect(repairText(text)).toBe(repaired);
   });
@@ -36,6 +41,7 @@ describe('repairText', () => {
     ['a zero-width space after a Khmer word', '\u1781\u17d2\u1798\u17c2\u179a\u200babc'],
     ['a zero-width space before a Thai word', 'abc\u200b\u0e44\u0e17\u0e22'],
     ['punctuation, case, and space', '  A&M, (x)  Y.\t'],
+    ['Greek capital delta Δ', '\u0394 \u0394G \u0394T \u0394A'],
   ])('leaves %s', (_, text) => {
     expect(repairText(text)).toBe(text);
   });
@@ -48,6 +54,7 @@ describe('repairWords', () => {
     );
     const others = '5\u2032 `x` \u00b4a a\u00b4 \u02bb a\u02bbb d’or d‘or';
     expect(repairWords(others)).toBe(others);
+    expect(repairWords('\u2206F508 O\u00b4Brien')).toBe("\u0394F508 O'Brien");
   });
 });
 

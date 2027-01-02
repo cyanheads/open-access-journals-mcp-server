@@ -157,7 +157,7 @@ export const policyFilterShape = {
     'Publisher names, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, so University Press finds every publisher with those words together. & and "and" find each other.',
   ),
   institution: namesInput().describe(
-    'Society or institution names recorded on the journal, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, and accents count (Universidade de São Paulo differs from Universidade de Sao Paulo). Either apostrophe finds both, and so do & and "and".',
+    'Society or institution names recorded on the journal, any of which may match. Each is a phrase found anywhere in the name: words in order, any case, with accents folded (Universidade de Sao Paulo finds Universidade de São Paulo). Either apostrophe finds both, and so do & and "and".',
   ),
   added_since: blankAsUnset(z.iso.date().optional()).describe(
     'Earliest date the journal was added to DOAJ, as YYYY-MM-DD. Can miss a journal that came back after a withdrawal, which can keep its first date.',

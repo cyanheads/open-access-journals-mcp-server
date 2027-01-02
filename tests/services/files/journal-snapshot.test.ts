@@ -137,6 +137,26 @@ describe('the real file, sampled', () => {
     expect(rows[0] && 'homepage' in rows[0]).toBe(false);
     expect(rows[0] && 'institution' in rows[0]).toBe(false);
   });
+
+  it('collects distinct non-empty Other organisation values on institutions', () => {
+    const snapshot = realSample();
+    expect(snapshot.institutions).toEqual([
+      ...new Set(snapshot.rows.flatMap((row) => (row.institution ? [row.institution] : []))),
+    ]);
+    expect(snapshot.institutions).toContain('Florida State University');
+
+    const custom = parseJournals([
+      { 'Other organisation': 'Universidade de São Paulo' },
+      { 'Other organisation': 'Universidade de São Paulo' },
+      { 'Other organisation': '' },
+      { 'Other organisation': 'Borsa İstanbul Anonim Sirketi' },
+      { 'Other organisation': '   ' },
+    ]);
+    expect(custom.institutions).toEqual([
+      'Universidade de São Paulo',
+      'Borsa İstanbul Anonim Sirketi',
+    ]);
+  });
 });
 
 describe('a sparse row', () => {

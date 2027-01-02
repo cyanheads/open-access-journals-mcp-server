@@ -46,14 +46,16 @@ export function chooseSort<Sort extends SortName>(
 const LIST = new Intl.ListFormat('en', { type: 'conjunction' });
 const TEXT_INPUTS: ReadonlySet<string> = new Set(['query', 'title', 'topic']);
 
+const OTHER_SPELLINGS = 'accents, apostrophes, & for and, or symbol and script forms';
+
 /** For text or names whose other spellings were given up so that the query fits. */
 export function asGivenNotice(inputs: readonly string[]): string {
   if (inputs.length === 1) {
     const [input] = inputs as [string];
     const subject = TEXT_INPUTS.has(input) ? input : `Each ${input}`;
-    return `${subject} was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.`;
+    return `${subject} was searched only as written: its other spellings (${OTHER_SPELLINGS}) make the query too long. To include them, send fewer values or a shorter text per call.`;
   }
-  return `${LIST.format(inputs)} were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.`;
+  return `${LIST.format(inputs)} were searched only as written: their other spellings (${OTHER_SPELLINGS}) make the query too long. To include them, send fewer values or a shorter text per call.`;
 }
 
 /** Plans the search, with a notice for each thing {@link planToFit} gave up. */
@@ -61,14 +63,24 @@ export function planInSort<T extends SearchTarget, Sort extends SortName>(
   target: T,
   query: SearchQuery,
   sort: Sort,
-): { notices: string[]; plan: SearchPlan<T>; sort: Sort | 'added_newest' } {
+): {
+  asGivenInputs?: readonly string[];
+  notices: string[];
+  plan: SearchPlan<T>;
+  sort: Sort | 'added_newest';
+} {
   const { asGivenInputs, plan, sort: applied } = planToFit(target, query, sort);
   const notices: string[] = [];
   if (applied !== sort) {
     notices.push('The query is too long for sort best_match, so added_newest was applied.');
   }
   if (asGivenInputs && asGivenInputs.length > 0) notices.push(asGivenNotice(asGivenInputs));
-  return { notices, plan, sort: applied };
+  return {
+    ...(asGivenInputs && asGivenInputs.length > 0 && { asGivenInputs }),
+    notices,
+    plan,
+    sort: applied,
+  };
 }
 
 /**

@@ -9,10 +9,14 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import { toJournalRow } from '@/services/index-api/mappers.js';
 import { PAGE_SIZE } from '@/services/index-api/paging.js';
-import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
+import {
+  parsedForSentQuery,
+  parseQueryText,
+  textCondition,
+} from '@/services/index-api/query-text.js';
 import { getClock, getIndexService } from '@/services/init-services.js';
 import { describeJournal } from '@/services/journals/describe-journal.js';
-import { resolvePolicyFilters } from '@/services/journals/filters.js';
+import { assertSearchableNames, resolvePolicyFilters } from '@/services/journals/filters.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { countLimit } from './_counts.js';
 import { inputHash } from './_cursor.js';
@@ -204,21 +208,37 @@ export const searchJournalsTool = tool(NAME, {
   ],
 
   async handler(input, ctx) {
-    const { apc_currency: currency, cursor, detail, fees, max_apc: maxApc, query, subject } = input;
+    const {
+      apc_currency: currency,
+      cursor,
+      detail,
+      fees,
+      institution,
+      max_apc: maxApc,
+      query,
+      subject,
+    } = input;
     const page = limit.apply(input.limit, { input: 'limit', tool: NAME }, ctx);
     const parsed = query === undefined ? undefined : parseQueryText(query);
     if (query !== undefined && !parsed) {
       throw ctx.fail('invalid_query', `query "${query}" leaves no word to search for.`);
     }
+    if (institution !== undefined) assertSearchableNames('institution', institution);
     const chosen = chooseSort(input.sort, {
       fallback: 'added_newest',
       hasQuery: parsed !== undefined,
     });
 
     const call = { ctx, deadline: callDeadline(ctx, getClock()) };
-    const fileForSubject = subject && (await readJournalFile(call));
-    const filters = resolvePolicyFilters(input, fileForSubject?.subjects);
+    const needsJournalFile = subject !== undefined || institution !== undefined;
+    const preloadedFile = needsJournalFile ? await readJournalFile(call) : undefined;
+    const filters = resolvePolicyFilters(
+      input,
+      preloadedFile?.subjects,
+      preloadedFile?.institutions,
+    );
     const {
+      asGivenInputs,
       notices: lengthNotices,
       plan,
       sort,
@@ -243,10 +263,12 @@ export const searchJournalsTool = tool(NAME, {
         },
         call,
       ),
-      // A subject has waited for the file already, and waiting again could take as long.
-      isFull && !subject ? readJournalFile(call) : fileForSubject,
+      // A subject or institution has waited for the file already, and waiting again could take as long.
+      isFull && !needsJournalFile ? readJournalFile(call) : preloadedFile,
     ]);
     const journals = found.records.map((record) => describeJournal(record, journalFile, detail));
+    const queryShown =
+      parsed && parsedForSentQuery(parsed, asGivenInputs?.includes('query') ?? false);
 
     ctx.enrich({
       total: found.total,
@@ -255,7 +277,7 @@ export const searchJournalsTool = tool(NAME, {
       filters_applied: filters.applied,
       index_query: plan.indexQuery,
       searched_at: ctx.timestamp,
-      ...(parsed && { query_read_as: parsed.readAs }),
+      ...(queryShown && { query_read_as: queryShown.readAs }),
       ...(liveRowFits && { upstream_rows_read: found.rowsRead }),
     });
 
@@ -264,7 +286,7 @@ export const searchJournalsTool = tool(NAME, {
     const words = parsed?.required.flat().flatMap(({ text }) => text.split(' ')).length ?? 0;
     writeNotice(ctx, [
       page.notice,
-      ...(parsed?.notices ?? []),
+      ...(queryShown?.notices ?? []),
       ...filters.notices,
       chosen.notice,
       ...lengthNotices,

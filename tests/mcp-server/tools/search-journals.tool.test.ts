@@ -315,6 +315,7 @@ describe('filters', () => {
   ];
 
   it('all hold at once, and are reported as they were understood', async () => {
+    tools.serveFiles();
     serve([
       sparseRecord('fits', FITTING, onDay(40)),
       sparseRecord('too early', FITTING, onDay(20)),
@@ -356,6 +357,11 @@ describe('filters', () => {
   });
 
   it('sends institution with spellings and rejects punctuation-only institution before any request', async () => {
+    const failed = await tools.askFailing(searchJournalsTool, { institution: '---' });
+    expect(failed.data.reason).toBe('invalid_query');
+    expect(tools.upstream.calls).toHaveLength(0);
+
+    tools.serveFiles();
     serve([
       sparseRecord('usp', { institution: { name: 'Universidade de São Paulo' } }),
       sparseRecord('tabatabai', { institution: { name: "Allameh Tabataba'i University" } }),
@@ -368,11 +374,171 @@ describe('filters', () => {
     expect(ap.data.index_query).toBe(
       'bibjson.institution.name:("Allameh Tabataba\'i University" OR "Allameh Tabataba’i University" OR "Allameh Tabataba i University")',
     );
+  });
 
-    const sent = tools.upstream.calls.length;
-    const failed = await tools.askFailing(searchJournalsTool, { institution: '---' });
-    expect(failed.data.reason).toBe('invalid_query');
-    expect(tools.upstream.calls).toHaveLength(sent);
+  it('expands institution accents from the journal file and handles file unavailability (#51)', async () => {
+    const files = tools.serveFiles();
+    files.answers['csv-file'] = csvFileAnswer(
+      journalCsv([
+        { 'Other organisation': 'Faculdade de Medicina da Universidade de São Paulo' },
+        { 'Other organisation': 'Escola Politécnica da Universidade de São Paulo' },
+        { 'Other organisation': 'Universidade de Sao Paulo' },
+        { 'Other organisation': 'Universidad de Buenos Aires' },
+        { 'Other organisation': 'Borsa İstanbul Anonim Sirketi' },
+        { 'Other organisation': 'TÜBİTAK ULAKBİM' },
+        { 'Other organisation': 'Uniwersytet Mikołaja Kopernika w Toruniu' },
+        { 'Other organisation': 'Høgskolen i Innlandet' },
+        { 'Other organisation': 'Stiftung Preußischer Kulturbesitz' },
+        { 'Other organisation': 'Trường Đại học Vinh' },
+        { 'Other organisation': "Faculté de Droit de l'Université Laval" },
+        { 'Other organisation': 'Université Paris Cité' },
+      ]),
+    );
+    serve([
+      sparseRecord('usp1', { institution: { name: 'Universidade de São Paulo' } }),
+      sparseRecord('usp2', { institution: { name: 'Universidade de Sao Paulo' } }),
+      sparseRecord('ist', { institution: { name: 'Borsa İstanbul Anonim Sirketi' } }),
+      sparseRecord('tubitak', { institution: { name: 'TÜBİTAK ULAKBİM' } }),
+      sparseRecord('kopernik', {
+        institution: { name: 'Uniwersytet Mikołaja Kopernika w Toruniu' },
+      }),
+      sparseRecord('hog', { institution: { name: 'Høgskolen i Innlandet' } }),
+      sparseRecord('preuss', { institution: { name: 'Stiftung Preußischer Kulturbesitz' } }),
+      sparseRecord('vinh', { institution: { name: 'Trường Đại học Vinh' } }),
+    ]);
+
+    const plain = await search({ institution: 'Universidade de Sao Paulo' });
+    expect(plain.data.index_query).toBe(
+      'bibjson.institution.name:("Universidade de Sao Paulo" OR "Universidade de São Paulo")',
+    );
+    expect(plain.data.filters_applied).toEqual({ institution: ['Universidade de Sao Paulo'] });
+    expect(plain.data.total).toBe(2);
+    expect(plain.data).not.toHaveProperty('notice');
+
+    const accented = await search({ institution: 'Universidade de São Paulo' });
+    expect(accented.data.index_query).toBe(
+      'bibjson.institution.name:("Universidade de São Paulo" OR "Universidade de Sao Paulo")',
+    );
+    expect(accented.data.filters_applied).toEqual({ institution: ['Universidade de São Paulo'] });
+
+    const broad = await search({ institution: 'Universidad' });
+    expect(broad.data.index_query).toBe('bibjson.institution.name:("Universidad")');
+
+    for (const [given, expected] of [
+      ['Borsa Istanbul', 'Borsa İstanbul'],
+      ['TUBITAK', 'TÜBİTAK'],
+      ['Mikolaja Kopernika', 'Mikołaja Kopernika'],
+      ['Hogskolen i Innlandet', 'Høgskolen i Innlandet'],
+      ['Preussischer Kulturbesitz', 'Preußischer Kulturbesitz'],
+      ['Dai hoc Vinh', 'Đại học Vinh'],
+    ] as const) {
+      const answer = await search({ institution: given });
+      expect(answer.data.index_query).toBe(
+        `bibjson.institution.name:("${given}" OR "${expected}")`,
+      );
+      expect(answer.data.index_query).not.toContain('i\u0307');
+    }
+
+    const univ = await search({ institution: 'Universite' });
+    expect(univ.data.index_query).toBe('bibjson.institution.name:("Universite" OR "Université")');
+    expect(univ.data.index_query).not.toContain("l'Université");
+
+    const lUniv = await search({ institution: "l'Universite" });
+    expect(lUniv.data.index_query).toContain('"l\'Université"');
+    expect(lUniv.data.index_query).toContain('"l’Université"');
+
+    // Past 4,097 chars, pure CSV accent expansion triggers asGiven and names accents in notice.
+    const longInst = Array.from(
+      { length: 37 },
+      (_, i) => `Instituto ${String(i).padStart(2, '0')} ${'x'.repeat(65)}`,
+    );
+    const overflow = await search({
+      institution: [
+        ...longInst,
+        'Universidade de Sao Paulo',
+        'Mikolaja Kopernika',
+        'Hogskolen i Innlandet',
+        'Preussischer Kulturbesitz',
+        'Dai hoc Vinh',
+      ],
+    });
+    expect(overflow.data.index_query).not.toContain('"Universidade de São Paulo"');
+    expect(overflow.data.index_query).not.toContain('"Preußischer Kulturbesitz"');
+    expect(overflow.data.notice).toBe(
+      'Each institution was searched only as written: its other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.',
+    );
+  });
+
+  it('sends institution as given with an accents-count notice when the journal file is unavailable (#51)', async () => {
+    tools.serveFiles(() => new Response('', { status: 403 }));
+    serve([sparseRecord('usp', { institution: { name: 'Universidade de Sao Paulo' } })]);
+    const { data, text } = await search({ institution: "Allameh Tabataba'i University" });
+    expect(data.index_query).toBe(
+      'bibjson.institution.name:("Allameh Tabataba\'i University" OR "Allameh Tabataba’i University" OR "Allameh Tabataba i University")',
+    );
+    expect(data.notice).toContain(
+      'The journal file could not be read in time, so accents count in institution.',
+    );
+    expect(text).toContain(
+      'The journal file could not be read in time, so accents count in institution.',
+    );
+  });
+
+  it('expands subscript/superscript digits, look-alikes, and emits dropped-symbol notices in query (#45, #46)', async () => {
+    serve([sparseRecord('co2', { title: 'CO2 and μCT Research' })]);
+    const script = await search({ query: 'CO₂' });
+    expect(script.data.query_read_as).toBe('(CO2 OR "CO sub 2")');
+    expect(script.data.index_query).toContain('index.title:"CO2"');
+    expect(script.data.index_query).toContain('index.title:"CO sub 2"');
+    expect(script.data.notice).toContain('CO₂ searches for CO');
+
+    const lookalike = await search({ query: 'µCT AND ∆F508 AND ß-catenin AND μg/m²' });
+    expect(lookalike.data.query_read_as).toBe(
+      'µCT AND ΔF508 AND ß-catenin AND (μg/m2 OR "μg/m sup 2")',
+    );
+    expect(lookalike.data.index_query).toContain('index.title:"µCT"');
+    expect(lookalike.data.index_query).toContain('index.title:"μCT"');
+    expect(lookalike.data.index_query).not.toContain('∆F508');
+    expect(lookalike.data.index_query).toContain('index.title:"ΔF508"');
+    expect(lookalike.data.index_query).toContain('index.title:"ß-catenin"');
+    expect(lookalike.data.index_query).toContain('index.title:"β-catenin"');
+    expect(lookalike.data.index_query).toContain('index.title:"µg/m2"');
+    expect(lookalike.data.index_query).toContain('index.title:"μg/m sup 2"');
+
+    const delta = await search({ query: '∆' });
+    expect(delta.data.query_read_as).toBe('Δ');
+    expect(delta.data.index_query).not.toContain('∆');
+    expect(delta.data.index_query).toContain('index.title:"Δ"');
+
+    const cpp = await search({ query: 'C++' });
+    expect(cpp.data.notice).toContain('DOAJ drops trailing symbols such as ++ and #');
+  });
+
+  it('reports typed query_read_as and drops SCRIPT_NOTICE when query falls back to asGiven (#45)', async () => {
+    const queryTerms = Array.from({ length: 16 }, (_, i) => `compound${i}CO₂`);
+    const queryText = queryTerms.join(' ');
+    serve([sparseRecord('overflow', { title: queryText })]);
+
+    const overflow = await search({ query: queryText });
+    expect(overflow.data.index_query).toContain('"compound0CO₂"');
+    expect(overflow.data.index_query).not.toContain('sub 2');
+    expect(overflow.data.query_read_as).toBe(queryTerms.join(' AND '));
+    expect(overflow.data.notice).toContain('query was searched only as written');
+    expect(overflow.data.notice).not.toContain('CO₂ searches for CO');
+    expect(overflow.text).toContain(`**Query read as:** ${queryTerms.join(' AND ')}`);
+    expect(overflow.text).not.toContain('CO₂ searches for CO');
+
+    const quotedOverflow = await search({
+      publisher: FIFTY_INSTITUTIONS,
+      query: 'CO₂ "PM₂.₅" "CO₂ capture"',
+    });
+    expect(quotedOverflow.data.query_read_as).toBe('CO₂ AND "PM₂.₅" AND "CO₂ capture"');
+    expect(quotedOverflow.data.notice).toContain(
+      'query and publisher were searched only as written',
+    );
+    expect(quotedOverflow.data.notice).not.toContain('CO₂ searches for CO');
+    expect(quotedOverflow.text).toContain('**Query read as:** CO₂ AND "PM₂.₅" AND "CO₂ capture"');
+    expect(quotedOverflow.text).not.toContain('CO₂ searches for CO');
   });
 
   it('describes query keyword accent sensitivity', () => {
@@ -554,6 +720,7 @@ describe('notices', () => {
   });
 
   it('say what was ignored in the query, publisher, and institution', async () => {
+    tools.serveFiles();
     serve([
       sparseRecord(1, {
         institution: { name: 'Acad Sciences' },
@@ -573,6 +740,7 @@ describe('notices', () => {
   });
 
   it('suggest institution on zero hits when publisher is set and institution is unset', async () => {
+    tools.serveFiles();
     serve([
       sparseRecord(1, { institution: { name: 'Chinese Academy of Sciences' } }),
       sparseRecord(2, { publisher: { name: 'University Press' } }),
@@ -595,6 +763,7 @@ describe('notices', () => {
   });
 
   it('say when query or multiple inputs dropped alternate spellings', async () => {
+    tools.serveFiles();
     serve([
       sparseRecord(1, {
         institution: { name: 'Arts and Sciences' },
@@ -611,13 +780,13 @@ describe('notices', () => {
       publisher: [...longNames, 'Science and Art'],
     });
     expect(bothNames.data.notice).toBe(
-      "publisher and institution were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+      'publisher and institution were searched only as written: their other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.',
     );
 
     const longQuery = Array.from({ length: 14 }, (_, i) => `"topic${i} & reef"`).join(' OR ');
     const queryOnly = await search({ query: longQuery, sort: 'id' });
     expect(queryOnly.data.notice).toBe(
-      "query was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+      'query was searched only as written: its other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.',
     );
 
     const queryAndPub = await search({
@@ -626,7 +795,7 @@ describe('notices', () => {
       sort: 'id',
     });
     expect(queryAndPub.data.notice).toBe(
-      "query and publisher were searched only as written: their other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+      'query and publisher were searched only as written: their other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.',
     );
   });
 
@@ -674,7 +843,7 @@ describe('notices', () => {
     });
     expect(data).toMatchObject({
       notice:
-        "Each publisher was searched only as written: its other spellings (' for ’, & for and) make the query too long. To include them, send fewer values or a shorter text per call.",
+        'Each publisher was searched only as written: its other spellings (accents, apostrophes, & for and, or symbol and script forms) make the query too long. To include them, send fewer values or a shorter text per call.',
       total: 1,
     });
   });
@@ -763,13 +932,72 @@ describe('the full detail', () => {
     );
     expect(texts['Tidal Letters']).toMatchObject({
       'Article records': '321, latest added 2026-10-11, in the journal file of 2026-11-21',
+      'Deposit policy': 'not recorded',
+      'Deposit policy directories': 'Open Policy Finder',
+      'License in articles': 'not recorded',
+      'National libraries': 'National Library of Nowhere',
+      'Persistent identifiers': 'not recorded',
+      'Preservation services': 'none',
       'Record last edited': '2025-09-08, in the journal file of 2026-11-21',
+      'Uses persistent identifiers': 'not recorded',
     });
     expect(texts['Reef Notes']).toMatchObject({
       ...SPARSE_JOURNAL_TEXT,
       'Article records': 'not recorded',
+      'Deposit policy': 'not recorded',
+      'Deposit policy directories': 'not recorded',
+      'License in articles': 'not recorded',
+      'National libraries': 'not recorded',
+      'Persistent identifiers': 'not recorded',
+      'Preservation services': 'not recorded',
       'Record last edited': 'not recorded',
+      'Uses persistent identifiers': 'not recorded',
     });
+  });
+
+  it('distinguishes recorded false policy booleans and none lists from not recorded (1699-7778 shape, #50)', async () => {
+    const ALL_NO: RawRecord = sparseRecord('all-no-1699-7778', {
+      article: { license_display: ['No'], license_display_example_url: 'https://example.org/ex' },
+      deposit_policy: { has_policy: false },
+      eissn: '1699-7778',
+      pid_scheme: { has_pid_scheme: false },
+      preservation: { has_preservation: false },
+      title: 'Recorded No Journal',
+    });
+    serve([PLOS_ONE, CONTROL_SUCCESSOR, ALL_NO]);
+    const files = tools.serveFiles();
+    tools.upstream.route(hostRoute('docs.google.com', (request) => files.fetch(request)));
+
+    const found = await search({ detail: 'full', query: '"Recorded No Journal"' });
+    expect(found.data.journals).toHaveLength(1);
+    expect(found.data.journals[0]).toMatchObject({
+      preserved: false,
+      policy: {
+        has_deposit_policy: false,
+        license_in_articles: false,
+        uses_persistent_identifiers: false,
+      },
+    });
+    expect(found.data.journals[0]?.policy).not.toHaveProperty('preservation_services');
+    expect(found.data.journals[0]?.policy).not.toHaveProperty('national_libraries');
+    expect(found.data.journals[0]?.policy).not.toHaveProperty('deposit_policy_directories');
+    expect(found.data.journals[0]?.policy).not.toHaveProperty('persistent_identifiers');
+    expect(fieldsOf(found.rows[0])).toMatchObject({
+      'Deposit policy': 'no',
+      'Deposit policy directories': 'none',
+      'License in articles': 'no',
+      'National libraries': 'none',
+      'Persistent identifiers': 'none',
+      'Preservation services': 'none',
+      Preserved: 'no',
+      'Uses persistent identifiers': 'no',
+    });
+
+    const checked = await tools.clock.settle(
+      runToolContract(checkJournalsTool, { detail: 'full', journals: ['1699-7778'] }),
+    );
+    const { results } = answerOf<z.infer<typeof checkJournalsTool.output>>(checked);
+    expect(found.data.journals[0]).toEqual(results[0]?.journal);
   });
 
   it('says the same of a journal as a check does, on both surfaces', async () => {
@@ -972,6 +1200,53 @@ describe('the full detail', () => {
       expect(policiesOf(answer)).toMatchObject([{ record_updated: { date: '2026-02-24' } }]);
       expect(answer.data.filters_applied).toEqual({ subject: ['Science'] });
       expect(files.requested()).toEqual(['csv-link', 'csv-file']);
+    });
+
+    it('reuses a single journal file read across institution and detail full, including on timeout (#51)', async () => {
+      const uspJournal: RawRecord = {
+        ...TIDAL,
+        bibjson: { ...TIDAL.bibjson, institution: { name: 'Universidade de São Paulo' } },
+      };
+      serve([uspJournal]);
+      const files = serveFile(uspJournal);
+      files.answers['csv-file'] = csvFileAnswer(
+        journalCsv([
+          {
+            'Journal EISSN (online version)': String(uspJournal.bibjson.eissn),
+            'Last updated Date': '2025-09-08T07:06:05Z',
+            'Most Recent Article Added': '2026-10-11T12:13:14Z',
+            'Number of Article Records': '321',
+            'Other organisation': 'Universidade de São Paulo',
+            'URL in DOAJ': `https://doaj.org/toc/${uspJournal.id}`,
+          },
+        ]),
+      );
+      const answer = await search({ detail: 'full', institution: 'Universidade de Sao Paulo' });
+      expect(answer.data.index_query).toBe(
+        'bibjson.institution.name:("Universidade de Sao Paulo" OR "Universidade de São Paulo")',
+      );
+      expect(policiesOf(answer)).toMatchObject([
+        {
+          article_records: { count: 321, latest_added: '2026-10-11', snapshot_date: '2026-11-21' },
+          record_updated: { date: '2025-09-08', snapshot_date: '2026-11-21' },
+        },
+      ]);
+      expect(files.requested()).toEqual(['csv-link', 'csv-file']);
+    });
+
+    it('waits once when institution and detail full both meet a slow journal file (#51)', async () => {
+      const uspJournal: RawRecord = {
+        ...TIDAL,
+        bibjson: { ...TIDAL.bibjson, institution: { name: 'Universidade de Sao Paulo' } },
+      };
+      serve([uspJournal]);
+      const files = serveFile(uspJournal);
+      files.answers['csv-file'] = delayed(300_000, files.answers['csv-file']);
+      const { data } = await search({ detail: 'full', institution: 'Universidade de Sao Paulo' });
+      expect(tools.clock.elapsedMs()).toBeLessThan(21_000);
+      expect(data.notice).toBe(
+        `The journal file could not be read in time, so accents count in institution. ${NO_FILE}`,
+      );
     });
   });
 

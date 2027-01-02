@@ -23,6 +23,8 @@ export interface JournalSnapshot {
   readonly date: string;
   /** Tells one edition of the file from the next. */
   readonly fileName: string;
+  /** Distinct `Other organisation` values recorded in the file. */
+  readonly institutions: readonly string[];
   /** Rows by ISSN, as `NNNN-NNNC`. Two journals share one in rare cases. */
   readonly issns: RowIndex<SnapshotRow>;
   readonly rows: readonly SnapshotRow[];
@@ -308,6 +310,7 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
   const lists = new Map<string, readonly string[]>();
   const prices = new Map<string, PriceCell>();
   const rows: SnapshotRow[] = [];
+  const institutions = new Set<string>();
   const issns = new RowIndex<SnapshotRow>();
   const titles = new TitleIndex<SnapshotRow>();
   const noPrices: readonly Price[] = [];
@@ -393,6 +396,7 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
     if (record.length === 1 && record.text(0) === '') return;
     const row = readRow(fields);
     rows.push(row);
+    if (row.institution) institutions.add(row.institution);
     for (const issn of row.issns) issns.add(issn, row);
     titles.add(row.title, row);
     if (row.alternativeTitle) titles.add(row.alternativeTitle, row);
@@ -403,6 +407,7 @@ export function parseJournalCsv(bytes: Uint8Array, fileName: string): JournalSna
     // Fields only: a closure made in this scope would hold the reader, and with it the file's bytes.
     date,
     fileName: detach(fileName),
+    institutions: [...institutions],
     issns,
     rows,
     subjects: buildSubjects(filings.values(), pool),

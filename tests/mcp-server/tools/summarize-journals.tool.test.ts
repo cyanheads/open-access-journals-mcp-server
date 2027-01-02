@@ -733,7 +733,7 @@ describe('both surfaces', () => {
     expect(notice).toContain('institution');
   });
 
-  it('filter by institution with accent sensitivity, apostrophe and conjunction spellings, and combined wildcards', async () => {
+  it('filter by institution with accent folding, non-NFD Latin, interior apostrophes, conjunctions, and combined wildcards', async () => {
     serve([
       { ...FREE, 'Other organisation': 'Universidade de São Paulo', Publisher: 'Commercial A' },
       { ...FREE, 'Other organisation': 'Universidade de Sao Paulo', Publisher: 'Commercial B' },
@@ -745,20 +745,69 @@ describe('both surfaces', () => {
         'Other organisation': 'Science and Technology Society',
         Publisher: 'Commercial F',
       },
+      { ...FREE, 'Other organisation': 'Borsa İstanbul Anonim Sirketi', Publisher: 'Commercial G' },
+      { ...FREE, 'Other organisation': 'TÜBİTAK ULAKBİM', Publisher: 'Commercial H' },
+      {
+        ...FREE,
+        'Other organisation': 'Uniwersytet Mikołaja Kopernika w Toruniu',
+        Publisher: 'Commercial I',
+      },
+      { ...FREE, 'Other organisation': 'Høgskolen i Innlandet', Publisher: 'Commercial J' },
+      {
+        ...FREE,
+        'Other organisation': 'Stiftung Preußischer Kulturbesitz',
+        Publisher: 'Commercial K',
+      },
+      { ...FREE, 'Other organisation': 'Trường Đại học Vinh', Publisher: 'Commercial L' },
+      {
+        ...FREE,
+        'Other organisation': "Faculté de Droit de l'Université Laval",
+        Publisher: 'Commercial M',
+      },
+      {
+        ...FREE,
+        'Other organisation': 'Presses de l’Université de Kinshasa',
+        Publisher: 'Commercial N',
+      },
+      { ...FREE, 'Other organisation': 'Université Paris Cité', Publisher: 'Commercial O' },
       { ...FREE, Publisher: 'No Institution Press' },
     ]);
     const accented = await summarize({
       group_by: ['fees'],
       institution: 'Universidade de São Paulo',
     });
-    expect(accented.overall.journals).toBe(1);
+    expect(accented.overall.journals).toBe(2);
     expect(accented.filters_applied).toEqual({ institution: ['Universidade de São Paulo'] });
 
     const unaccented = await summarize({
       group_by: ['fees'],
       institution: 'Universidade de Sao Paulo',
     });
-    expect(unaccented.overall.journals).toBe(1);
+    expect(unaccented.overall.journals).toBe(2);
+    expect(unaccented.filters_applied).toEqual({ institution: ['Universidade de Sao Paulo'] });
+    expect(unaccented).not.toHaveProperty('notice');
+
+    for (const name of [
+      'Borsa Istanbul',
+      'TUBITAK',
+      'Mikolaja Kopernika',
+      'Hogskolen i Innlandet',
+      'Preussischer Kulturbesitz',
+      'Dai hoc Vinh',
+    ]) {
+      expect((await summarize({ group_by: ['fees'], institution: name })).overall.journals).toBe(1);
+    }
+
+    // Interior apostrophes stay intact: Universite matches Université, not l'Université; Tabataba does not match Tabataba'i.
+    expect(
+      (await summarize({ group_by: ['fees'], institution: 'Universite' })).overall.journals,
+    ).toBe(1);
+    expect(
+      (await summarize({ group_by: ['fees'], institution: "l'Universite" })).overall.journals,
+    ).toBe(2);
+    expect(
+      (await summarize({ group_by: ['fees'], institution: 'Tabataba' })).overall.journals,
+    ).toBe(0);
 
     for (const name of ["Allameh Tabataba'i University", 'Allameh Tabataba’i University']) {
       expect((await summarize({ group_by: ['fees'], institution: name })).overall.journals).toBe(2);

@@ -9,12 +9,14 @@ import { describe, expect, it } from 'vitest';
 import {
   withApostropheSpellings,
   withConjunctionSpellings,
+  withLookalikeSpellings,
 } from '@/services/index-api/name-spellings.js';
 import { searchUrl } from '@/services/index-api/paging.js';
 import {
   composeQuery,
   composeQueryClause,
   type ParsedQuery,
+  parsedForSentQuery,
   parseQueryText,
   phrase,
   type SearchTarget,
@@ -73,6 +75,35 @@ const PIECES = [
   '\u2060',
   '\ufeff',
   '\ufb03',
+  // Subscript/superscript runs, look-alikes, and dropped-symbol tokens (#45, #46).
+  'CO\u2082',
+  'PM\u2082.\u2085',
+  'H\u2082O',
+  '\u00b9\u00b3C',
+  '10\u2076',
+  'SO\u2084\u00b2\u207b',
+  '\u2082',
+  '\u00b2',
+  '\u207a',
+  '\u207b',
+  '\u208a',
+  '\u208b',
+  '\u00b5',
+  '\u03bc',
+  '\u2206',
+  '\u0394',
+  '\u03d5',
+  '\u03c6',
+  '\u03f5',
+  '\u03b5',
+  '\u00df',
+  '\u03b2',
+  '\u03b4',
+  'C++',
+  'C#',
+  'F#',
+  'g++',
+  'C++17',
 ];
 
 const pieces = fc.array(fc.constantFrom(...PIECES), { maxLength: 30 });
@@ -107,16 +138,23 @@ function expectedReading(
   expand: boolean,
 ) {
   const anyOf = (terms: ParsedQuery['required'][number]): LuceneQuery => {
+    if (!expand) {
+      const given = terms.flatMap((term) =>
+        term.asGiven === undefined ? [term.text] : term.asGiven === null ? [] : [term.asGiven],
+      );
+      const conditions = given.flatMap((text) => fields.map((field) => ({ field, phrase: text })));
+      const [only] = conditions;
+      return conditions.length === 1 && only ? only : { any: conditions };
+    }
     const base = terms.map(({ text }) => text);
-    const perField = expand
-      ? fields.map((field) => {
-          const withConj = withConjunctionSpellings(base);
-          return {
-            field,
-            spellings: field === 'bibjson.keywords' ? withApostropheSpellings(withConj) : withConj,
-          };
-        })
-      : [];
+    const perField = fields.map((field) => {
+      const withLook = withLookalikeSpellings(base);
+      const withConj = withConjunctionSpellings(withLook);
+      return {
+        field,
+        spellings: field === 'bibjson.keywords' ? withApostropheSpellings(withConj) : withConj,
+      };
+    });
     const didExpand = perField.some(({ spellings }) => spellings.length > base.length);
     const conditions = didExpand
       ? perField.flatMap(({ field, spellings }) =>
@@ -194,9 +232,19 @@ describe('any text as a query', () => {
           expect(group.length).toBeGreaterThan(0);
           for (const term of group) {
             expect(term.text).toMatch(/[\p{L}\p{N}]/u);
-            expect(term.text).not.toMatch(/[\p{Cc}\p{Cs}<>"]/u);
+            expect(term.text).not.toMatch(/[\p{Cc}\p{Cs}<>"\u2206]/u);
+            if (typeof term.asGiven === 'string') {
+              expect(term.asGiven).toMatch(/[\p{L}\p{N}]/u);
+              expect(term.asGiven).not.toMatch(/[\p{Cc}\p{Cs}<>"\u2206]/u);
+            }
           }
         }
+        const shownAsGiven = parsedForSentQuery(parsed, true);
+        expect(shownAsGiven.readAs.length).toBeGreaterThan(0);
+        expect(shownAsGiven.readAs).not.toContain('\u2206');
+        expect(shownAsGiven.notices.some((notice) => notice.includes('CO₂ searches for CO'))).toBe(
+          false,
+        );
       }),
       RUNS,
     );

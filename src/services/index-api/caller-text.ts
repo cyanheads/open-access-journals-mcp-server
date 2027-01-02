@@ -16,6 +16,9 @@ const INVISIBLE =
 /** `ff`, `fi`, `fl`, `ffi`, `ffl`, and two forms of `st`, each as one character. */
 const LIGATURES = /[\ufb00-\ufb06]/g;
 
+/** Mathematical increment `∆` (U+2206), which DOAJ's analyzer strips completely; rewrite one-way to Greek `Δ` (U+0394). */
+const INCREMENT_SIGN = /\u2206/g;
+
 /** Marks typed for an apostrophe that the index reads as a break or as a letter. `’` it folds itself. */
 const LOOKALIKE_APOSTROPHES = /(?<=[\p{L}\p{M}])[\u00b4`\u2032\u201b\u02bc](?=\p{L})/gu;
 
@@ -26,11 +29,15 @@ export function withoutInvisible(text: string): string {
 
 /**
  * The text as the index holds it: composed accents (NFC), ligatures as letters,
- * and nothing invisible. Not NFKC, because the index tells `CO₂` from `CO2`.
+ * mathematical increment `∆` (U+2206) as Greek `Δ` (U+0394) since DOAJ strips
+ * `∆` completely, and nothing invisible. Not NFKC, because NFKC would collapse
+ * other compatibility forms (`µ`, `10⁶`, full-width letters); DOAJ drops script
+ * digits (`CO₂` is indexed as `CO`), which `query-text.ts` expands instead.
  */
 export function repairText(text: string): string {
   return withoutInvisible(text)
     .replace(LIGATURES, (ligature) => ligature.normalize('NFKC'))
+    .replace(INCREMENT_SIGN, '\u0394')
     .normalize('NFC');
 }
 

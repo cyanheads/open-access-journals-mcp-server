@@ -11,7 +11,11 @@ import { isWithin } from '@/services/files/subject-path.js';
 import { ISSN_FIELD } from '@/services/index-api/batches.js';
 import { dropWildcards, repairText, repairWords } from '@/services/index-api/caller-text.js';
 import type { AuthorCriteria } from '@/services/index-api/mappers.js';
-import { containsExactAccentPhrases, withSpellings } from '@/services/index-api/name-spellings.js';
+import {
+  containsInstitutionPhrases,
+  expandInstitutionSpellings,
+  withSpellings,
+} from '@/services/index-api/name-spellings.js';
 import { isSearchable, phrase, type QueryClause } from '@/services/index-api/query-text.js';
 import { authorClause, parseAuthorTerms } from './author-initials.js';
 import { issnsIn, normalizeIssn, normalizeOrcid } from './identifiers.js';
@@ -133,7 +137,10 @@ interface PolicyFilterValues {
   author_keeps_copyright: boolean;
   country: readonly CodedName[];
   fees: Fees;
-  institution: readonly string[];
+  institution: {
+    institutions: readonly string[] | undefined;
+    names: readonly string[];
+  };
   language: readonly CodedName[];
   license: readonly License[];
   max_apc: { amount: number; currency: string };
@@ -255,15 +262,18 @@ const POLICY_FILTERS: {
       matches: (row) => holdsName(row.publisher ?? ''),
     };
   },
-  institution: (names) => {
-    const spellings = withSpellings(names);
+  institution: ({ institutions, names }) => {
+    const spellings =
+      institutions !== undefined
+        ? expandInstitutionSpellings(names, institutions)
+        : withSpellings(names);
     const clauseFor = (terms: readonly string[]) => anyOf('bibjson.institution.name', terms);
     return {
       applied: { institution: [...names] },
       clause: clauseFor(spellings),
       ...(spellings.length > names.length && { asGiven: { clause: clauseFor(names) } }),
       matches: (row) =>
-        row.institution !== undefined && containsExactAccentPhrases(row.institution, names),
+        row.institution !== undefined && containsInstitutionPhrases(row.institution, names),
     };
   },
   added_since: (date) => ({
@@ -275,7 +285,9 @@ const POLICY_FILTERS: {
 
 /**
  * Resolves the policy filters. Without `subjects`, a subject given as an LCC
- * code is sent unchecked, with a notice.
+ * code is sent unchecked, with a notice. Without `institutions`, an institution
+ * filter is sent as given (with apostrophe and conjunction spellings only),
+ * with a notice that accents count.
  *
  * Throws `unknown_filter_value` naming every country, language, and subject that
  * isn't recognized, `files_unavailable` for a subject term without `subjects`,
@@ -284,6 +296,7 @@ const POLICY_FILTERS: {
 export function resolvePolicyFilters(
   input: PolicyFilterInput,
   subjects: SubjectIndex | undefined,
+  institutions?: readonly string[] | undefined,
 ): PolicyFilters {
   const { country, language, subject } = resolveNames(input, subjects);
   const { apc_currency: currency, max_apc: amount } = input;
@@ -292,7 +305,7 @@ export function resolvePolicyFilters(
   const values: { [Name in PolicyFilterName]?: PolicyFilterValues[Name] | undefined } = {
     ...input,
     country,
-    institution: institution?.names,
+    institution: institution && { institutions, names: institution.names },
     language,
     max_apc: amount === undefined ? undefined : { amount, currency },
     publisher: publisher?.names,
@@ -327,6 +340,9 @@ export function resolvePolicyFilters(
   ];
   if (withWildcards.length > 0) notices.push(wildcardNotice(withWildcards));
   if (subject?.notice) notices.push(subject.notice);
+  if (institution && institutions === undefined) {
+    notices.push('The journal file could not be read in time, so accents count in institution.');
+  }
 
   return {
     applied: Object.assign({}, ...tests.map((test) => test.applied)),
@@ -560,10 +576,15 @@ function nothingToSearch(input: string, value: string) {
   });
 }
 
-/** Names repaired and without wildcards. One of punctuation alone is turned down, since it would match nothing. */
-function readNames(input: string, given: readonly string[]) {
+/** Throws `invalid_query` when any entry holds no letter or digit to search for. */
+export function assertSearchableNames(input: string, given: readonly string[]): void {
   const empty = given.find((name) => !isSearchable(name));
   if (empty !== undefined) throw nothingToSearch(input, empty);
+}
+
+/** Names repaired and without wildcards. One of punctuation alone is turned down, since it would match nothing. */
+function readNames(input: string, given: readonly string[]) {
+  assertSearchableNames(input, given);
   const read = given.map((name) => dropWildcards(repairText(name)));
   return { hasWildcard: read.some(({ dropped }) => dropped), names: read.map(({ text }) => text) };
 }

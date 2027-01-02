@@ -9,15 +9,19 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { callDeadline } from '@/services/http/deadline.js';
 import { WINDOW_ROWS } from '@/services/index-api/paging.js';
-import { parseQueryText, textCondition } from '@/services/index-api/query-text.js';
+import {
+  parsedForSentQuery,
+  parseQueryText,
+  textCondition,
+} from '@/services/index-api/query-text.js';
 import { getClock, getIndexService, getVenueSamples } from '@/services/init-services.js';
-import { resolvePolicyFilters } from '@/services/journals/filters.js';
+import { assertSearchableNames, resolvePolicyFilters } from '@/services/journals/filters.js';
 import { findVenues, type InstitutionPreFilter } from '@/services/journals/venues.js';
 import { appliedFiltersSchema, appliedFiltersText } from './_applied-filters.js';
 import { countLimit } from './_counts.js';
 import { decodeCursor, encodeCursor, inputHash } from './_cursor.js';
 import { journalRowLines, journalRowSchema } from './_journal-row.js';
-import { asGivenNotice, subjectsFor } from './_live-search.js';
+import { asGivenNotice, readJournalFile } from './_live-search.js';
 import { writeNotice } from './_notices.js';
 import { blankAsUnset, policyFilterShape } from './_schemas.js';
 import { addressLink, labeled, nextPage, recorded } from './_text.js';
@@ -224,11 +228,13 @@ export const findVenuesTool = tool(NAME, {
       ? decodeCursor(input.cursor, { hash, position: positionSchema }).position.k
       : 0;
 
+    if (input.institution !== undefined) assertSearchableNames('institution', input.institution);
     const deadline = callDeadline(ctx, getClock());
-    const filters = resolvePolicyFilters(
-      input,
-      await subjectsFor(input.subject, { ctx, deadline }),
-    );
+    const journalFile =
+      input.subject !== undefined || input.institution !== undefined
+        ? await readJournalFile({ ctx, deadline })
+        : undefined;
+    const filters = resolvePolicyFilters(input, journalFile?.subjects, journalFile?.institutions);
     const since = input.published_since && `${input.published_since.slice(0, 7)}-01`;
 
     const search = await findVenues(
@@ -260,6 +266,7 @@ export const findVenuesTool = tool(NAME, {
       venues,
     } = search;
     const end = start + page.count;
+    const topicShown = parsedForSentQuery(topic, asGivenInputs?.includes('topic') ?? false);
 
     ctx.enrich({
       total: venues.length,
@@ -268,7 +275,7 @@ export const findVenuesTool = tool(NAME, {
       journals_seen: journalsSeen,
       order_applied: 'Most matching articles in the sample first, then the newest match.',
       filters_applied: { ...filters.applied, ...(since && { published_since: since }) },
-      query_read_as: topic.readAs,
+      query_read_as: topicShown.readAs,
       counting_rule: `Counts cover only the articles sampled, ${sampled} of ${matchingTotal} that match, newest first. About one listed journal in six has no article records and cannot appear here.`,
     });
     const filterNames = filters.clauses.map((clause) => clause.input).join(', ');
@@ -286,7 +293,7 @@ export const findVenuesTool = tool(NAME, {
     writeNotice(ctx, [
       page.notice,
       reading.notice,
-      ...topic.notices,
+      ...topicShown.notices,
       ...filters.notices,
       asGivenInputs && asGivenInputs.length > 0 && asGivenNotice(asGivenInputs),
       institutionNotice(
@@ -370,7 +377,7 @@ function institutionNotice(
       return;
     case 'no_journals':
       return filterCount === 1
-        ? 'No still-publishing journal in DOAJ meets institution. Accents count in institution, so check the spelling or relax it.'
+        ? 'No still-publishing journal in DOAJ meets institution. Check the spelling or relax it.'
         : `No still-publishing journal in DOAJ meets every filter. Relax one of: ${filterNames}.`;
     case 'overflow':
       return preFilter.reason === 'journal_cap'
