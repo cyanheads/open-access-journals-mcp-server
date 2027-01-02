@@ -175,7 +175,10 @@ const FLAGS: Readonly<Record<string, (value: boolean) => string>> = {
   'filters_applied.author_keeps_copyright': yesOrNo('author_keeps_copyright ='),
   'filters_applied.preserved': yesOrNo('preserved ='),
   'filters_applied.waiver': yesOrNo('waiver ='),
+  'policy.has_deposit_policy': yesOrNo('Deposit policy:**'),
+  'policy.license_in_articles': yesOrNo('License in articles:**'),
   'policy.plagiarism_screening': yesOrNo('Plagiarism screening:**'),
+  'policy.uses_persistent_identifiers': yesOrNo('Uses persistent identifiers:**'),
   preserved: yesOrNo('Preserved:**'),
   total_is_upper_bound: (value) => `Total is an upper bound:** ${value}`,
 };

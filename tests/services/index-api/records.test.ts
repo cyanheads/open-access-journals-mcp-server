@@ -101,6 +101,36 @@ describe('contact details', () => {
     record.admin = { contact: { email: 'editor@example.org' }, owner: 'account-1' };
     expect(JSON.stringify(JournalRecordSchema.parse(record))).not.toMatch(/example\.org|account-1/);
   });
+
+  it('reads deposit_policy.has_policy, pid_scheme.has_pid_scheme, and article.license_display while stripping other article keys', () => {
+    const plos = JournalRecordSchema.parse(fixtureRecord('index-api/journal-search-one-issn.json'));
+    expect(plos.bibjson.deposit_policy?.has_policy).toBe(true);
+    expect(plos.bibjson.pid_scheme?.has_pid_scheme).toBe(true);
+    expect(plos.bibjson.article).toStrictEqual({ license_display: ['Embed'] });
+    expect(JSON.stringify(plos)).not.toContain('license_display_example_url');
+
+    const recordedNo = JournalRecordSchema.parse(
+      sparseRecord('recorded-no', {
+        article: {
+          i4oc_open_citations: true,
+          license_display: ['No'],
+          license_display_example_url: 'https://example.org/article/1',
+          orcid: false,
+        },
+        deposit_policy: { has_policy: false },
+        pid_scheme: { has_pid_scheme: false },
+      }),
+    );
+    expect(recordedNo.bibjson.deposit_policy).toEqual({ has_policy: false, service: undefined });
+    expect(recordedNo.bibjson.pid_scheme).toEqual({ has_pid_scheme: false, scheme: undefined });
+    expect(recordedNo.bibjson.article).toStrictEqual({ license_display: ['No'] });
+    expect(Object.keys(recordedNo.bibjson.article ?? {})).toEqual(['license_display']);
+
+    const sparse = JournalRecordSchema.parse(sparseRecord('no-policy-flags'));
+    expect(sparse.bibjson.deposit_policy).toBeUndefined();
+    expect(sparse.bibjson.pid_scheme).toBeUndefined();
+    expect(sparse.bibjson.article).toBeUndefined();
+  });
 });
 
 describe('blank values', () => {

@@ -44,9 +44,11 @@ export interface JournalRow {
 
 export interface JournalPolicy {
   deposit_policy_directories?: string[];
+  has_deposit_policy?: boolean;
   institution?: { country?: string; name: string };
   keywords: string[];
   labels?: string[];
+  license_in_articles?: boolean;
   national_libraries?: string[];
   open_access_since?: number;
   persistent_identifiers?: string[];
@@ -68,6 +70,7 @@ export interface JournalPolicy {
     review_process?: string;
     waiver?: string;
   };
+  uses_persistent_identifiers?: boolean;
 }
 
 export interface ArticleRow {
@@ -174,7 +177,7 @@ function dateOf(instant: string): string {
 
 /** The policy block of a full journal record, without the article counts, which come from the CSV. */
 export function toJournalPolicy({ bibjson }: JournalRecord): JournalPolicy {
-  const { institution, preservation, ref } = bibjson;
+  const { deposit_policy, institution, pid_scheme, preservation, ref } = bibjson;
   return {
     keywords: bibjson.keywords,
     ...(institution?.name && {
@@ -188,8 +191,11 @@ export function toJournalPolicy({ bibjson }: JournalRecord): JournalPolicy {
       plagiarism_screening: bibjson.plagiarism?.detection,
       preservation_services: preservation?.service,
       national_libraries: preservation?.national_library,
-      deposit_policy_directories: bibjson.deposit_policy?.service,
-      persistent_identifiers: bibjson.pid_scheme?.scheme,
+      has_deposit_policy: deposit_policy?.has_policy,
+      deposit_policy_directories: deposit_policy?.service,
+      uses_persistent_identifiers: pid_scheme?.has_pid_scheme,
+      persistent_identifiers: pid_scheme?.scheme,
+      license_in_articles: licenseInArticles(bibjson.article?.license_display),
       replaces: bibjson.replaces,
       labels: bibjson.labels,
     }),
@@ -206,9 +212,24 @@ export function toJournalPolicy({ bibjson }: JournalRecord): JournalPolicy {
       license_terms: ref?.license_terms,
       plagiarism: bibjson.plagiarism?.url,
       preservation: preservation?.url,
-      deposit_policy: bibjson.deposit_policy?.url,
+      deposit_policy: deposit_policy?.url,
     }),
   };
+}
+
+/** `Embed`/`Display` -> `true`, `No` alone -> `false`, empty/unknown/contradictory -> absent. */
+function licenseInArticles(display: readonly string[] | undefined): boolean | undefined {
+  if (!display?.length) return undefined;
+  let hasYes = false;
+  let hasNo = false;
+  for (const entry of display) {
+    const value = entry.trim().toLowerCase();
+    if (value === 'embed' || value === 'display') hasYes = true;
+    else if (value === 'no') hasNo = true;
+    else return undefined;
+  }
+  if (hasYes === hasNo) return undefined;
+  return hasYes;
 }
 
 export interface ArticleRowOptions {

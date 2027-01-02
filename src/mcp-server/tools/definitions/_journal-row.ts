@@ -217,17 +217,35 @@ export const journalPolicySchema = z.object({
     .array(z.string())
     .optional()
     .describe('National libraries that hold the content. Absent when none is recorded.'),
+  has_deposit_policy: z
+    .boolean()
+    .optional()
+    .describe(
+      "Whether the journal has a self-archiving or deposit policy. Absent when DOAJ doesn't state it.",
+    ),
   deposit_policy_directories: z
     .array(z.string())
     .optional()
     .describe(
       "Directories where the journal's self-archiving policy is registered, such as Open Policy Finder. Absent when none is recorded.",
     ),
+  uses_persistent_identifiers: z
+    .boolean()
+    .optional()
+    .describe(
+      "Whether the journal assigns persistent identifiers, such as DOIs, to articles. Absent when DOAJ doesn't state it.",
+    ),
   persistent_identifiers: z
     .array(z.string())
     .optional()
     .describe(
       'Persistent identifiers given to articles, such as DOI. Absent when none is recorded.',
+    ),
+  license_in_articles: z
+    .boolean()
+    .optional()
+    .describe(
+      "Whether articles embed or display license information. Absent when DOAJ doesn't state an unambiguous answer.",
     ),
   replaces: z
     .array(z.string())
@@ -331,11 +349,17 @@ export function describedJournalLines({
   policy,
   ...row
 }: z.infer<typeof describedJournalSchema>): string[] {
-  return [...journalRowLines(row), ...(policy ? journalPolicyLines(policy) : [])];
+  return [
+    ...journalRowLines(row),
+    ...(policy ? journalPolicyLines(policy, { preserved: row.preserved }) : []),
+  ];
 }
 
 /** Nested items that continue a journal's list item with its policy block. */
-export function journalPolicyLines(policy: JournalPolicyOutput): string[] {
+export function journalPolicyLines(
+  policy: JournalPolicyOutput,
+  { preserved }: { preserved?: boolean | undefined } = {},
+): string[] {
   const { article_records: articles, institution, record_updated: updated, urls } = policy;
   const pages = Object.entries(POLICY_PAGES) as [keyof typeof POLICY_PAGES, string][];
   const missing = pages.filter(([page]) => urls[page] === undefined).map(([, name]) => name);
@@ -353,10 +377,19 @@ export function journalPolicyLines(policy: JournalPolicyOutput): string[] {
     ),
     nestedField('Open access since', recorded(policy.open_access_since)),
     nestedField('Plagiarism screening', recorded(policy.plagiarism_screening)),
-    nestedField('Preservation services', recordedList(policy.preservation_services)),
-    nestedField('National libraries', recordedList(policy.national_libraries)),
-    nestedField('Deposit policy directories', recordedList(policy.deposit_policy_directories)),
-    nestedField('Persistent identifiers', recordedList(policy.persistent_identifiers)),
+    nestedField('Preservation services', policyList(policy.preservation_services, preserved)),
+    nestedField('National libraries', policyList(policy.national_libraries, preserved)),
+    nestedField('Deposit policy', recorded(policy.has_deposit_policy)),
+    nestedField(
+      'Deposit policy directories',
+      policyList(policy.deposit_policy_directories, policy.has_deposit_policy),
+    ),
+    nestedField('Uses persistent identifiers', recorded(policy.uses_persistent_identifiers)),
+    nestedField(
+      'Persistent identifiers',
+      policyList(policy.persistent_identifiers, policy.uses_persistent_identifiers),
+    ),
+    nestedField('License in articles', recorded(policy.license_in_articles)),
     ...(policy.replaces === undefined
       ? []
       : [nestedField('Replaces', recordedList(policy.replaces))]),
@@ -378,4 +411,10 @@ export function journalPolicyLines(policy: JournalPolicyOutput): string[] {
       ? [nestedField(`Policy pages ${NOT_RECORDED}`, missing.join(', '))]
       : []),
   ];
+}
+
+/** A present list renders its values; an absent list renders `none` when its flag is `false`, else `not recorded`. */
+function policyList(values: readonly string[] | undefined, enabled: boolean | undefined): string {
+  if (values?.length) return recordedList(values);
+  return enabled === false ? 'none' : NOT_RECORDED;
 }

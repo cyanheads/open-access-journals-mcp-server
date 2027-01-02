@@ -7,6 +7,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
+  describedJournalLines,
   type JournalPolicyOutput,
   type JournalRowOutput,
   journalPolicyLines,
@@ -61,9 +62,11 @@ const SPARSE_ROW: JournalRowOutput = {
 const FULL_POLICY: JournalPolicyOutput = {
   article_records: { count: 1204, latest_added: '2026-11-19', snapshot_date: '2026-11-21' },
   deposit_policy_directories: ['Open Policy Finder', 'Mir@bel'],
+  has_deposit_policy: true,
   institution: { country: 'Sweden', name: 'Uppsala University' },
   keywords: ['medicine', 'public health'],
   labels: ['s2o', 'mirror'],
+  license_in_articles: true,
   national_libraries: ['National Library of Sweden'],
   open_access_since: 2010,
   persistent_identifiers: ['DOI', 'ARK'],
@@ -86,6 +89,7 @@ const FULL_POLICY: JournalPolicyOutput = {
     review_process: 'https://ujms.net/review',
     waiver: 'https://ujms.net/waiver',
   },
+  uses_persistent_identifiers: true,
 };
 
 const SPARSE_POLICY: JournalPolicyOutput = { keywords: [], urls: {} };
@@ -216,10 +220,12 @@ describe('a policy block', () => {
   it('says everything it holds', () => {
     expect(fields(journalPolicyLines(FULL_POLICY))).toEqual({
       'Article records': '1204, latest added 2026-11-19, in the journal file of 2026-11-21',
+      'Deposit policy': 'yes',
       'Deposit policy directories': 'Open Policy Finder | Mir@bel',
       Institution: 'Uppsala University, country Sweden',
       Keywords: 'medicine | public health',
       Labels: 's2o | mirror',
+      'License in articles': 'yes',
       'National libraries': 'National Library of Sweden',
       'Open access since': '2010',
       'Persistent identifiers': 'DOI | ARK',
@@ -229,15 +235,18 @@ describe('a policy block', () => {
       'Preservation services': 'CLOCKSS | PMC',
       'Record last edited': '2025-09-08, in the journal file of 2026-11-21',
       Replaces: '1304-9399',
+      'Uses persistent identifiers': 'yes',
     });
   });
 
-  it('says "not recorded" for what it lacks, and never "no" or 0', () => {
+  it('says "not recorded" for what it lacks, and never "no", "none", or 0', () => {
     expect(fields(journalPolicyLines(SPARSE_POLICY))).toEqual({
       'Article records': 'not recorded',
+      'Deposit policy': 'not recorded',
       'Deposit policy directories': 'not recorded',
       Institution: 'not recorded',
       Keywords: 'not recorded',
+      'License in articles': 'not recorded',
       'National libraries': 'not recorded',
       'Open access since': 'not recorded',
       'Persistent identifiers': 'not recorded',
@@ -246,6 +255,82 @@ describe('a policy block', () => {
         'APC, other charges, fee waiver, copyright, review process, editorial board, aims and scope, author instructions, open access statement, license terms, plagiarism policy, preservation, deposit policy',
       'Preservation services': 'not recorded',
       'Record last edited': 'not recorded',
+      'Uses persistent identifiers': 'not recorded',
+    });
+  });
+
+  it('renders absent lists as "none" when their governing boolean is false and "not recorded" otherwise', () => {
+    // Recorded false on all flags (1699-7778 shape), via both journalPolicyLines and describedJournalLines
+    const allNoPolicy: JournalPolicyOutput = {
+      ...SPARSE_POLICY,
+      has_deposit_policy: false,
+      license_in_articles: false,
+      uses_persistent_identifiers: false,
+    };
+    const expectedAllNo = {
+      'Deposit policy': 'no',
+      'Deposit policy directories': 'none',
+      'License in articles': 'no',
+      'National libraries': 'none',
+      'Persistent identifiers': 'none',
+      'Preservation services': 'none',
+      'Uses persistent identifiers': 'no',
+    };
+    expect(fields(journalPolicyLines(allNoPolicy, { preserved: false }))).toMatchObject(
+      expectedAllNo,
+    );
+    expect(
+      fields(
+        describedJournalLines({ ...SPARSE_ROW, policy: allNoPolicy, preserved: false }).slice(1),
+      ),
+    ).toMatchObject({ ...expectedAllNo, Preserved: 'no' });
+
+    // Governing boolean true with absent lists still renders "not recorded" (e.g. preserved: true with only preservation_services)
+    const trueAbsent = fields(
+      describedJournalLines({
+        ...SPARSE_ROW,
+        policy: {
+          ...SPARSE_POLICY,
+          has_deposit_policy: true,
+          preservation_services: ['CLOCKSS'],
+          uses_persistent_identifiers: true,
+        },
+        preserved: true,
+      }).slice(1),
+    );
+    expect(trueAbsent).toMatchObject({
+      'Deposit policy': 'yes',
+      'Deposit policy directories': 'not recorded',
+      'National libraries': 'not recorded',
+      'Persistent identifiers': 'not recorded',
+      'Preservation services': 'CLOCKSS',
+      Preserved: 'yes',
+      'Uses persistent identifiers': 'yes',
+    });
+
+    // Non-empty list always renders its values even beside a false boolean (e.g. TIDAL fixture)
+    const contradictory = fields(
+      describedJournalLines({
+        ...SPARSE_ROW,
+        policy: {
+          ...SPARSE_POLICY,
+          deposit_policy_directories: ['Open Policy Finder'],
+          has_deposit_policy: false,
+          national_libraries: ['National Library of Nowhere'],
+          persistent_identifiers: ['DOI'],
+          uses_persistent_identifiers: false,
+        },
+        preserved: false,
+      }).slice(1),
+    );
+    expect(contradictory).toMatchObject({
+      'Deposit policy': 'no',
+      'Deposit policy directories': 'Open Policy Finder',
+      'National libraries': 'National Library of Nowhere',
+      'Persistent identifiers': 'DOI',
+      'Preservation services': 'none',
+      Preserved: 'no',
+      'Uses persistent identifiers': 'no',
     });
   });
 
@@ -326,8 +411,8 @@ describe('values that mean something in Markdown', () => {
       Publisher: HOSTILE,
       Subjects: HOSTILE,
     });
-    // 18 fields of the row and 14 of the policy, none of them split or swallowed.
-    expect(items.match(/<li>/g)).toHaveLength(18 + 14);
+    // 18 fields of the row and 17 of the policy, none of them split or swallowed.
+    expect(items.match(/<li>/g)).toHaveLength(18 + 17);
   });
 
   it('become no link but the addresses of the record itself', () => {

@@ -149,6 +149,7 @@ describe('the policy block', () => {
   it('names every policy and link of a full record', () => {
     expect(journalPolicy(fixtureRecord(PLOS_ONE))).toStrictEqual({
       deposit_policy_directories: ['Open Policy Finder'],
+      has_deposit_policy: true,
       keywords: [
         'science',
         'medicine',
@@ -157,6 +158,7 @@ describe('the policy block', () => {
         'multidisciplinary sciences',
         'humanities',
       ],
+      license_in_articles: true,
       open_access_since: 2006,
       persistent_identifiers: ['DOI'],
       plagiarism_screening: true,
@@ -177,7 +179,60 @@ describe('the policy block', () => {
         review_process: 'https://journals.plos.org/plosone/s/editorial-and-peer-review-process',
         waiver: 'https://www.plos.org/fee-assistance',
       },
+      uses_persistent_identifiers: true,
     });
+  });
+
+  it('keeps recorded false values for deposit policy, persistent identifiers, and license in articles', () => {
+    expect(
+      journalPolicy(
+        sparseRecord('recorded-no', {
+          article: { license_display: ['No'] },
+          deposit_policy: { has_policy: false },
+          pid_scheme: { has_pid_scheme: false },
+        }),
+      ),
+    ).toStrictEqual({
+      has_deposit_policy: false,
+      keywords: [],
+      license_in_articles: false,
+      urls: {},
+      uses_persistent_identifiers: false,
+    });
+  });
+
+  it('leaves deposit policy, persistent identifiers, and license in articles absent on sparse records', () => {
+    const policy = journalPolicy(sparseRecord('sparse-policy'));
+    expect(policy).toStrictEqual({ keywords: [], urls: {} });
+    expect(policy).not.toHaveProperty('has_deposit_policy');
+    expect(policy).not.toHaveProperty('uses_persistent_identifiers');
+    expect(policy).not.toHaveProperty('license_in_articles');
+  });
+
+  it.each<[string, string[] | undefined, boolean | undefined]>([
+    ['Embed', ['Embed'], true],
+    ['Display', ['Display'], true],
+    ['Embed and Display', ['Embed', 'Display'], true],
+    ['lowercase embed', ['embed'], true],
+    ['mixed-case display', ['DISPLAY'], true],
+    ['No alone', ['No'], false],
+    ['lowercase no', ['no'], false],
+    ['omitted', undefined, undefined],
+    ['empty array', [], undefined],
+    ['blank entry', ['  '], undefined],
+    ['unrecognized value', ['Link'], undefined],
+    ['contradictory Embed and No', ['Embed', 'No'], undefined],
+    ['contradictory Display and No', ['Display', 'No'], undefined],
+    ['Embed with unrecognized value', ['Embed', 'Link'], undefined],
+  ])('maps article.license_display for %s', (_, license_display, expected) => {
+    const policy = journalPolicy(
+      sparseRecord('lic', license_display === undefined ? {} : { article: { license_display } }),
+    );
+    if (expected === undefined) {
+      expect(policy).not.toHaveProperty('license_in_articles');
+    } else {
+      expect(policy.license_in_articles).toBe(expected);
+    }
   });
 
   it('names an institution, its country, and the journals this one replaces', () => {
@@ -517,6 +572,39 @@ describe('article text that holds markup', () => {
       articleRow(sparseRecord('marked', MARKED), { matching }).matched_authors;
     expect(named({ affiliations: ['Texas A&amp;M University'] })).toEqual(['Zoë Varga']);
     expect(named({ name: 'br' })).toEqual(['(no name recorded)']);
+  });
+
+  it('preserves deposited image formulas as [image] and drops img-only fields to absent', () => {
+    const row = articleRow(
+      sparseRecord('image-formula', {
+        abstract:
+          '<p/> <p>We derive criteria for the <inline-formula><graphic file="i2.gif"/></inline-formula>-Laplacian and <inline-formula><tex-math>$\\phi $</tex-math><alternatives><graphic xlink:href="a.jpg"/><graphic xlink:href="a.png"/></alternatives></inline-formula>0.05 mm.</p><img src="oa.jpg" alt="Open Access" />',
+        keywords: [
+          '伴错<inline-formula><alternatives><inline-graphic specific-use="print" xlink:href="E006.jpg" /><inline-graphic specific-use="big" xlink:href="E006b.jpg" /></alternatives></inline-formula>畸形',
+          '<img src="badge.jpg" alt="" />',
+        ],
+        title:
+          'Eigenvalues of the <inline-formula><graphic file="i1.gif"/></inline-formula>-Laplacian',
+      }),
+      { include: every },
+    );
+    expect(row).toMatchObject({
+      abstract: 'We derive criteria for the [image]-Laplacian and $\\phi $0.05 mm.',
+      keywords: ['伴错[image]畸形'],
+      title: 'Eigenvalues of the [image]-Laplacian',
+    });
+
+    const imgOnly = articleRow(
+      sparseRecord('img-only', {
+        abstract: '<img src="/public/site/images/marta/348.JPG" alt="" />',
+        keywords: ['<img src="icon.png"/>'],
+        title: '<p><img src="banner.png"/></p>',
+      }),
+      { include: every },
+    );
+    expect(imgOnly).not.toHaveProperty('abstract');
+    expect(imgOnly).not.toHaveProperty('keywords');
+    expect(imgOnly).not.toHaveProperty('title');
   });
 });
 

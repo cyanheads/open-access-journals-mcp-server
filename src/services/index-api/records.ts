@@ -71,8 +71,9 @@ export const JournalRecordSchema = z.object({
       })
       .optional(),
     plagiarism: z.object({ detection: flag, url: text }).optional(),
-    deposit_policy: z.object({ service: optionalTexts, url: text }).optional(),
-    pid_scheme: z.object({ scheme: optionalTexts }).optional(),
+    deposit_policy: z.object({ has_policy: flag, service: optionalTexts, url: text }).optional(),
+    pid_scheme: z.object({ has_pid_scheme: flag, scheme: optionalTexts }).optional(),
+    article: z.object({ license_display: optionalTexts }).optional(),
     oa_start: z.number().int().optional(),
     ref: z
       .object({
